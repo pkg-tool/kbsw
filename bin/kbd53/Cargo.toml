@@ -1,0 +1,27 @@
+[package]
+name = "kbd53"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints.clippy]
+all = "warn"
+style = "warn"
+
+[[bin]]
+name = "kbd53"
+path = "src/main.rs"
+
+[dependencies]
+kbd53-app = { workspace = true }
+kbd53-config = { workspace = true }
+clap = { workspace = true }
+kbd53-linux = { workspace = true }
+kbd53-platform = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

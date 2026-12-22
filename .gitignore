@@ -1,0 +1,31 @@
+# Local reference material
+KBDSwitcher.c
+
+# Local credentials
+/.aws/
+/.ssh/
+.env
+.env.*
+!.env.example
+
+# Rust
+/target
+/dist/
+**/*.rs.bk
+
+# IDE / editor
+/.idea
+/.vscode
+/.agents/
+/.claude/
+/.omx/
+/.codex
+*.swp
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+
+# Mutation testing
+mutants.out*

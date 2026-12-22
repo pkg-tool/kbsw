@@ -1,0 +1,29 @@
+[package]
+name = "kbd53-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints.clippy]
+all = "warn"
+style = "warn"
+
+[dependencies]
+kbd53-core = { workspace = true }
+kbd53-platform = { workspace = true }
+kbd53-config = { workspace = true }
+crossbeam-channel = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kbd53-linux = { workspace = true }
+libloading = "0.8.9"
+
+[dev-dependencies]
+tempfile = { workspace = true }

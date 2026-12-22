@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=kbd53
+GenericName=Keyboard layout switcher
+GenericName[ru]=Переключатель раскладки
+Comment=Manage automatic and manual keyboard layout correction
+Comment[ru]=Управление автоисправлением и ручным режимом раскладки kbd53
+Keywords=layout;keyboard;switch;correction;kbd53;
+Keywords[ru]=раскладка;клавиатура;переключение;kbd53;
+TryExec=kbd53-ui
+Exec=kbd53-ui
+Icon=input-keyboard
+Terminal=false
+Categories=Utility;GTK;
+StartupNotify=true
+StartupWMClass=io.github.kbd53.ui

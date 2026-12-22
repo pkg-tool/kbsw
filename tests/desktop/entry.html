@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>kbd53</title>
+<style>
+  body {background:#f8f8fc; color:#18203a; font:21px sans-serif; margin:80px}
+  h2 {font-size:28px}
+  textarea {width:93%; padding:20px; min-height:180px; border:2px solid #6378bf;
+    font:32px sans-serif; color:#13173d; border-radius:12px}
+</style>
+<h2>kbd53 · Проверка в Chromium</h2>
+<p>Локальное поле ввода</p>
+<textarea autofocus spellcheck="false" autocorrect="off"></textarea>
+<script>
+  // The driver reads the actual textarea value through the title of this test window.
+  const box = document.querySelector('textarea');
+  let leakedShortcut = false;
+  function report() {
+    document.title = leakedShortcut ? 'Unexpected shortcut' :
+      'kbd53 · ' + JSON.stringify(box.value).replaceAll(' ', '␣');
+  }
+  box.addEventListener('input', report);
+  box.addEventListener('keydown', event => {
+    if (event.code === 'Escape')
+      box.value = '';
+    if (['F12', 'Pause'].includes(event.code))
+      leakedShortcut = true;
+    report();
+  });
+  box.focus();
+  report();
+</script>
+</html>

@@ -1,0 +1,11 @@
+# Configuration for cargo-mutants (https://mutants.rs/).
+# Keeps scratch copies small (no target/, dist/, VCS, or gitignored files)
+# and runs only the mutated crate's tests by default.
+
+copy_target = false
+copy_vcs = false
+gitignore = true
+test_workspace = false
+cap_lints = true
+minimum_test_timeout = 20
+additional_cargo_args = ["--locked"]

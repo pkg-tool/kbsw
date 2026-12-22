@@ -1,0 +1,7 @@
+{
+  "uuid": "kbd53@kbd53.local",
+  "name": "kbd53",
+  "description": "Use the active GNOME input source, window and private-field status for local keyboard layout correction.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "version": 10
+}

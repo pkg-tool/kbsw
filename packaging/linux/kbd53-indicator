@@ -1,0 +1,166 @@
+#!/usr/bin/python3
+"""Optional GTK 3 tray menu for desktops without the kbd53 Shell extension."""
+
+import argparse
+import os
+import re
+import socket
+import time
+from pathlib import Path
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("AyatanaAppIndicator3", "0.1")
+    from gi.repository import AyatanaAppIndicator3 as AppIndicator, Gio, GLib, Gtk
+except (ImportError, ValueError, OSError, AssertionError):
+    raise SystemExit(0)
+
+
+def needs_indicator(bus):
+    def call(service, path, interface, method, args=None):
+        return bus.call_sync(service, path, interface, method, args, None,
+                             Gio.DBusCallFlags.NO_AUTO_START, 300, None)
+
+    try:
+        watcher = GLib.Variant("(s)", ("org.kde.StatusNotifierWatcher",))
+        if not call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                    "org.freedesktop.DBus", "NameHasOwner", watcher).unpack()[0]:
+            return False
+    except GLib.Error:
+        return False
+    try:
+        call("org.gnome.Shell", "/org/gnome/Shell/Extensions/Kbd53",
+             "org.gnome.Shell.Extensions.Kbd53", "Context")
+        return False
+    except GLib.Error:
+        return True
+
+
+def request(path, command):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(0.7)
+        client.connect(path)
+        client.sendall((command + "\n").encode("ascii"))
+        with client.makefile("rb") as stream:
+            line = stream.readline(16 * 1024 + 1)
+    if not line.endswith(b"\n"):
+        raise OSError("Incomplete IPC reply")
+    return line.decode("utf-8").strip()
+
+
+def fields(reply):
+    # Rust's Some("...") can contain spaces, escaped quotes and other key=value strings.
+    pattern = r'(?:^|\s)(\w+)=(?:Some\("((?:\\.|[^"\\])*)"\)|(\S+))(?=\s|$)'
+    return {key: quoted or plain for key, quoted, plain in re.findall(pattern, reply)}
+
+
+def open_settings(_item):
+    ui = Path(__file__).resolve().with_name("kbd53-ui")
+    try:
+        Gio.Subprocess.new([str(ui)], Gio.SubprocessFlags.NONE)
+    except GLib.Error:
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--socket", required=True)
+    path = parser.parse_args().socket
+    parent = os.getppid()
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    # XDG autostart can run before the panel owns StatusNotifierWatcher.
+    # Only this optional helper waits. Desktop sessions without a tray
+    # shouldn't keep a second GTK process around indefinitely.
+    deadline = time.monotonic() + 15
+    while not needs_indicator(bus):
+        if os.getppid() != parent or time.monotonic() >= deadline:
+            return
+        time.sleep(0.5)
+    if not Gtk.init_check(None)[0]:
+        return
+
+    menu = Gtk.Menu()
+    paused = automatic = False
+
+    def item(label="", action=None):
+        entry = Gtk.MenuItem(label=label)
+        if action:
+            entry.connect("activate", action)
+        else:
+            entry.set_sensitive(False)
+        menu.append(entry)
+        return entry
+
+    def refresh():
+        if os.getppid() != parent or not needs_indicator(bus):
+            Gtk.main_quit()
+            return False
+        try:
+            update()
+        except (OSError, UnicodeError):
+            Gtk.main_quit()
+            return False
+        return True
+
+    def update():
+        nonlocal paused, automatic
+        reply = request(path, "STATUS")
+        if not reply.startswith("OK "):
+            raise OSError("Missing status")
+        state = fields(reply)
+        paused = state.get("paused") == "true"
+        automatic = state.get("auto") == "true"
+        mode = "Пауза" if paused else ("Авто" if automatic else "Вручную")
+        title.set_label(f"kbd53 · {mode} · Исправлений {state.get('corrections', '0')}")
+        key = {"pause": "Pause", "f12": "F12"}.get(state.get("hotkey", "").lower())
+        word.set_label(f"Последнее слово   {key or 'выкл.'}")
+        undo.set_label(f"Отмена   {'Shift+' + key if key else 'выкл.'}")
+        if state.get("hotkey") == "DoubleShift":
+            word.set_label("Последнее слово   2× левый Shift")
+            undo.set_label("Отмена   2× правый Shift")
+        auto.set_label("Отключить автоисправление" if automatic else "Включить автоисправление")
+        pause.set_label("Продолжить" if paused else "Приостановить")
+
+    def activate(command):
+        try:
+            reply = request(path, command)
+        except (OSError, UnicodeError):
+            Gtk.main_quit()
+            return
+        if not reply.startswith("OK "):
+            title.set_label("kbd53 · Не удалось выполнить команду")
+        elif command == "QUIT":
+            Gtk.main_quit()
+        else:
+            refresh()
+
+    title = item()
+    word = item()
+    undo = item()
+    menu.append(Gtk.SeparatorMenuItem())
+    item("Поля паролей не распознаются")
+    item("Перед вводом пароля включайте паузу")
+    auto = item(action=lambda _: activate("AUTO OFF" if automatic else "AUTO ON"))
+    pause = item(action=lambda _: activate("RESUME" if paused else "PAUSE"))
+    item("Открыть kbd53", open_settings)
+    menu.append(Gtk.SeparatorMenuItem())
+    item("Завершить kbd53", lambda _: activate("QUIT"))
+    update()
+    menu.show_all()
+    indicator = AppIndicator.Indicator.new(
+        "kbd53", "input-keyboard-symbolic", AppIndicator.IndicatorCategory.APPLICATION_STATUS
+    )
+    indicator.set_title("kbd53")
+    indicator.set_menu(menu)
+    indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
+    GLib.timeout_add_seconds(2, refresh)
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (GLib.Error, OSError, UnicodeError):
+        pass

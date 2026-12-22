@@ -1,0 +1,95 @@
+// Test-only Shell extension, registered in the throwaway home by inside.sh.
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import Clutter from 'gi://Clutter';
+import Shell from 'gi://Shell';
+
+const iface = `<node><interface name="org.gnome.Shell.Extensions.Kbd53Test">
+<method name="Keys"><arg type="a(ub)" direction="in"/></method>
+<method name="Move"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="Click"><arg type="b" direction="in"/></method>
+<method name="Info"><arg type="s" direction="out"/></method>
+<method name="Panel"><arg type="s" direction="out"/></method>
+<method name="Shot"><arg type="s" direction="in"/></method>
+</interface></node>`;
+
+function center(actor) {
+    const [x, y] = actor.get_transformed_position();
+    const [w, h] = actor.get_transformed_size();
+    return [Math.round(x + w / 2), Math.round(y + h / 2)];
+}
+
+export default class Fixture extends Extension {
+    enable() {
+        if (GLib.getenv('KBD53_ISOLATED') !== '1' || GLib.getenv('HOME') !== '/tmp/kbd53-test')
+            throw Error('private GNOME required');
+        const backend = global.stage.context?.get_backend() ?? Clutter.get_default_backend();
+        const seat = backend.get_default_seat();
+        this._test = Gio.DBusExportedObject.wrapJSObject(iface, this);
+        this._test.export(Gio.DBus.session, '/org/gnome/Shell/Extensions/Kbd53Test');
+        this.key = seat.create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        this.ptr = seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+        this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 450, () => {
+            Main.overview.hide();
+            this.timer = 0;
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    disable() {
+        if (this.timer)
+            GLib.Source.remove(this.timer);
+        this._test?.unexport();
+        this._test = this.key = this.ptr = null;
+    }
+
+    Keys(events) {
+        for (const [k, down] of events) {
+            const state = down ? Clutter.KeyState.PRESSED : Clutter.KeyState.RELEASED;
+            this.key.notify_key(GLib.get_monotonic_time(), k, state);
+        }
+    }
+
+    Move(x, y) {
+        this.ptr.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
+    }
+
+    Click(down) {
+        const state = down ? Clutter.ButtonState.PRESSED : Clutter.ButtonState.RELEASED;
+        this.ptr.notify_button(GLib.get_monotonic_time(), 1, state);
+    }
+
+    Info() {
+        const window = global.display.focus_window;
+        const rect = window?.get_frame_rect();
+        const focus = global.stage.get_key_focus();
+        return JSON.stringify({title: window?.get_title(), wm: window?.get_wm_class(),
+            x: rect?.x, y: rect?.y, overview: Main.overview.visible, modal: Main.modalCount,
+            focus: focus?.constructor.name, stageOwnsFocus: focus === global.stage,
+            locked: Main.sessionMode.isLocked, greeter: Main.sessionMode.isGreeter,
+            purpose: Main.inputMethod?._purpose, hints: Main.inputMethod?._hints});
+    }
+
+    Panel() {
+        const e = Main.extensionManager.lookup('kbd53@kbd53.local')?.stateObj;
+        const b = e?._button;
+        if (!b)
+            return 'null';
+        return JSON.stringify({open: b.menu.isOpen, bindings: e._actions.length, key: e._boundKey,
+            button: center(b), word: center(e._word), undo: center(e._undo), auto: center(e._auto),
+            pause: center(e._pause), title: e._title.label.text,
+            wordOn: e._word.sensitive, undoOn: e._undo.sensitive, active: e._auto.state});
+    }
+
+    Shot(name) {
+        if (!/^[a-z-]+$/.test(name))
+            throw Error('invalid screenshot name');
+        const stream = Gio.File.new_for_path('/results/' + name + '.png')
+            .replace(null, false, Gio.FileCreateFlags.NONE, null);
+        const shot = new Shell.Screenshot();
+        shot.screenshot(false, stream).then(() => stream.close(null))
+            .catch(e => console.log('Screenshot error', e.message));
+    }
+}

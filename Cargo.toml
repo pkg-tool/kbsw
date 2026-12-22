@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kbd53-core",
+    "crates/kbd53-platform",
+    "crates/kbd53-config",
+    "crates/kbd53-linux",
+    "crates/kbd53-app",
+    "bin/kbd53d",
+    "bin/kbd53",
+]
+default-members = ["bin/kbd53d", "bin/kbd53"]
+
+[workspace.package]
+version = "9.0.1"
+edition = "2021"
+rust-version = "1.85"
+authors = ["pkg <pkg@example.com>"]
+license-file = "LICENSE"
+repository = "https://github.com/pkg-tool/kbsw"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4", features = ["derive"] }
+thiserror = "1"
+crossbeam-channel = "0.5"
+libc = "0.2"
+dbus = "0.9.12"
+tempfile = "3.17"
+
+kbd53-core = { path = "crates/kbd53-core" }
+kbd53-platform = { path = "crates/kbd53-platform" }
+kbd53-config = { path = "crates/kbd53-config" }
+kbd53-linux = { path = "crates/kbd53-linux" }
+kbd53-app = { path = "crates/kbd53-app" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

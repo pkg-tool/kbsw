@@ -1,0 +1,367 @@
+#!/usr/bin/python3
+"""Native controls for kbd53. The service keeps running after the window closes."""
+
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gio, GLib, Gtk
+
+    adw_version = (Adw.get_major_version(), Adw.get_minor_version())
+    if adw_version < (1, 4):
+        raise ImportError(f"Установлена libadwaita {adw_version[0]}.{adw_version[1]}")
+# Older PyGObject may raise AssertionError when a typelib exists but its
+# shared library cannot be loaded.
+except (ImportError, ValueError, OSError, AssertionError) as error:
+    sys.exit(
+        "Для окна kbd53 нужны PyGObject, GTK 4 и libadwaita 1.4 или новее.\n"
+        "В Ubuntu или Debian установите пакеты командой\n"
+        "  sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1\n"
+        f"{error}"
+    )
+
+KEYS = ("Pause", "F12", "DoubleShift", "off")
+GNOME = "gnome" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+SESSION = os.environ.get("XDG_SESSION_TYPE", "").lower()
+X11 = SESSION == "x11" or (
+    SESSION != "wayland" and "DISPLAY" in os.environ and "WAYLAND_DISPLAY" not in os.environ
+)
+BIN = Path(__file__).resolve().parent
+
+
+def executable(name):
+    local = BIN / name
+    return str(local) if local.is_file() else shutil.which(name) or name
+
+
+def command(args, callback):
+    """Keep the GTK loop responsive even during desktop service timeouts."""
+    flags = Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+    try:
+        proc = Gio.Subprocess.new([executable("kbd53"), *args], flags)
+    except GLib.Error as error:
+        callback(False, error.message)
+        return
+
+    def stop():
+        nonlocal timeout
+        timeout = None
+        proc.force_exit()
+        return GLib.SOURCE_REMOVE
+
+    def done(source, result):
+        if timeout:
+            GLib.source_remove(timeout)
+        try:
+            _, out, err = source.communicate_utf8_finish(result)
+            callback(source.get_successful(), (out or err or "").strip())
+        except GLib.Error as error:
+            callback(False, error.message)
+
+    timeout = GLib.timeout_add_seconds(10, stop)
+    proc.communicate_utf8_async(None, None, done)
+
+
+def fields(reply):
+    # Rust's Some("...") can contain spaces, escaped quotes and other key=value strings.
+    pattern = r'(?:^|\s)(\w+)=(?:Some\("((?:\\.|[^"\\])*)"\)|(\S+))(?=\s|$)'
+    return {key: quoted or plain for key, quoted, plain in re.findall(pattern, reply)}
+
+
+def privacy_warning(running, panel, extension_active):
+    if X11:
+        reason = "В X11 kbd53 не может надёжно определить тип поля."
+    elif GNOME and extension_active:
+        if not running or panel:
+            return None
+        reason = "Перезапустите kbd53, чтобы подключить расширение GNOME."
+    elif GNOME:
+        reason = "Без расширения GNOME kbd53 может не заметить смену окна."
+    else:
+        reason = "Свитчер не видит тип поля."
+    return reason + " Перед вводом паролей и PIN-кодов включайте паузу."
+
+
+def button(label, callback, style=None):
+    widget = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+    if style:
+        widget.add_css_class(style)
+    widget.connect("clicked", lambda _: callback())
+    return widget
+
+
+class Controls(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="kbd53", default_width=480, default_height=564)
+        self.running = self.paused = self.busy = self.updating = self.refreshing = False
+        self.sample_timeout = None
+        self.extension_active = self.daemon_panel = False
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        self.overlay = Adw.ToastOverlay()
+        toolbar.set_content(self.overlay)
+        self.set_content(toolbar)
+        page = Adw.PreferencesPage()
+        self.overlay.set_child(page)
+
+        overview = Adw.PreferencesGroup()
+        page.add(overview)
+        self.state = Adw.ActionRow(title="Подключение…", use_markup=False)
+        self.icon = Gtk.Image(icon_name="input-keyboard-symbolic", pixel_size=28)
+        self.state.add_prefix(self.icon)
+        self.power = button("Запустить", self.power_action, "suggested-action")
+        self.state.add_suffix(self.power)
+        overview.add(self.state)
+        self.warning = Adw.ActionRow(title="Поля паролей не распознаются")
+        warning_icon = Gtk.Image(icon_name="dialog-warning-symbolic")
+        warning_icon.add_css_class("warning")
+        self.warning.add_prefix(warning_icon)
+        overview.add(self.warning)
+
+        prefs = Adw.PreferencesGroup(title="Исправление раскладки")
+        page.add(prefs)
+        self.auto = Adw.SwitchRow(title="Автоисправление", sensitive=False,
+                                  subtitle="После пробела или знака препинания")
+        self.auto.connect("notify::active", lambda row, _: self.change("auto", "on" if row.get_active() else "off"))
+        prefs.add(self.auto)
+        options = Gtk.StringList.new(["Pause", "F12", "Двойной Shift", "Отключена"])
+        self.hotkey = Adw.ComboRow(title="Исправить слово", model=options)
+        self.hotkey.connect("notify::selected", self.select_hotkey)
+        prefs.add(self.hotkey)
+        self.sample = Adw.EntryRow(title="Проверка ввода")
+        self.sample.connect("changed", self.sample_changed)
+        prefs.add(self.sample)
+
+        service = Adw.PreferencesGroup(title="Система")
+        page.add(service)
+        self.startup = Adw.SwitchRow(title="Запускать при входе", sensitive=False)
+        self.startup.connect("notify::active", self.set_startup)
+        service.add(self.startup)
+        if GNOME:
+            self.panel = Adw.ActionRow(title="Расширение GNOME",
+                                       subtitle="Меню и проверка типа поля ввода", visible=False)
+            self.panel.add_suffix(button("Включить", lambda: self.tool("extension")))
+            service.add(self.panel)
+            self.connect("notify::is-active", self.check_extension)
+        self.access = Adw.ActionRow(title="Доступ к клавиатуре", visible=False,
+                                    subtitle="В терминале может понадобиться пароль администратора")
+        self.access.add_suffix(button("Настроить", self.configure))
+        service.add(self.access)
+        footer = Gtk.Box(spacing=8, homogeneous=True, margin_top=12)
+        footer.append(button("Диагностика", lambda: self.tool("doctor")))
+        self.stop = button("Остановить kbd53", lambda: self.change("quit"))
+        footer.append(self.stop)
+        service.add(footer)
+        self.power.set_sensitive(False)
+        self.set_hotkey_hint(0)
+        self.update_privacy()
+        self.refresh()
+        self.load_startup()
+        self.timer = GLib.timeout_add_seconds(3, self.refresh)
+        self.connect("close-request", self.close_window)
+
+    def close_window(self, *_):
+        GLib.source_remove(self.timer)
+        if self.sample_timeout:
+            GLib.source_remove(self.sample_timeout)
+        return False
+
+    def check_extension(self, *_):
+        if self.is_active():
+            command(["extension", "--status"], self.extension_status)
+
+    def extension_status(self, ok, reply):
+        self.extension_active = ok and reply == "OK on"
+        self.update_privacy()
+
+    def update_privacy(self):
+        warning = privacy_warning(self.running, self.daemon_panel, self.extension_active)
+        self.warning.set_visible(bool(warning))
+        if warning:
+            self.warning.set_subtitle(warning)
+        self.auto.set_tooltip_text(warning or (
+            "Расширение GNOME пропускает поля паролей, только если приложение "
+            "сообщает их тип. Перед вводом важных данных включайте паузу."
+        ))
+        if GNOME:
+            self.panel.set_visible(not self.extension_active)
+
+    def sample_changed(self, *_):
+        if self.sample_timeout:
+            GLib.source_remove(self.sample_timeout)
+
+        def finish():
+            self.sample_timeout = None
+            self.refresh()
+            return GLib.SOURCE_REMOVE
+
+        self.sample_timeout = GLib.timeout_add(180, finish)
+
+    def message(self, text):
+        self.overlay.add_toast(Adw.Toast.new(text or "Служба не ответила"))
+
+    def refresh(self):
+        if not self.busy and not self.refreshing:
+            self.refreshing = True
+            command(["status"], self.display)
+        return GLib.SOURCE_CONTINUE
+
+    def display(self, ok, reply):
+        self.refreshing = False
+        if self.busy:
+            return
+        self.updating = True
+        state = fields(reply) if ok and reply.startswith("OK ") else {}
+        self.running = bool(state)
+        self.paused = state.get("paused") == "true"
+        auto = state.get("auto") == "true"
+        if not self.running:
+            title, action = "Свитчер остановлен", "Запустить"
+            subtitle = "Запустите, чтобы исправлять слова в приложениях"
+        else:
+            title = "На паузе" if self.paused else ("Авторежим" if auto else "Ручной режим")
+            action = "Продолжить" if self.paused else "Пауза"
+            code = state.get("layout", "—")
+            layout = {"us": "Английская", "ru": "Русская", "ru+mac": "Русская (Mac)"}.get(code, code)
+            subtitle = f"{layout}   ·   Исправлений за сеанс — {state.get('corrections', 0)}"
+            self.auto.set_active(auto)
+            key = state.get("hotkey", "Pause")
+            selected = KEYS.index(key) if key in KEYS else 3
+            self.hotkey.set_selected(selected)
+            self.set_hotkey_hint(selected)
+        self.state.set_title(title)
+        self.state.set_subtitle(subtitle)
+        self.icon.set_from_icon_name("media-playback-pause-symbolic" if self.paused else "input-keyboard-symbolic")
+        self.power.set_label(action)
+        self.power.set_sensitive(True)
+        self.stop.set_visible(self.running)
+        self.hotkey.set_sensitive(self.running)
+        self.auto.set_sensitive(self.running)
+        self.sample.set_sensitive(self.running and not self.paused)
+        example = "руддщ" if state.get("layout", "").split("+")[0] == "ru" else "ghbdtn"
+        if not self.running or self.paused or self.sample.get_text():
+            hint = "Проверка ввода"
+        elif auto:
+            hint = f"Наберите {example} и пробел"
+        else:
+            hint = f"Наберите {example} и исправьте вручную"
+        self.sample.set_title(hint)
+        self.daemon_panel = state.get("panel") == "true"
+        self.update_privacy()
+        if self.running:
+            self.access.set_visible(False)
+        self.updating = False
+
+    def set_hotkey_hint(self, selected):
+        if selected == 2:
+            text = "Дважды левый Shift для исправления, правый для отмены"
+        elif selected == 3:
+            text = "Горячие клавиши отключены"
+        else:
+            text = "Отменить последнее исправление — Shift+" + KEYS[selected]
+        self.hotkey.set_subtitle(text)
+
+    def select_hotkey(self, row, _):
+        if not self.updating:
+            self.change("hotkey", KEYS[row.get_selected()])
+
+    def power_action(self):
+        if self.running:
+            self.change("resume" if self.paused else "pause")
+            return
+        try:
+            daemon = Gio.Subprocess.new([executable("kbd53d")], Gio.SubprocessFlags.NONE)
+        except GLib.Error as error:
+            self.message(error.message)
+            return
+        self.power.set_sensitive(False)
+        self.state.set_title("Запуск…")
+
+        def finished(proc, result):
+            proc.wait_finish(result)
+            if not proc.get_successful() and self.get_visible():
+                self.tool("doctor")
+            self.refresh()
+
+        daemon.wait_async(None, finished)
+        GLib.timeout_add(450, lambda: self.refresh() and GLib.SOURCE_REMOVE)
+
+    def change(self, *args):
+        if self.updating or self.busy:
+            return
+        self.busy = True
+        self.power.set_sensitive(False)
+
+        def done(ok, reply):
+            self.busy = False
+            if not ok:
+                self.message(reply)
+            self.refresh()
+
+        command(args, done)
+
+    def load_startup(self):
+        def done(ok, reply):
+            self.updating = True
+            self.startup.set_active(reply == "OK on")
+            self.startup.set_sensitive(ok)
+            self.updating = False
+
+        command(["autostart", "status"], done)
+
+    def set_startup(self, row, _):
+        if self.updating:
+            return
+        row.set_sensitive(False)
+
+        def done(ok, reply):
+            if not ok:
+                self.message(reply)
+            self.load_startup()
+
+        command(["autostart", "on" if row.get_active() else "off"], done)
+
+    def configure(self):
+        # The user explicitly opens an ordinary terminal. Only kbd53 configure
+        # can ask sudo for permission, and it explains each step on screen.
+        try:
+            line = GLib.shell_quote(executable("kbd53")) + " configure --wait"
+            info = Gio.AppInfo.create_from_commandline(line, "kbd53", Gio.AppInfoCreateFlags.NEEDS_TERMINAL)
+            info.launch([], None)
+        except GLib.Error:
+            self.message("Выполните kbd53 configure в терминале")
+
+    def tool(self, name):
+        def done(ok, reply):
+            if name == "doctor":
+                self.access.set_visible(not ok)
+            elif name == "extension":
+                command(["extension", "--status"], self.extension_status)
+            title = "Диагностика" if name == "doctor" else "Расширение GNOME"
+            dialog = Adw.MessageDialog.new(self, title, None)
+            label = Gtk.Label(label=reply or "Нет ответа", wrap=True, selectable=True,
+                              xalign=0, max_width_chars=54)
+            area = Gtk.ScrolledWindow(min_content_height=180, hscrollbar_policy=Gtk.PolicyType.NEVER)
+            area.set_child(label)
+            dialog.set_extra_child(area)
+            dialog.add_response("close", "Закрыть")
+            dialog.present()
+
+        command([name], done)
+
+
+def activate(app):
+    (app.get_active_window() or Controls(app)).present()
+
+
+if __name__ == "__main__":
+    app = Adw.Application(application_id="io.github.kbd53.ui")
+    app.connect("activate", activate)
+    sys.exit(app.run(sys.argv))

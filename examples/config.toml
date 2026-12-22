@@ -1,0 +1,34 @@
+# ~/.config/kbd53/config.toml
+# Любой параметр можно опустить. Для повторного чтения выполните kbd53 reload.
+
+[general]
+auto = true               # false — только ручное исправление
+hotkey = "Pause"          # Pause, F12, DoubleShift или off
+paused = false            # начать сеанс на паузе
+log_level = "info"
+
+[detection]
+min_word_len = 3          # для авторежима
+max_word_len = 64
+idle_reset_ms = 2000      # пауза посреди слова прерывает автоматическое исправление
+allow_retype = true       # false — только смена раскладки при срабатывании
+return_layout_after_retype = false
+switch_settle_ms = 250    # предельное ожидание подтверждения от рабочего стола
+
+[layouts]
+# Пустой список разрешает все пары. Для ограничения укажите базовые имена
+# раскладок или полные варианты. Пример для английской и русской Mac
+# pairs = [["us", "ru+mac"]]
+pairs = []
+
+[rules]
+dictionaries = ["en", "ru", "de"]
+
+[apps]
+# Идентификаторы приложений GNOME или WM_CLASS на X11
+# blocklist = ["org.gnome.Terminal", "Code"]
+blocklist = []
+
+[ipc]
+# По умолчанию используется $XDG_RUNTIME_DIR/kbd53.sock
+# socket = "/run/user/1000/kbd53-custom.sock"

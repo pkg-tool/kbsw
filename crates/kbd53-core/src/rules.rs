@@ -1,0 +1,444 @@
+//! Shared dictionaries and explicit word and sentence conversion.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use crate::layout::{is_word_char, Layout, LayoutId};
+use crate::replacement::{readings, replacement_text, ReplacementPlan, ReplacementUnit};
+
+/// A lexicon receives the word as typed, preserving case for proper names.
+pub trait Lexicon: Send + Sync + std::fmt::Debug {
+    fn contains(&self, word: &str) -> bool;
+}
+
+impl Lexicon for HashSet<String> {
+    fn contains(&self, word: &str) -> bool {
+        self.contains(word)
+            || (word.chars().any(char::is_uppercase) && self.contains(&word.to_lowercase()))
+    }
+}
+
+/// Clones share word lists between the detector and manual converter.
+#[derive(Debug, Default, Clone)]
+pub struct Dictionaries {
+    by_layout: HashMap<LayoutId, Arc<dyn Lexicon>>,
+}
+
+impl Dictionaries {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, layout: LayoutId, words: HashSet<String>) {
+        self.insert_shared(layout, Arc::new(words));
+    }
+
+    /// Reuse a language dictionary across multiple variants of one layout.
+    pub fn insert_shared(&mut self, layout: LayoutId, words: Arc<dyn Lexicon>) {
+        self.by_layout.insert(layout, words);
+    }
+
+    #[must_use]
+    pub fn contains(&self, layout: LayoutId, word: &str) -> bool {
+        self.by_layout
+            .get(&layout)
+            .is_some_and(|words| words.contains(word))
+    }
+}
+
+/// Extend an already confirmed correction over up to two short words
+/// immediately before it. The caller supplies only the preceding strokes.
+#[must_use]
+pub fn short_prefix(
+    units: &[ReplacementUnit],
+    source: &Layout,
+    target: &Layout,
+    dicts: &Dictionaries,
+) -> Option<ReplacementPlan> {
+    if source.id == target.id || units.last()?.original != ' ' {
+        return None;
+    }
+    let allowed: &[&str] = match (source.language.as_str(), target.language.as_str()) {
+        ("en", "ru") => &[
+            "я", "ты", "вы", "он", "не", "на", "из", "от", "по", "да", "но", "до", "со", "им", "ей",
+        ],
+        ("ru", "en") => &[
+            "i", "a", "an", "am", "as", "be", "by", "do", "he", "is", "it", "me", "my", "no", "of",
+            "on", "or", "so", "to", "we",
+        ],
+        _ => return None,
+    };
+
+    let mut start = units.len();
+    for _ in 0..2 {
+        let Some(last) = units[..start].iter().rposition(|u| u.original != ' ') else {
+            break;
+        };
+        let first = units[..last]
+            .iter()
+            .rposition(|u| u.original == ' ')
+            .map_or(0, |i| i + 1);
+        let word = &units[first..=last];
+        if word.len() > 2
+            || (word.len() == 2 && word[1].original.is_uppercase())
+            || word.iter().any(|u| {
+                !u.original.is_alphabetic()
+                    || source.map.decode(u.raw_code, u.shift) != Some(u.original)
+            })
+            || units[..first]
+                .iter()
+                .rfind(|u| u.original != ' ')
+                .is_some_and(|u| !u.original.is_alphabetic())
+        {
+            break;
+        }
+
+        let typed: String = word.iter().map(|u| u.original).collect();
+        let converted = replacement_text(word, &target.map);
+        // Hunspell accepts every single Latin letter as an abbreviation.
+        // Only override it for the Russian first-person pronoun.
+        let pronoun = matches!(
+            (typed.as_str(), converted.as_str()),
+            ("z", "я") | ("Z", "Я")
+        );
+        if !allowed.contains(&converted.to_lowercase().as_str())
+            || !dicts.contains(target.id, &converted)
+            || (!pronoun && dicts.contains(source.id, &typed))
+        {
+            break;
+        }
+        start = first;
+    }
+
+    (start < units.len()).then(|| ReplacementPlan {
+        target: target.id,
+        text: replacement_text(&units[start..], &target.map),
+        backspaces: units.len() - start,
+    })
+}
+
+// Short abbreviations are common in full dictionaries. Protect "it." and
+// "[it]", but don't read the middle of "\;br" (ёжик) or "[kt," (хлеб)
+// as a separate English word.
+pub(crate) fn plausible_source(units: &[ReplacementUnit], core: &str) -> bool {
+    let len = core.chars().count();
+    if len == units.len() || len >= 3 {
+        return true;
+    }
+    let visible: String = units.iter().map(|unit| unit.original).collect();
+    let punctuation = ['.', ',', '!', '?', ':', ';', '…'];
+    let bare = visible.trim_end_matches(punctuation);
+    bare == core
+        || [
+            ('"', '"'),
+            ('\'', '\''),
+            ('(', ')'),
+            ('[', ']'),
+            ('{', '}'),
+            ('«', '»'),
+            ('“', '”'),
+        ]
+        .into_iter()
+        .any(|(open, close)| {
+            bare.strip_prefix(open)
+                .and_then(|s| s.strip_suffix(close))
+                .is_some_and(|inner| inner.trim_end_matches(punctuation) == core)
+        })
+}
+
+/// Convert only the word nearest the caret, replaying its visible suffix.
+/// A manual request always leaves the current layout, even for known words.
+#[must_use]
+pub fn previous_word_plan(
+    units: &[ReplacementUnit],
+    current: LayoutId,
+    layouts: &[Layout],
+    dicts: &Dictionaries,
+) -> Option<ReplacementPlan> {
+    let index = layouts.iter().position(|layout| layout.id == current)?;
+    let last = units.iter().rposition(|unit| is_word_char(unit.original))?;
+    let start = units[..last]
+        .iter()
+        .rposition(|unit| !is_word_char(unit.original))
+        .map_or(0, |i| i + 1);
+    let suffix = &units[last + 1..];
+    if suffix.iter().any(|unit| unit.original.is_control()) {
+        return None;
+    }
+    let end = last
+        + 1
+        + suffix
+            .iter()
+            .take_while(|unit| !unit.original.is_whitespace())
+            .count();
+    let word = &units[start..end];
+    let mut choice = None;
+    for target in layouts[index + 1..].iter().chain(&layouts[..index]) {
+        // A visible comma might be a Russian б. Try the entire run
+        // before treating punctuation inside the word as a boundary.
+        let boundary = units[..start].iter().rposition(|unit| {
+            unit.original.is_whitespace()
+                || unit.original.is_control()
+                || (!is_word_char(unit.original)
+                    && !target
+                        .map
+                        .decode(unit.raw_code, unit.shift)
+                        .is_some_and(is_word_char))
+        });
+        let wide_start = boundary.map_or(0, |i| i + 1);
+        let wider = (wide_start != start).then_some(&units[wide_start..end]);
+        let mut candidates = wider
+            .into_iter()
+            .chain([word])
+            .flat_map(|run| readings(run, target));
+        if let Some(plan) = candidates.find(|plan| dicts.contains(target.id, &plan.target_core)) {
+            choice = Some((target.id, plan));
+            break;
+        }
+        if choice.is_none() {
+            // Even invented names can contain б, ю, ж, х or ъ. Preserve
+            // a recognised preceding word in "test,qzz" without cutting
+            // an unknown "qz,zx" down to its last two letters.
+            let mut prefix = String::new();
+            let mut fallback = wide_start;
+            for (i, unit) in units[wide_start..start].iter().enumerate() {
+                if is_word_char(unit.original) {
+                    prefix.push(unit.original);
+                } else {
+                    if !prefix.is_empty() && dicts.contains(current, &prefix) {
+                        fallback = wide_start + i + 1;
+                    }
+                    prefix.clear();
+                }
+            }
+            choice = readings(&units[fallback..end], target)
+                .last()
+                .map(|plan| (target.id, plan));
+        }
+    }
+    let (target, plan) = choice?;
+    let mut text = plan.text;
+    text.extend(units[end..].iter().map(|unit| unit.original));
+    Some(ReplacementPlan {
+        target,
+        text,
+        backspaces: plan.backspaces + (units.len() - end),
+    })
+}
+
+/// Render and score the same text. Replaying a trailing `.` blindly in
+/// Russian would turn `ghbdtn.` into `приветю` and also lose a dictionary hit.
+fn render_sentence(
+    units: &[ReplacementUnit],
+    target: &Layout,
+    dicts: &Dictionaries,
+) -> (String, usize) {
+    let mut text = String::with_capacity(units.len());
+    let mut hits = 0;
+    for run in units.chunk_by(|a, b| a.original.is_whitespace() == b.original.is_whitespace()) {
+        if run[0].original.is_whitespace() {
+            text.extend(run.iter().map(|unit| unit.original));
+        } else if let Some(plan) = readings(run, target).find(|plan| {
+            (plan.target_core != plan.source_core || plausible_source(run, &plan.source_core))
+                && dicts.contains(target.id, &plan.target_core)
+        }) {
+            hits += 1;
+            text.extend(
+                run[..run.len() - plan.backspaces]
+                    .iter()
+                    .map(|unit| unit.original),
+            );
+            text.push_str(&plan.text);
+        } else {
+            text.push_str(&replacement_text(run, &target.map));
+        }
+    }
+    (text, hits)
+}
+
+/// Plan a user-requested conversion of the entire buffered sentence.
+#[must_use]
+pub fn sentence_plan(
+    units: &[ReplacementUnit],
+    target: &Layout,
+    dicts: &Dictionaries,
+) -> ReplacementPlan {
+    let (text, _) = render_sentence(units, target, dicts);
+    ReplacementPlan {
+        target: target.id,
+        text,
+        backspaces: units.len(),
+    }
+}
+
+/// Prefer the layout with the most recognised words. In a tie prefer
+/// the text already on screen to an unnecessary rewrite.
+#[must_use]
+pub fn best_layout_for_replacement_units(
+    units: &[ReplacementUnit],
+    layouts: &[Layout],
+    dicts: &Dictionaries,
+) -> Option<LayoutId> {
+    let mut best = None;
+    let mut score = (0, false);
+    for layout in layouts {
+        let (text, hits) = render_sentence(units, layout, dicts);
+        let same_text = text.chars().eq(units.iter().map(|u| u.original));
+        if hits > 0 && (hits, same_text) > score {
+            score = (hits, same_text);
+            best = Some(layout.id);
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::LayoutMap;
+
+    fn en_layout() -> Layout {
+        let mut m = LayoutMap::new();
+        // Pairs (code/lower/upper) for the word "test".
+        m.insert(20, 't', 'T');
+        m.insert(18, 'e', 'E');
+        m.insert(31, 's', 'S');
+        m.insert(37, 'k', 'K');
+        m.insert(51, ',', '<');
+        m.insert(52, '.', '>');
+        m.insert(8, '7', '&');
+        Layout {
+            id: LayoutId(0),
+            code: "us".into(),
+            language: "en".into(),
+            display_name: "English".into(),
+            map: m,
+        }
+    }
+
+    fn ru_layout() -> Layout {
+        let mut m = LayoutMap::new();
+        m.insert(20, 'е', 'Е');
+        m.insert(18, 'у', 'У');
+        m.insert(31, 'ы', 'Ы');
+        m.insert(37, 'л', 'Л');
+        m.insert(51, 'б', 'Б');
+        m.insert(52, 'ю', 'Ю');
+        m.insert(8, '7', '.');
+        Layout {
+            id: LayoutId(1),
+            code: "ru".into(),
+            language: "ru".into(),
+            display_name: "Russian".into(),
+            map: m,
+        }
+    }
+
+    fn typed(layout: &Layout, text: &str) -> Vec<ReplacementUnit> {
+        text.chars()
+            .map(|ch| {
+                let (code, shift) = layout.map.encode(ch).unwrap_or((57, false));
+                ReplacementUnit::new(code, shift, ch)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn short_source_words_need_their_own_boundaries() {
+        let layout = en_layout();
+        for (text, core, valid) in [
+            ("[kt,", "kt", false),
+            ("\\;br", "br", false),
+            ("it.", "it", true),
+            ("[it],", "it", true),
+        ] {
+            assert_eq!(
+                plausible_source(&typed(&layout, text), core),
+                valid,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_word_replaces_only_the_visible_suffix_even_for_valid_or_unknown_words() {
+        let layouts = [en_layout(), ru_layout()];
+        let mut dicts = Dictionaries::new();
+        dicts.insert(LayoutId(0), ["test".into()].into());
+        for (input, expected) in [
+            ("test Test", "Еуые"),
+            ("test,Test,  ", "Еуые,  "),
+            ("test TESS& ", "ЕУЫЫ. "),
+        ] {
+            let units = typed(&layouts[0], input);
+            let plan = previous_word_plan(&units, LayoutId(0), &layouts, &dicts).unwrap();
+            assert_eq!(plan.target, LayoutId(1));
+            assert_eq!(plan.text, expected);
+            assert_eq!(plan.backspaces, expected.chars().count());
+        }
+    }
+
+    #[test]
+    fn manual_word_decodes_letters_on_punctuation_keys_and_keeps_final_period() {
+        let layouts = [en_layout(), ru_layout()];
+        let mut dicts = Dictionaries::new();
+        dicts.insert(LayoutId(1), ["люблю".into()].into());
+        let units = typed(&layouts[0], "test K.,k..  ");
+        let plan = previous_word_plan(&units, LayoutId(0), &layouts, &dicts).unwrap();
+        assert_eq!(plan.text, "Люблю.  ");
+        assert_eq!(plan.backspaces, 8);
+    }
+
+    #[test]
+    fn manual_word_prefers_a_known_translation_then_falls_back_to_the_next_layout() {
+        let mut third = en_layout();
+        third.id = LayoutId(8);
+        third.map.insert(20, 'z', 'Z');
+        let layouts = [en_layout(), ru_layout(), third];
+        let units = typed(&layouts[1], "Еуые ");
+        let mut dicts = Dictionaries::new();
+        let plan = previous_word_plan(&units, LayoutId(1), &layouts, &dicts).unwrap();
+        assert_eq!(plan.target, LayoutId(8));
+        assert_eq!(plan.text, "Zesz ");
+        dicts.insert(LayoutId(0), ["test".into()].into());
+        let plan = previous_word_plan(&units, LayoutId(1), &layouts, &dicts).unwrap();
+        assert_eq!(plan.target, LayoutId(0));
+        assert_eq!(plan.text, "Test ");
+    }
+
+    #[test]
+    fn manual_word_wont_erase_through_a_control_or_without_a_word() {
+        let layouts = [en_layout(), ru_layout()];
+        for input in ["", " ... ", "test\n "] {
+            let units = typed(&layouts[0], input);
+            assert!(
+                previous_word_plan(&units, LayoutId(0), &layouts, &Dictionaries::new()).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn best_layout_for_replacement_units_preserves_unmapped_separators() {
+        let mut dicts = Dictionaries::new();
+        dicts.insert(LayoutId(0), ["test".into()].into());
+
+        let layouts = [en_layout(), ru_layout()];
+        let units = [
+            ReplacementUnit::new(20, false, 'е'),
+            ReplacementUnit::new(18, false, 'у'),
+            ReplacementUnit::new(31, false, 'ы'),
+            ReplacementUnit::new(20, false, 'е'),
+            ReplacementUnit::new(57, false, ' '),
+            ReplacementUnit::new(20, false, 'е'),
+            ReplacementUnit::new(18, false, 'у'),
+            ReplacementUnit::new(31, false, 'ы'),
+            ReplacementUnit::new(20, false, 'е'),
+        ];
+
+        assert_eq!(
+            best_layout_for_replacement_units(&units, &layouts, &dicts),
+            Some(LayoutId(0))
+        );
+    }
+}
