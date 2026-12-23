@@ -16,12 +16,15 @@ info="$app/Contents/Info.plist"
 plutil -lint "$info"
 codesign --verify --deep --strict --verbose=2 "$app"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")
+cpu=$(uname -m)
 for name in kbd53-ui kbd53; do
     binary="$app/Contents/MacOS/$name"
     lipo -info "$binary"
-    if [[ "$(lipo -archs "$binary")" == *"$(uname -m)"* ]]; then
-        [[ $("$binary" --version) == "$name $version" ]]
-        echo "PASS $name $version started on $(uname -m)"
+    archs=$(lipo -archs "$binary")
+    if [[ " $archs " == *" $cpu "* ]]; then
+        actual=$("$binary" --version)
+        [[ $actual == "$name $version" ]]
+        echo "PASS $actual started on $cpu"
     else
         echo "Skipped startup of $name for a different CPU"
     fi

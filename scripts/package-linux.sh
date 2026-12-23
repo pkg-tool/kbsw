@@ -108,7 +108,8 @@ archive -C "$stage" "$name" > "$stage/$name.tar.gz"
 (
     cd "$root"
     shopt -s globstar nullglob
-    files=(.cargo/mutants.toml .gitignore Cargo.toml Cargo.lock Makefile {README,TESTING,DESIGN,ROADMAP}.md LICENSE
+    files=(.cargo/mutants.toml .github/workflows/release.yml .gitignore
+           Cargo.toml Cargo.lock Makefile {README,TESTING,DESIGN,ROADMAP}.md LICENSE
            bin/*/Cargo.toml bin/*/build.rs bin/*/src/**/*.{rs,m}
            crates/*/Cargo.toml crates/*/build.rs crates/*/{src,tests}/**/*.{rs,m}
            dicts/{en,ru,de}.txt examples/config.toml packaging/udev/*.rules

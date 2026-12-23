@@ -1,5 +1,26 @@
 # Проверка kbd53
 
+## Automated releases
+
+[Build and release](.github/workflows/release.yml) runs on branch pushes and pull requests.
+Ubuntu 24.04 builds and tests the Debian package, portable archive and source bundle.
+An Apple Silicon runner builds both ZIPs, mounts the compressed DMGs read-only,
+checks the app signature and runs both executables with `--version`.
+Interactive keyboard input and macOS permission prompts still need a desktop test.
+
+After both jobs pass on the current tip of `pkg-tool/kbsw` master, GitHub Actions publishes the
+stable version from `[workspace.package]` in `Cargo.toml`. Keep `Cargo.lock`
+in sync when changing versions. No manual tag, upload or personal token is required.
+Only the release job receives write access. It checks GitHub's SHA-256 digests
+for all seven packages and `SHA256SUMS` before making the draft public.
+Repeating a build preserves the published files. A later successful run can
+finish an interrupted draft owned by the workflow.
+
+Run `python3 tests/test_release.py` with Python 3.11+ to test publication offline.
+On macOS, `make macos-dmg MACOS_ARCH=arm64` builds an Apple Silicon image.
+Use `make macos-dmg` for Universal. The app has an ad hoc signature and no
+Developer ID or Apple notarization.
+
 ## Перед сборкой
 
 Работайте из корня проекта. Сборка и обычные тесты проходят с Rust 1.85 и новее. Для полного прогона нужны зависимости из [README](README.md), Clippy и rustfmt. Если утилита cargo-mutants ещё не установлена, выполните `make install-mutants`. Эта цель собирает версию 27.1.0 в `target/tools` и требует Rust 1.88 или новее. Для самой программы утилита не нужна.

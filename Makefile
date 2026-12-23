@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := release
-.PHONY: linux macos install-zigbuild install-rcodesign check-macos build release archive package package-offline check-package run daemon ui stop doctor configure install-dicts test lint fmt install-mutants mutants verify
+.PHONY: linux macos macos-dmg install-zigbuild install-rcodesign check-macos build release archive package package-offline check-package run daemon ui stop doctor configure install-dicts test lint fmt install-mutants mutants verify
 
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
@@ -33,6 +33,15 @@ linux:
 
 macos:
 	./scripts/build-release.sh --macos --package
+
+ifeq ($(shell uname -s),Darwin)
+macos-dmg: macos
+	./scripts/macos-dmg.sh "$(MACOS_PACKAGE)"
+else
+macos-dmg:
+	@echo "Building a DMG requires macOS and hdiutil." >&2
+	@exit 2
+endif
 
 archive:
 	./scripts/build-release.sh --archive-only

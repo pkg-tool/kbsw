@@ -1,5 +1,7 @@
 # kbsw — переключатель раскладки kbd53 для Linux и macOS
 
+[Download for Linux and macOS](https://github.com/pkg-tool/kbsw/releases/latest) · [Build status](https://github.com/pkg-tool/kbsw/actions/workflows/release.yml) · [Release process](TESTING.md#automated-releases)
+
 Наберите `ghbdtn` в английской раскладке и нажмите пробел. kbd53 заменит слово на «привет», сохранит пробел и переключится на русский язык. В обратную сторону `руддщ` превратится в `hello`. Можно исправлять автоматически, по горячей клавише или через меню GNOME.
 
 В версии 9.2.1 у Linux и macOS одно окно настроек на [egui и eframe](https://github.com/emilk/egui/blob/main/crates/eframe/README.md). В нём можно выбрать клавишу, включить автоисправление и проверить результат прямо в поле ввода.
@@ -7,7 +9,7 @@
 | Платформа | Что выбрать | Состояние |
 | --- | --- | --- |
 | [Linux x86-64](#установка-на-ubuntu) | `.deb` или [переносимый архив](#переносимый-архив) | Проверено в GNOME на Wayland и в X11. Для сборки под Ubuntu 24.04 и новее используйте `LINUX_GLIBC=2.39`. |
-| [macOS 12+](#установка-на-macos) | `kbd53-9.2.1-macos-universal.zip` для Apple Silicon и Intel | Экспериментальная сборка. Проверены обе архитектуры, содержимое и хеши подписи. Нативный ввод и разрешения требуют проверки на Mac. |
+| [macOS 12+](#установка-на-macos) | Apple Silicon → `arm64.dmg` · Intel → `universal.dmg` · ZIP | Экспериментальная сборка. Проверены обе архитектуры, содержимое и хеши подписи. Нативный ввод и разрешения требуют проверки на Mac. |
 
 [Сборка обеих версий из исходников](#сборка-из-исходников) · [Проверки](TESTING.md) · [Как это работает](DESIGN.md) · [Roadmap](ROADMAP.md)
 
@@ -33,7 +35,7 @@ sudo apt install ./kbd53_9.2.1_amd64.deb
 
 ## Установка на macOS
 
-1. Распакуйте `kbd53-9.2.1-macos-universal.zip` и перенесите `kbd53.app` в «Программы». Сборка подписана локально (ad hoc). Она предназначена для тестирования, у неё нет подписи Developer ID и [нотариализации Apple](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/). macOS может заблокировать загруженную копию.
+1. Откройте DMG или распакуйте ZIP из [GitHub Releases](https://github.com/pkg-tool/kbsw/releases/latest) и перенесите `kbd53.app` в «Программы». Сборка подписана локально (ad hoc). Она предназначена для тестирования, у неё нет подписи Developer ID и [нотариализации Apple](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/). macOS может заблокировать загруженную копию.
 2. Добавьте в настройках клавиатуры две обычные раскладки, например **ABC** и **Русская**. Запустите `kbd53.app`.
 3. Разрешите приложению **Мониторинг ввода** и **Универсальный доступ**. Первый нужен для горячих клавиш и распознавания слова, второй — для проверки фокуса и замены. Кнопка **Открыть** ведёт к соответствующему разделу системных настроек. Если macOS предложит перезапустить приложение, сделайте это.
 4. После выдачи прав служба стартует автоматически. Наберите `ghbdtn` и пробел в поле **Проверка ввода**. Закрытие окна оставляет значок клавиатуры в строке меню. Через него можно вернуться к настройкам, включить паузу или завершить приложение.
@@ -86,6 +88,7 @@ Enter, Tab, перемещение курсора, выделение, обыч�
 | --- | --- |
 | `make linux` | Linux x86-64, пакет Debian, переносимый архив, исходники и `SHA256SUMS` в `dist/`. |
 | `make macos` | ZIP с `kbd53.app` для Apple Silicon и Intel. |
+| `make macos-dmg` · `make macos-dmg MACOS_ARCH=arm64` | macOS only. Build the ZIP and verify the mounted Universal or Apple Silicon disk image. |
 | `make macos MACOS_ARCH=arm64` или `make macos MACOS_ARCH=x86_64` | ZIP для одной архитектуры. Достаточно установить соответствующую цель Rust. |
 | `make package PLATFORM=all LINUX_GLIBC=2.39` | На Linux собирает все пакеты и общий `SHA256SUMS`. |
 | `make release PLATFORM=macos` | Оптимизированные исполняемые файлы без упаковки. Для обычного запуска на Mac используйте `.app`. |

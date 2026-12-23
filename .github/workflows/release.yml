@@ -1,0 +1,114 @@
+name: Build and release
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: '1.95.0'
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  linux:
+    name: Linux x86-64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build and package test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libdbus-1-dev libxkbcommon-dev xkb-data \
+            libxkbcommon-x11-0 libgl1 libegl1 libwayland-client0 libx11-6 \
+            libxi6 libxrandr2 libxcursor1 fakeroot desktop-file-utils
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Check formatting, lint and run tests
+        run: |
+          cargo fmt --all -- --check
+          make lint test
+          python3 tests/test_release.py
+      - name: Build and test the Debian package, portable archive and sources
+        run: |
+          export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          make linux
+          make check-package PLATFORM=linux
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-linux
+          path: |
+            dist/kbd53_*_amd64.deb
+            dist/kbd53-*-linux-x86_64.tar.gz
+            dist/kbd53-*-source.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  macos:
+    name: macOS Apple Silicon and Universal
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install Rust targets
+        run: |
+          test "$(uname -m)" = arm64
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-apple-darwin
+          cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Run native tests
+        run: cargo test --locked --workspace --exclude kbd53-linux
+      - name: Build, mount and verify both disk images
+        run: |
+          export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)
+          make macos-dmg MACOS_ARCH=arm64
+          make macos-dmg MACOS_ARCH=universal
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-macos
+          path: |
+            dist/kbd53-*-macos-*.zip
+            dist/kbd53-*-macos-*.dmg
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
+  release:
+    name: Publish new version
+    needs: [linux, macos]
+    if: github.event_name == 'push' && github.repository == 'pkg-tool/kbsw' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-kbd53
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: dist
+      - name: Verify the complete set and publish once per Cargo version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/publish.py

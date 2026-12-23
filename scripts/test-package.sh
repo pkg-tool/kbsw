@@ -43,6 +43,7 @@ cmp packaging/kbd53.png "$prefix/share/icons/hicolor/512x512/apps/kbd53.png"
 cmp bin/kbd53-ui/src/menu.m "$src/bin/kbd53-ui/src/menu.m"
 cmp crates/kbd53-macos/src/desktop.m "$src/crates/kbd53-macos/src/desktop.m"
 cmp "$src/Cargo.lock" Cargo.lock
+cmp "$src/.github/workflows/release.yml" .github/workflows/release.yml
 for path in .git .claude .codex .agents .aws .ssh .env .omx KBDSwitcher.c target dist; do
     test ! -e "$src/$path"
 done
