@@ -56,14 +56,11 @@ jobs:
 
   macos:
     name: macOS Apple Silicon and Universal
-    runs-on: macos-26
+    # Intel hosts can cross-compile arm64 with Xcode even when GitHub
+    # cannot allocate an Apple Silicon runner.
+    runs-on: macos-26-intel
     timeout-minutes: 60
-    outputs:
-      started: ${{ steps.runner.outputs.started }}
-    steps: &macos-steps
-      - name: Record runner assignment
-        id: runner
-        run: echo "started=true" >> "$GITHUB_OUTPUT"
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -93,25 +90,10 @@ jobs:
           retention-days: 7
           overwrite: true
 
-  # GitHub can cancel an unassigned arm64 job when capacity runs out.
-  # Use another pool only if the original runner never started the build.
-  macos_fallback:
-    name: macOS Apple Silicon and Universal (Intel host)
-    needs: macos
-    if: >-
-      !cancelled() && needs.macos.outputs.started != 'true' &&
-      (needs.macos.result == 'cancelled' || needs.macos.result == 'failure')
-    runs-on: macos-26-intel
-    timeout-minutes: 60
-    steps: *macos-steps
-
   release:
     name: Publish new version
-    needs: [linux, macos, macos_fallback]
-    if: >-
-      !cancelled() && github.event_name == 'push' && github.repository == 'pkg-tool/kbsw' &&
-      github.ref == 'refs/heads/master' && needs.linux.result == 'success' &&
-      (needs.macos.result == 'success' || needs.macos_fallback.result == 'success')
+    needs: [linux, macos]
+    if: github.event_name == 'push' && github.repository == 'pkg-tool/kbsw' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
