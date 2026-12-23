@@ -20,8 +20,13 @@ path = "src/main.rs"
 kbd53-app = { workspace = true }
 kbd53-config = { workspace = true }
 clap = { workspace = true }
-kbd53-linux = { workspace = true }
 kbd53-platform = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kbd53-linux.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+kbd53-macos.workspace = true
 
 [dev-dependencies]
 tempfile = { workspace = true }

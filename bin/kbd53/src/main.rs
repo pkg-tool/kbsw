@@ -1,11 +1,17 @@
+#[cfg(target_os = "linux")]
 mod extension;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use kbd53_app::{ipc, setup};
-use kbd53_linux::XdgAutoLaunch;
+use kbd53_app::ipc;
+#[cfg(target_os = "linux")]
+use kbd53_app::setup;
+#[cfg(target_os = "linux")]
+use kbd53_linux::XdgAutoLaunch as LoginItem;
+#[cfg(target_os = "macos")]
+use kbd53_macos::autolaunch::LoginItem;
 use kbd53_platform::AutoLaunch;
 
 #[derive(Parser)]
@@ -44,10 +50,12 @@ enum Cmd {
     Convert,
     /// Вернуть последнее исправление до следующего ввода.
     Undo,
-    /// Клавиша исправления — Pause, F12, DoubleShift или off.
+    /// Клавиша исправления — Pause (F15 на Mac), F12, DoubleShift или off.
     Hotkey { key: String },
     /// Включить или выключить автоисправление. Ручной режим остаётся доступен.
     Auto { mode: Toggle },
+    /// Переключать раскладки по кругу при повторном исправлении слова.
+    Cycle { mode: Toggle },
     /// Приостановить обработку ввода и забыть набранное.
     Pause,
     /// Продолжить обработку ввода.
@@ -64,13 +72,14 @@ enum Cmd {
     Quit,
     /// Проверить доступ к устройствам, раскладки и словари.
     Doctor,
-    /// Настроить права, расширение GNOME и обновить путь включённого автозапуска.
+    /// Открыть настройку доступа к клавиатуре.
     Configure {
         /// Оставить терминал открытым для чтения инструкций.
         #[arg(long)]
         wait: bool,
     },
     /// Включить расширение kbd53 для GNOME или изменить его состояние.
+    #[cfg(target_os = "linux")]
     Extension {
         /// Проверить, отвечает ли расширение, без установки и изменения настроек.
         #[arg(long, conflicts_with = "disable")]
@@ -106,13 +115,15 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     let line = match cli.cmd {
+        #[cfg(target_os = "linux")]
         Cmd::Doctor => return Ok(setup::doctor(&kbd53_config::load(cli.config.as_deref())?)),
+        #[cfg(target_os = "linux")]
         Cmd::Configure { .. } => {
             setup::configure_permissions()?;
             if extension::is_gnome() {
                 extension::enable()?;
             }
-            if XdgAutoLaunch::new()?.refresh()? {
+            if LoginItem::new()?.refresh()? {
                 println!("Автозапуск обновлён для текущей установки kbd53.");
             }
             let ui = std::env::current_exe()?.with_file_name("kbd53-ui");
@@ -123,6 +134,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             }
             return Ok(true);
         }
+        #[cfg(target_os = "linux")]
         Cmd::Extension { status, disable } => {
             if status {
                 extension::status();
@@ -133,8 +145,32 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
             }
             return Ok(true);
         }
+        #[cfg(target_os = "macos")]
+        Cmd::Configure { .. } => {
+            use std::os::unix::process::CommandExt;
+            let binary = std::env::current_exe()?.with_file_name("kbd53-ui");
+            let mut action = std::process::Command::new(binary);
+            if let Some(path) = cli.config {
+                action.arg("--config").arg(path);
+            }
+            return Err(action.exec().into());
+        }
+        #[cfg(target_os = "macos")]
+        Cmd::Doctor => {
+            let config = kbd53_config::load(cli.config.as_deref())?;
+            let socket = cli.socket.unwrap_or_else(|| ipc::socket_path(&config));
+            println!("Конфигурация kbd53 корректна. Разрешения проверяются в окне приложения.");
+            if let Ok(layouts) = ipc::send(&socket, "LAYOUTS") {
+                if let Some(names) = layouts.strip_prefix("OK ") {
+                    println!("Доступные источники ввода — {names}");
+                    return Ok(true);
+                }
+            }
+            println!("Служба не отвечает. Откройте kbd53.app и проверьте разрешения «Универсальный доступ» и «Мониторинг ввода».");
+            return Ok(false);
+        }
         Cmd::Autostart { mode } => {
-            let launcher = XdgAutoLaunch::new()?.with_config(cli.config.as_deref())?;
+            let launcher = LoginItem::new()?.with_config(cli.config.as_deref())?;
             match mode {
                 Startup::On => launcher.enable()?,
                 Startup::Off => launcher.disable()?,
@@ -150,6 +186,8 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Cmd::Undo => "UNDO".into(),
         Cmd::Auto { mode: Toggle::On } => "AUTO ON".into(),
         Cmd::Auto { mode: Toggle::Off } => "AUTO OFF".into(),
+        Cmd::Cycle { mode: Toggle::On } => "CYCLE ON".into(),
+        Cmd::Cycle { mode: Toggle::Off } => "CYCLE OFF".into(),
         Cmd::Pause => "PAUSE".into(),
         Cmd::Resume => "RESUME".into(),
         Cmd::Reload => "RELOAD".into(),
@@ -164,7 +202,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     };
     let result = ipc::send(&socket, &line).map_err(|e| {
         format!(
-            "Нет ответа от kbd53d ({}). Запустите kbd53d. {e}",
+            "Нет ответа от kbd53d ({}). Откройте kbd53 и запустите службу. {e}",
             socket.display()
         )
     })?;

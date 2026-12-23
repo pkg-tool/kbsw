@@ -101,7 +101,10 @@ fn test_harness(
             config_path: None,
             version: "test",
             last_toggle: None,
+            layout_known: true,
             layout_toggle_keys: Vec::new(),
+            last_word: None,
+            caps_interrupted: false,
             sentence_units: Vec::new(),
             sentence_last_event: None,
             dicts,
@@ -271,13 +274,17 @@ fn physical_toggle_precedes_desktop_update_but_expires() {
     h.state.observe_toggle();
     h.state.refresh_context().unwrap();
     assert_eq!(h.state.current_layout, DE);
-    h.state.last_toggle = Some((US, Instant::now() - TOGGLE_GRACE));
-    h.state.refresh_context().unwrap();
+    let boundary = h.state.last_toggle.unwrap() + TOGGLE_GRACE;
+    h.state
+        .observe_layout(US, boundary - Duration::from_nanos(1));
+    assert_eq!(h.state.current_layout, DE);
+    h.state.observe_layout(US, boundary);
     assert_eq!(h.state.current_layout, US);
 }
 
 const RU: LayoutId = LayoutId(1);
 const GHBDTN: [u32; 6] = [34, 35, 48, 32, 20, 49];
+const CAPS: u32 = 58;
 
 fn typing() -> TestHarness {
     let layouts = [(US, "us", "en"), (RU, "ru+mac", "ru")].map(|(id, name, language)| Layout {
@@ -312,10 +319,10 @@ impl TestHarness {
 
     fn type_keys(&mut self, codes: &[u32]) {
         for &code in codes {
-            let modifiers = if matches!(code, 42 | 54) {
-                ModState::SHIFT
-            } else {
-                ModState::NONE
+            let modifiers = match code {
+                42 | 54 => ModState::SHIFT,
+                CAPS => ModState::CAPS_LOCK,
+                _ => ModState::NONE,
             };
             self.key(code, EventKind::Press, modifiers);
             self.key(code, EventKind::Release, ModState::NONE);
@@ -381,6 +388,858 @@ fn double_shift_preserves_the_previous_word_and_undo_is_one_shot() {
 }
 
 #[test]
+fn caps_pair_preserves_the_word_cycle_and_undo_for_every_shortcut() {
+    for (hotkey, keys) in [
+        (Hotkey::DoubleShift, &[42, 42][..]),
+        (Hotkey::F12, &[F12][..]),
+        (Hotkey::Pause, &[PAUSE][..]),
+    ] {
+        for toggles in [vec![CAPS], vec![]] {
+            let mut h = typing();
+            h.state.layout_toggle_keys = toggles;
+            h.state.cfg.general.hotkey = hotkey;
+            h.state.cfg.general.auto = false;
+            h.state.cfg.general.cycle_word = true;
+            h.type_keys(&[35, 18, 38, 38, 24, 57]);
+            h.type_keys(&GHBDTN);
+            h.type_keys(&[52, 57, 57]);
+            for _ in 0..2 {
+                h.type_keys(&[CAPS, CAPS]);
+                h.type_keys(keys);
+            }
+            h.type_keys(&[CAPS, CAPS]);
+            assert_eq!(undo(&mut h.state).unwrap(), "undone");
+            assert_eq!(
+                *h.calls.lock().unwrap(),
+                [
+                    Backspace(9),
+                    Text("привет.  ".into()),
+                    Backspace(9),
+                    Text("ghbdtn.  ".into()),
+                    Backspace(9),
+                    Text("привет.  ".into()),
+                ],
+                "{hotkey:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn caps_switch_before_correction_uses_the_layout_that_typed_the_word() {
+    for cycle in [false, true] {
+        let mut h = typing();
+        h.state.cfg.general.hotkey = Hotkey::DoubleShift;
+        h.state.cfg.general.cycle_word = cycle;
+        h.state.layout_toggle_keys = vec![CAPS];
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[CAPS]);
+        *h.active.lock().unwrap() = RU;
+        h.type_keys(&[42, 42]);
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [Backspace(6), Text("привет".into())]
+        );
+        assert!(h.switches.lock().unwrap().is_empty());
+        h.type_keys(&[54, 54]);
+        assert_eq!(h.calls.lock().unwrap().last(), Some(&Text("ghbdtn".into())));
+        assert_eq!(h.state.current_layout, RU, "restore the user's keyboard");
+    }
+}
+
+#[test]
+fn caps_cycle_uses_the_typed_layout_even_after_two_toggles_across_three_layouts() {
+    let mut h = typing_with_german();
+    h.state.layout_toggle_keys = vec![CAPS];
+    h.type_keys(&[21, CAPS, CAPS]); // Y in US, Z in DE. The keyboard is now Russian.
+    for delayed in [US, LayoutId(8)] {
+        h.state.observe_layout(delayed, Instant::now());
+        assert_eq!(h.state.current_layout, RU);
+    }
+    *h.active.lock().unwrap() = RU;
+    h.type_keys(&[PAUSE]);
+    assert_eq!(*h.calls.lock().unwrap(), [Backspace(1), Text("z".into())]);
+    assert_eq!(h.state.current_layout, LayoutId(8));
+}
+
+#[test]
+fn an_unconfirmed_physical_toggle_cannot_trigger_a_second_switch_or_erase() {
+    let mut h = typing_with_german();
+    h.state.layout_toggle_keys = vec![CAPS];
+    h.type_keys(&[21, CAPS, CAPS]);
+    *h.active.lock().unwrap() = LayoutId(8); // Only the first toggle has reached the desktop.
+    assert!(apply_word(&mut h.state, 1).is_err());
+    assert!(h.switches.lock().unwrap().is_empty());
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn caps_after_an_external_switch_uses_the_desktop_group() {
+    for (code, mods) in [(57, ModState::META), (RawKeyEvent::POINTER, ModState::NONE)] {
+        let mut h = typing();
+        h.state.layout_toggle_keys = vec![CAPS];
+        h.type_keys(&GHBDTN);
+        h.key(code, EventKind::Press, mods);
+        h.key(code, EventKind::Release, ModState::NONE);
+        // The user selected RU outside the service, then switched back to US.
+        *h.active.lock().unwrap() = RU;
+        h.type_keys(&[CAPS]);
+        *h.active.lock().unwrap() = US;
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[PAUSE]);
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [Backspace(6), Text("привет".into())]
+        );
+    }
+}
+
+#[test]
+fn caps_cannot_offer_a_manual_edit_while_the_lock_is_active_or_held() {
+    let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
+    h.type_keys(&[57]);
+    assert_eq!(h.state.manual_actions(), (false, false));
+    h.type_keys(&GHBDTN);
+    assert_eq!(h.state.manual_actions(), (true, false));
+    h.type_keys(&[PAUSE, CAPS]);
+    assert_eq!(h.state.manual_actions(), (false, false));
+    assert!(apply_word(&mut h.state, 1).is_err());
+    h.key(CAPS, EventKind::Press, ModState::CAPS_LOCK);
+    assert_eq!(h.state.manual_actions(), (false, false));
+    h.key(CAPS, EventKind::Release, ModState::NONE);
+    assert_eq!(h.state.manual_actions(), (true, true));
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(6), Text("привет".into())]
+    );
+    h.key(CAPS, EventKind::Press, ModState::CTRL | ModState::CAPS_LOCK);
+    h.key(CAPS, EventKind::Release, ModState::NONE);
+    assert!(
+        !h.state.has_history(),
+        "a modified Caps tap may be a command"
+    );
+}
+
+#[test]
+fn the_pending_command_expires_independently_of_the_word() {
+    let mut h = typing();
+    h.type_keys(&GHBDTN);
+    let when = Instant::now();
+    h.state.queue_shortcut(false, when);
+    h.state.expire(when + EDIT_DEADLINE);
+    assert!(h.state.pending.is_some());
+    h.state
+        .expire(when + EDIT_DEADLINE + Duration::from_nanos(1));
+    assert!(h.state.pending.is_none());
+    let boundary = h.state.sentence_last_event.unwrap() + SENTENCE_IDLE;
+    h.state.expire(boundary);
+    assert!(!h.state.sentence_units.is_empty());
+    h.state.expire(boundary + Duration::from_nanos(1));
+    assert!(h.state.sentence_units.is_empty());
+    assert_eq!(h.state.manual_actions(), (true, false));
+}
+
+#[test]
+fn idle_expires_a_multiword_undo_but_keeps_a_single_edit() {
+    for (keys, available) in [
+        (&GHBDTN[..], true),
+        (&[34, 35, 48, 32, 20, 49, 57, 47, 48, 35][..], false),
+    ] {
+        let mut h = typing();
+        h.state.cfg.general.auto = false;
+        h.type_keys(keys);
+        execute_convert(&mut h.state, RU).unwrap();
+        let boundary = h.state.undo.as_ref().unwrap().when + SENTENCE_IDLE;
+        h.state.expire(boundary);
+        assert!(h.state.undo.is_some());
+        h.state.expire(boundary + Duration::from_nanos(1));
+        assert_eq!(h.state.undo.is_some(), available);
+    }
+}
+
+#[test]
+fn a_new_word_after_caps_can_begin_with_a_punctuation_key() {
+    let mut h = typing();
+    h.state.dicts.insert(RU, ["буфер".into()].into());
+    h.state.cfg.general.auto = false;
+    h.state.layout_toggle_keys = vec![CAPS];
+    h.type_keys(&[35, 18, 38, 38, 24, 57, CAPS, CAPS]);
+    h.type_keys(&[51, 18, 30, 20, 35, PAUSE]); // ",eath"
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(5), Text("буфер".into())]
+    );
+}
+
+#[test]
+fn a_typo_inside_a_retained_word_can_still_be_fixed() {
+    let mut h = typing();
+    h.state.layout_toggle_keys = vec![CAPS];
+    h.type_keys(&GHBDTN[..3]);
+    h.type_keys(&[22, CAPS, CAPS, 14]);
+    h.type_keys(&GHBDTN[3..]);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(6), Text("привет".into())]
+    );
+}
+
+#[test]
+fn backspace_stops_at_the_start_of_the_word_or_a_trailing_separator() {
+    let mut h = typing();
+    h.state.cfg.general.auto = false;
+    h.type_keys(&GHBDTN[..2]);
+    h.state.keep_last_word();
+    h.type_keys(&[14]);
+    assert_eq!(h.state.manual_actions(), (true, false));
+    h.type_keys(&[14]);
+    assert!(!h.state.has_history());
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[57]);
+    h.state.keep_last_word();
+    h.type_keys(&[14, PAUSE]);
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn new_letters_never_extend_an_edited_word_or_a_word_in_another_layout() {
+    for cycle in [false, true] {
+        let mut h = typing();
+        h.state.cfg.general.cycle_word = cycle;
+        h.type_keys(&GHBDTN);
+        if cycle {
+            h.type_keys(&[PAUSE]);
+        } else {
+            h.state.keep_last_word();
+        }
+        *h.active.lock().unwrap() = if cycle { US } else { RU };
+        h.type_keys(&[35]);
+        assert_eq!(h.state.sentence_units.len(), 1);
+        assert!(h.state.last_word.is_none());
+    }
+}
+
+#[test]
+fn retained_word_and_its_spaces_stay_within_the_history_limit() {
+    let mut h = typing();
+    h.type_keys(&GHBDTN);
+    h.state.keep_last_word();
+    h.type_keys(&vec![57; MAX_SENTENCE - GHBDTN.len()]);
+    assert!(h.state.last_word.is_some());
+    h.type_keys(&[57, PAUSE]);
+    assert!(h.state.last_word.is_none());
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_idle_word_is_still_available_but_the_whole_phrase_expires() {
+    let mut h = typing();
+    h.state.cfg.general.auto = false;
+    h.type_keys(&[35, 18, 38, 38, 24, 57]);
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[57]);
+    h.state.sentence_last_event = Some(Instant::now() - SENTENCE_IDLE - Duration::from_secs(60));
+    h.state.expire(Instant::now());
+    assert_eq!(apply_convert(&mut h.state).unwrap(), "nothing to convert");
+    h.type_keys(&[PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(7), Text("привет ".into())]
+    );
+}
+
+#[test]
+fn idle_cleanup_cannot_break_a_gesture_or_split_a_partly_typed_word() {
+    let mut h = typing();
+    h.state.cfg.general.hotkey = Hotkey::DoubleShift;
+    h.type_keys(&GHBDTN[..3]);
+    h.state.sentence_last_event = Some(Instant::now() - SENTENCE_IDLE);
+    h.state.expire(Instant::now());
+    h.type_keys(&GHBDTN[3..]);
+    h.type_keys(&[42]);
+    h.state.sentence_last_event = Some(Instant::now() - SENTENCE_IDLE);
+    h.state.expire(Instant::now());
+    h.type_keys(&[42]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(6), Text("привет".into())]
+    );
+}
+
+#[test]
+fn spaces_after_idle_or_cycling_preserve_the_visible_tail_only() {
+    let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
+    h.type_keys(&GHBDTN);
+    h.state.sentence_last_event = Some(Instant::now() - SENTENCE_IDLE);
+    h.state.expire(Instant::now());
+    h.type_keys(&[52, 57, PAUSE, 57, PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [
+            Backspace(8),
+            Text("привет. ".into()),
+            Backspace(9),
+            Text("ghbdtn.  ".into()),
+        ]
+    );
+}
+
+#[test]
+fn caps_cancels_pending_auto_without_discarding_a_manual_correction() {
+    let mut h = typing();
+    h.state.layout_toggle_keys = vec![CAPS];
+    h.type_keys(&GHBDTN);
+    h.key(57, EventKind::Press, ModState::NONE);
+    assert!(h.state.pending.is_some());
+    h.key(CAPS, EventKind::Press, ModState::CAPS_LOCK);
+    h.key(57, EventKind::Release, ModState::CAPS_LOCK);
+    h.key(CAPS, EventKind::Release, ModState::NONE);
+    h.type_keys(&[CAPS]);
+    assert!(h.state.pending.is_none());
+    assert!(h.calls.lock().unwrap().is_empty());
+    h.type_keys(&[PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(7), Text("привет ".into())]
+    );
+}
+
+#[test]
+fn moving_the_caret_or_changing_documents_invalidates_every_retained_edit() {
+    // Include key-only navigation, selection, file and tab commands, and lost input.
+    for (code, mods) in [
+        (1, ModState::NONE),
+        (14, ModState::NONE),
+        (15, ModState::NONE),
+        (28, ModState::NONE),
+        (F12, ModState::NONE),
+        (102, ModState::NONE),
+        (103, ModState::NONE),
+        (104, ModState::NONE),
+        (105, ModState::SHIFT),
+        (106, ModState::NONE),
+        (107, ModState::NONE),
+        (108, ModState::NONE),
+        (109, ModState::NONE),
+        (111, ModState::NONE),
+        (15, ModState::CTRL),
+        (24, ModState::CTRL),
+        (47, ModState::CTRL),
+        (109, ModState::CTRL),
+        (105, ModState::ALT),
+        (RawKeyEvent::POINTER, ModState::NONE),
+        (RawKeyEvent::TOUCHPAD, ModState::NONE),
+        (0, ModState::NONE),
+    ] {
+        let mut h = typing();
+        h.state.cfg.general.cycle_word = true;
+        h.state.layout_toggle_keys = vec![CAPS];
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[PAUSE, CAPS, CAPS]);
+        assert!(h.state.last_word.is_some() && h.state.undo.is_some());
+        h.key(code, EventKind::Press, mods);
+        h.key(code, EventKind::Release, ModState::NONE);
+        h.type_keys(&[CAPS, CAPS, PAUSE]);
+        assert_eq!(undo(&mut h.state).unwrap(), "nothing to undo");
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [Backspace(6), Text("привет".into())],
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn leaving_the_field_and_returning_without_typing_forgets_the_word() {
+    for next in [
+        Focus {
+            token: 4,
+            ..Focus::default()
+        },
+        Focus {
+            restricted: true,
+            ..Focus::default()
+        },
+    ] {
+        let mut h = typing();
+        h.state.layout_toggle_keys = vec![CAPS];
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[CAPS, CAPS]);
+        h.state.window = Box::new(TestWindow(next));
+        h.state.check_idle_focus();
+        assert!(!h.state.has_history());
+        h.state.window = Box::new(TestWindow(Focus::default()));
+        h.type_keys(&[PAUSE]);
+        assert!(h.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn idle_check_skips_active_gestures_and_the_switchers_own_menu() {
+    struct Panel;
+    impl ActiveAppObserver for Panel {
+        fn focus(&mut self) -> Result<Focus, PlatformError> {
+            Ok(Focus {
+                restricted: true,
+                ..Focus::default()
+            })
+        }
+
+        fn on_panel(&self) -> bool {
+            true
+        }
+    }
+
+    let mut h = typing();
+    h.state.window = Box::new(TestWindow(Focus {
+        token: 4,
+        ..Focus::default()
+    }));
+    h.state.check_idle_focus();
+    assert_eq!(
+        h.state.focus,
+        Focus::default(),
+        "no polling without history"
+    );
+    h.state.window = Box::new(TestWindow(Focus::default()));
+    h.type_keys(&GHBDTN);
+    h.key(42, EventKind::Press, ModState::SHIFT);
+    h.state.window = Box::new(TestWindow(Focus {
+        token: 4,
+        ..Focus::default()
+    }));
+    h.state.check_idle_focus();
+    assert!(h.state.has_history());
+    h.key(42, EventKind::Release, ModState::NONE);
+    h.state.queue_shortcut(false, Instant::now());
+    h.state.check_idle_focus();
+    assert!(h.state.has_history());
+    h.state.window = Box::new(Panel);
+    h.type_keys(&[RawKeyEvent::POINTER]);
+    h.state.check_idle_focus();
+    assert!(h.state.pending.is_none());
+    assert!(h.state.has_history());
+    h.state.window = Box::new(TestWindow(Focus::default()));
+    h.type_keys(&[PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(6), Text("привет".into())]
+    );
+}
+
+#[test]
+fn the_manual_command_checks_focus_and_pause_even_without_a_new_key() {
+    for paused in [true, false] {
+        let mut h = typing();
+        h.type_keys(&GHBDTN);
+        h.state.keep_last_word();
+        h.state.paused = paused;
+        if !paused {
+            h.state.window = Box::new(TestWindow(Focus {
+                token: 1,
+                ..Focus::default()
+            }));
+        }
+        assert!(apply_word(&mut h.state, 1).is_err());
+        assert!(h.calls.lock().unwrap().is_empty());
+        assert!(h.switches.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn configured_shortcut_cycles_only_the_last_word_and_undo_reverses_one_step() {
+    for (hotkey, keys) in [
+        (Hotkey::DoubleShift, &[42, 42][..]),
+        (Hotkey::Pause, &[PAUSE][..]),
+        (Hotkey::F12, &[F12][..]),
+    ] {
+        let mut h = typing();
+        h.state.cfg.general.cycle_word = true;
+        h.state.cfg.general.hotkey = hotkey;
+        h.state.cfg.general.auto = false;
+        h.type_keys(&[35, 18, 38, 38, 24, 57]);
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[52, 57, 57]);
+        for _ in 0..3 {
+            h.type_keys(keys);
+        }
+        assert_eq!(undo(&mut h.state).unwrap(), "undone");
+        assert_eq!(undo(&mut h.state).unwrap(), "nothing to undo");
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [
+                Backspace(9),
+                Text("привет.  ".into()),
+                Backspace(9),
+                Text("ghbdtn.  ".into()),
+                Backspace(9),
+                Text("привет.  ".into()),
+                Backspace(9),
+                Text("ghbdtn.  ".into()),
+            ],
+            "{hotkey:?}"
+        );
+        assert_eq!(*h.switches.lock().unwrap(), [RU, US, RU, US]);
+    }
+}
+
+#[test]
+fn queued_shortcuts_count_each_gesture_and_undo_the_last_step() {
+    for (hotkey, keys) in [
+        (Hotkey::DoubleShift, &[42, 42, 42, 42][..]),
+        (Hotkey::Pause, &[PAUSE, PAUSE][..]),
+        (Hotkey::F12, &[F12, F12][..]),
+    ] {
+        let mut h = typing();
+        h.state.cfg.general.cycle_word = true;
+        h.state.cfg.general.hotkey = hotkey;
+        h.type_keys(&GHBDTN);
+        // Simulate the input thread seeing both gestures before the first
+        // release reaches the main loop. A full turn needs no editor input.
+        h.state.latest.store(keys.len() as u64, Ordering::Release);
+        for &code in keys {
+            h.state.processed += 1;
+            h.type_keys(&[code]);
+        }
+        assert_eq!(h.state.current_layout, US, "{hotkey:?}");
+        assert!(h.calls.lock().unwrap().is_empty());
+        assert_eq!(undo(&mut h.state).unwrap(), "undone");
+        assert_eq!(h.state.current_layout, RU);
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [Backspace(6), Text("привет".into())]
+        );
+    }
+}
+
+#[test]
+fn queued_undo_consumes_only_the_final_step_without_reverting_an_earlier_edit() {
+    for (words, target, text) in [
+        (1, RU, "привет "),
+        (2, US, "ghbdtn "),
+        (3, LayoutId(8), "ghbdtn "),
+    ] {
+        let mut h = typing_with_german();
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[57]);
+        assert_eq!(h.state.current_layout, RU);
+        h.state.latest.store(1, Ordering::Release);
+        for _ in 0..words {
+            h.type_keys(&[PAUSE]);
+        }
+        h.state.processed = 1;
+        h.key(42, EventKind::Press, ModState::SHIFT);
+        h.key(PAUSE, EventKind::Press, ModState::SHIFT);
+        h.key(PAUSE, EventKind::Release, ModState::SHIFT);
+        h.key(42, EventKind::Release, ModState::NONE);
+        assert_eq!(h.state.current_layout, target);
+        assert_eq!(h.calls.lock().unwrap().last(), Some(&Text(text.into())));
+        assert_eq!(undo(&mut h.state).unwrap(), "nothing to undo");
+        assert_eq!(apply_word(&mut h.state, 1).unwrap(), "nothing to convert");
+    }
+}
+
+#[test]
+fn a_new_gesture_does_not_replay_an_expired_shortcut() {
+    let mut h = typing_with_german();
+    h.type_keys(&GHBDTN);
+    h.state.latest.store(1, Ordering::Release);
+    h.type_keys(&[PAUSE]);
+    h.state.pending.as_mut().unwrap().when =
+        Instant::now() - EDIT_DEADLINE - Duration::from_millis(1);
+    h.state.processed = 1;
+    h.type_keys(&[PAUSE]);
+    assert_eq!(h.state.current_layout, LayoutId(8));
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cycle_ignores_key_repeat_and_a_disabled_or_unselected_shortcut() {
+    let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
+    h.state.cfg.general.hotkey = Hotkey::Off;
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[F12]);
+    assert!(
+        !h.state.has_history(),
+        "F12 can navigate even with shortcuts off"
+    );
+    h.state.cfg.general.hotkey = Hotkey::Pause;
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[F12]);
+    assert!(
+        !h.state.has_history(),
+        "an editor can use F12 to open a file"
+    );
+    assert!(h.switches.lock().unwrap().is_empty());
+    h.type_keys(&GHBDTN);
+    h.key(PAUSE, EventKind::Press, ModState::NONE);
+    h.key(PAUSE, EventKind::Repeat, ModState::NONE);
+    h.key(PAUSE, EventKind::Release, ModState::NONE);
+    assert_eq!(*h.switches.lock().unwrap(), [RU]);
+}
+
+#[test]
+fn queued_double_shift_does_not_consume_the_start_of_the_next_gesture() {
+    let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
+    h.state.cfg.general.hotkey = Hotkey::DoubleShift;
+    h.type_keys(&GHBDTN);
+    h.state.latest.store(1, Ordering::Release);
+    h.type_keys(&[42, 42]);
+    h.state.processed = 1;
+    h.type_keys(&[42]);
+    assert_eq!(h.state.current_layout, RU);
+    h.type_keys(&[42]);
+    assert_eq!(h.state.current_layout, US);
+}
+
+#[test]
+fn queued_typing_or_caret_movement_cancels_the_cycle_before_any_edit() {
+    for code in [30, 105, RawKeyEvent::POINTER, 0] {
+        let mut h = typing();
+        h.state.cfg.general.cycle_word = true;
+        h.type_keys(&GHBDTN);
+        h.state.latest.store(1, Ordering::Release);
+        h.type_keys(&[PAUSE]);
+        h.state.processed = 1;
+        h.type_keys(&[code]);
+        assert!(h.state.pending.is_none());
+        assert!(h.switches.lock().unwrap().is_empty());
+        assert!(h.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cycle_skips_unsupported_layouts_and_keeps_undo_when_none_are_usable() {
+    struct Reject(LayoutId, MockInjector);
+
+    impl InputInjector for Reject {
+        fn validate_text(&self, layout: &Layout, _: &str) -> Result<(), PlatformError> {
+            if layout.id == self.0 {
+                Err(PlatformError::Unsupported("missing key".into()))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn replace(&mut self, count: u32, text: &str) -> Result<(), PlatformError> {
+            self.1.replace(count, text)
+        }
+    }
+
+    let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
+    let mut extra = de_layout();
+    extra.id = LayoutId(8);
+    h.state.layouts.insert(1, extra.clone());
+    let input = MockInjector::new();
+    h.state.injector = Box::new(Reject(extra.id, input.clone()));
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(*h.switches.lock().unwrap(), [RU]);
+    let when = h.state.undo.as_ref().unwrap().when;
+    h.state.layouts.remove(1);
+    h.state.injector = Box::new(Reject(US, input.clone()));
+    assert_eq!(apply_word(&mut h.state, 1).unwrap(), "no compatible layout");
+    let saved = h.state.undo.as_ref().unwrap();
+    assert!(h.state.last_word.is_some());
+    assert_eq!(saved.when, when);
+    assert_eq!(input.calls(), [Backspace(6), Text("привет".into())]);
+    assert_eq!(*h.switches.lock().unwrap(), [RU]);
+    h.state.injector = Box::new(input.clone());
+    assert_eq!(undo(&mut h.state).unwrap(), "undone");
+    assert_eq!(input.calls().last(), Some(&Text("ghbdtn".into())));
+}
+
+fn typing_with_german() -> TestHarness {
+    let mut h = typing();
+    let german = LayoutId(8);
+    h.state.layouts.insert(
+        1,
+        Layout {
+            id: german,
+            code: "de".into(),
+            language: "de".into(),
+            display_name: "de".into(),
+            map: kbd53_linux::keymap::build_for_code("de").unwrap(),
+        },
+    );
+    h.state.cfg.general.cycle_word = true;
+    h.state.dicts.insert(german, ["haus".into()].into());
+    h.state.detector = Detector::new(h.state.dicts.clone(), 3);
+    h
+}
+
+#[test]
+fn auto_switch_with_no_visible_change_allows_cycle_and_undo() {
+    let mut h = typing_with_german();
+    let haus = [35, 30, 22, 31, 57];
+    h.type_keys(&haus);
+    assert_eq!(h.state.current_layout, LayoutId(8));
+    assert_eq!(undo(&mut h.state).unwrap(), "undone");
+    assert_eq!(h.state.current_layout, US);
+    h.type_keys(&haus);
+    assert!(h.calls.lock().unwrap().is_empty());
+    h.type_keys(&[PAUSE]);
+    assert_eq!(h.state.current_layout, RU);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(5), Text("рфгы ".into())]
+    );
+}
+
+#[test]
+fn cycle_uses_system_order_despite_a_dictionary_hit_and_identical_glyphs() {
+    let mut h = typing_with_german();
+    let german = LayoutId(8);
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(h.state.current_layout, german);
+    assert!(h.calls.lock().unwrap().is_empty());
+    h.type_keys(&[PAUSE, PAUSE, PAUSE]);
+    assert_eq!(undo(&mut h.state).unwrap(), "undone");
+    assert_eq!(*h.switches.lock().unwrap(), [german, RU, US, german, US]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [
+            Backspace(6),
+            Text("привет".into()),
+            Backspace(6),
+            Text("ghbdtn".into()),
+        ]
+    );
+}
+
+#[test]
+fn cycle_can_recover_a_word_that_turned_into_punctuation() {
+    let mut h = typing();
+    *h.active.lock().unwrap() = RU;
+    h.state.cfg.general.cycle_word = true;
+    h.type_keys(&[52, PAUSE, PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [
+            Backspace(1),
+            Text(".".into()),
+            Backspace(1),
+            Text("ю".into()),
+        ]
+    );
+}
+
+#[test]
+fn cycle_stops_on_new_input_navigation_click_or_lost_events() {
+    for key in [
+        105,
+        28,
+        15,
+        14,
+        RawKeyEvent::POINTER,
+        RawKeyEvent::TOUCHPAD,
+        0,
+    ] {
+        let mut h = typing();
+        h.state.cfg.general.cycle_word = true;
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[PAUSE, key, PAUSE]);
+        assert_eq!(*h.switches.lock().unwrap(), [RU], "key {key}");
+        assert_eq!(h.calls.lock().unwrap().len(), 2);
+    }
+    let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[PAUSE, 57, 35, 18, 38, 38, 24, PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [
+            Backspace(6),
+            Text("привет".into()),
+            Backspace(5),
+            Text("hello".into()),
+        ]
+    );
+    h.state.undo.as_mut().unwrap().when = Instant::now() - SENTENCE_IDLE - Duration::from_secs(1);
+    h.state.expire(Instant::now());
+    assert!(h.state.undo.is_some());
+    h.type_keys(&[PAUSE]);
+    assert_eq!(*h.switches.lock().unwrap(), [RU, US, RU]);
+    assert_eq!(h.calls.lock().unwrap().last(), Some(&Text("руддщ".into())));
+}
+
+#[test]
+fn cycle_undo_uses_the_visible_words_layout_then_restores_the_keyboard() {
+    let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
+    h.state.cfg.detection.return_layout_after_retype = true;
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[57]);
+    assert_eq!(h.state.current_layout, US);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(undo(&mut h.state).unwrap(), "undone");
+    assert_eq!(*h.switches.lock().unwrap(), [RU, US, RU, US]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [
+            Backspace(7),
+            Text("привет ".into()),
+            Backspace(7),
+            Text("ghbdtn ".into()),
+            Backspace(7),
+            Text("привет ".into()),
+        ]
+    );
+}
+
+#[test]
+fn cycling_after_an_automatic_phrase_leaves_the_prefix_in_place() {
+    for restore in [false, true] {
+        let mut h = typing();
+        h.state.cfg.general.cycle_word = true;
+        h.state.cfg.detection.return_layout_after_retype = restore;
+        h.type_keys(&[44, 57]);
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[57]);
+        assert_eq!(h.state.current_layout, if restore { US } else { RU });
+        h.type_keys(&[PAUSE, PAUSE]);
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [
+                Backspace(9),
+                Text("я привет ".into()),
+                Backspace(7),
+                Text("ghbdtn ".into()),
+                Backspace(7),
+                Text("привет ".into()),
+            ]
+        );
+    }
+}
+
+#[test]
+fn cycle_after_an_automatic_punctuation_boundary_keeps_the_separator() {
+    let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
+    h.type_keys(&GHBDTN);
+    h.key(2, EventKind::Press, ModState::SHIFT);
+    h.key(2, EventKind::Release, ModState::NONE);
+    h.state.finish_pending().unwrap();
+    h.type_keys(&[PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [
+            Backspace(7),
+            Text("привет!".into()),
+            Backspace(7),
+            Text("ghbdtn!".into()),
+        ]
+    );
+}
+
+#[test]
 fn a_shift_chord_is_not_a_double_tap() {
     let mut h = typing();
     h.state.cfg.general.hotkey = Hotkey::DoubleShift;
@@ -411,11 +1270,14 @@ fn click_navigation_and_lost_events_invalidate_a_manual_edit() {
 #[test]
 fn queued_typing_cancels_the_edit_before_switching() {
     let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
     h.type_keys(&GHBDTN);
     h.key(57, EventKind::Press, ModState::NONE);
     h.state.latest.store(1, Ordering::Release);
     h.key(57, EventKind::Release, ModState::NONE);
     h.state.finish_pending().unwrap();
+    assert!(h.state.pending.is_none());
+    assert!(h.state.overlap.is_some());
     assert!(h.calls.lock().unwrap().is_empty());
     assert!(h.switches.lock().unwrap().is_empty());
 }

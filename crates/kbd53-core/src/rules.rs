@@ -147,16 +147,7 @@ pub(crate) fn plausible_source(units: &[ReplacementUnit], core: &str) -> bool {
         })
 }
 
-/// Convert only the word nearest the caret, replaying its visible suffix.
-/// A manual request always leaves the current layout, even for known words.
-#[must_use]
-pub fn previous_word_plan(
-    units: &[ReplacementUnit],
-    current: LayoutId,
-    layouts: &[Layout],
-    dicts: &Dictionaries,
-) -> Option<ReplacementPlan> {
-    let index = layouts.iter().position(|layout| layout.id == current)?;
+fn word_range(units: &[ReplacementUnit]) -> Option<std::ops::Range<usize>> {
     let last = units.iter().rposition(|unit| is_word_char(unit.original))?;
     let start = units[..last]
         .iter()
@@ -172,21 +163,67 @@ pub fn previous_word_plan(
             .iter()
             .take_while(|unit| !unit.original.is_whitespace())
             .count();
-    let word = &units[start..end];
-    let mut choice = None;
-    for target in layouts[index + 1..].iter().chain(&layouts[..index]) {
-        // A visible comma might be a Russian б. Try the entire run
-        // before treating punctuation inside the word as a boundary.
-        let boundary = units[..start].iter().rposition(|unit| {
+    Some(start..end)
+}
+
+// A visible comma might be a Russian б. For a cycle consider every layout
+// up front, even if the first step is between two Latin layouts.
+fn wide_start(units: &[ReplacementUnit], start: usize, layouts: &[Layout]) -> usize {
+    units[..start]
+        .iter()
+        .rposition(|unit| {
             unit.original.is_whitespace()
                 || unit.original.is_control()
                 || (!is_word_char(unit.original)
-                    && !target
-                        .map
-                        .decode(unit.raw_code, unit.shift)
-                        .is_some_and(is_word_char))
-        });
-        let wide_start = boundary.map_or(0, |i| i + 1);
+                    && !layouts.iter().any(|layout| {
+                        layout
+                            .map
+                            .decode(unit.raw_code, unit.shift)
+                            .is_some_and(is_word_char)
+                    }))
+        })
+        .map_or(0, |i| i + 1)
+}
+
+// Preserve a recognised prefix in "test,qzz" without cutting an unknown
+// "qz,zx" down to its last two letters.
+fn skip_known_prefix(
+    units: &[ReplacementUnit],
+    wide: usize,
+    start: usize,
+    current: LayoutId,
+    dicts: &Dictionaries,
+) -> usize {
+    let mut prefix = String::new();
+    let mut fallback = wide;
+    for (i, unit) in units[wide..start].iter().enumerate() {
+        if is_word_char(unit.original) {
+            prefix.push(unit.original);
+        } else {
+            if !prefix.is_empty() && dicts.contains(current, &prefix) {
+                fallback = wide + i + 1;
+            }
+            prefix.clear();
+        }
+    }
+    fallback
+}
+
+/// Convert only the word nearest the caret, replaying its visible suffix.
+/// A manual request always leaves the current layout, even for known words.
+#[must_use]
+pub fn previous_word_plan(
+    units: &[ReplacementUnit],
+    current: LayoutId,
+    layouts: &[Layout],
+    dicts: &Dictionaries,
+) -> Option<ReplacementPlan> {
+    let index = layouts.iter().position(|layout| layout.id == current)?;
+    let std::ops::Range { start, end } = word_range(units)?;
+    let word = &units[start..end];
+    let mut choice = None;
+    for target in layouts[index + 1..].iter().chain(&layouts[..index]) {
+        let wide_start = wide_start(units, start, std::slice::from_ref(target));
         let wider = (wide_start != start).then_some(&units[wide_start..end]);
         let mut candidates = wider
             .into_iter()
@@ -197,21 +234,7 @@ pub fn previous_word_plan(
             break;
         }
         if choice.is_none() {
-            // Even invented names can contain б, ю, ж, х or ъ. Preserve
-            // a recognised preceding word in "test,qzz" without cutting
-            // an unknown "qz,zx" down to its last two letters.
-            let mut prefix = String::new();
-            let mut fallback = wide_start;
-            for (i, unit) in units[wide_start..start].iter().enumerate() {
-                if is_word_char(unit.original) {
-                    prefix.push(unit.original);
-                } else {
-                    if !prefix.is_empty() && dicts.contains(current, &prefix) {
-                        fallback = wide_start + i + 1;
-                    }
-                    prefix.clear();
-                }
-            }
+            let fallback = skip_known_prefix(units, wide_start, start, current, dicts);
             choice = readings(&units[fallback..end], target)
                 .last()
                 .map(|plan| (target.id, plan));
@@ -225,6 +248,76 @@ pub fn previous_word_plan(
         text,
         backspaces: plan.backspaces + (units.len() - end),
     })
+}
+
+/// Freeze the complete word for every step. A dictionary can identify a
+/// boundary, but never chooses which layout comes next.
+#[must_use]
+pub fn cycle_word_units<'a>(
+    units: &'a [ReplacementUnit],
+    current: LayoutId,
+    layouts: &[Layout],
+    dicts: &Dictionaries,
+) -> Option<&'a [ReplacementUnit]> {
+    let std::ops::Range { start, end } = word_range(units)?;
+    let wide = wide_start(units, start, layouts);
+    if wide == start {
+        return Some(&units[start..]);
+    }
+
+    // Prefer a whole known word to a suffix. If the wider reading has
+    // no evidence, a recognised tail ("qzz,vbh") may stand on its own.
+    for left in [wide, start] {
+        for target in layouts.iter().filter(|l| l.id != current) {
+            if let Some(plan) = readings(&units[left..end], target)
+                .find(|plan| dicts.contains(target.id, &plan.target_core))
+            {
+                return Some(&units[end - plan.backspaces..]);
+            }
+        }
+    }
+    Some(&units[skip_known_prefix(units, wide, start, current, dicts)..])
+}
+
+/// Re-segmenting the last output would lose letters that became punctuation.
+#[must_use]
+pub fn cycle_word_text(
+    units: &[ReplacementUnit],
+    source: LayoutId,
+    target: &Layout,
+    dicts: &Dictionaries,
+) -> String {
+    let visible = |u: &ReplacementUnit| u.original;
+    if source == target.id {
+        return units.iter().map(visible).collect();
+    }
+    let end = units
+        .iter()
+        .position(|u| u.original.is_whitespace())
+        .unwrap_or(units.len());
+    let run = &units[..end];
+    let mut text = if let Some(plan) =
+        readings(run, target).find(|plan| dicts.contains(target.id, &plan.target_core))
+    {
+        let mut text: String = run[..end - plan.backspaces].iter().map(visible).collect();
+        text.push_str(&plan.text);
+        text
+    } else {
+        // An unknown name can begin with a key like б. Translate it and
+        // all interior letters, keeping trailing punctuation as punctuation.
+        let letters = run
+            .iter()
+            .rposition(|u| is_word_char(u.original))
+            .map_or(0, |i| i + 1);
+        let mut text = replacement_text(&run[..letters], &target.map);
+        text.extend(run[letters..].iter().map(|u| {
+            let mapped = target.map.decode(u.raw_code, u.shift).unwrap_or(u.original);
+            crate::buffer::separator_char(u.original, mapped)
+        }));
+        text
+    };
+    text.extend(units[end..].iter().map(visible));
+    text
 }
 
 /// Render and score the same text. Replaying a trailing `.` blindly in
@@ -388,6 +481,25 @@ mod tests {
         let plan = previous_word_plan(&units, LayoutId(0), &layouts, &dicts).unwrap();
         assert_eq!(plan.text, "Люблю.  ");
         assert_eq!(plan.backspaces, 8);
+    }
+
+    #[test]
+    fn cycle_preserves_the_original_span_case_punctuation_and_trailing_spaces() {
+        let us = en_layout();
+        let ru = ru_layout();
+        let mut dicts = Dictionaries::new();
+        dicts.insert(ru.id, ["люблю".into(), "лю".into()].into());
+        for (input, expected) in [
+            ("K.,k..  ", "Люблю.  "),
+            ("k.,k.. .", "люблю. ."),
+            ("Tess&  ", "Еуыы.  "),
+            ("test", "еуые"),
+            ("", ""),
+        ] {
+            let keys = typed(&us, input);
+            assert_eq!(cycle_word_text(&keys, us.id, &ru, &dicts), expected);
+            assert_eq!(cycle_word_text(&keys, us.id, &us, &dicts), input);
+        }
     }
 
     #[test]

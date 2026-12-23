@@ -31,7 +31,7 @@ uuid=kbd53@kbd53.local
 mkdir "$portable/share/gnome-shell"
 mv "$portable/share/kbd53/gnome" "$portable/share/gnome-shell/extensions"
 diff -qr --no-dereference "$prefix" "$portable"
-for program in kbd53 kbd53d; do
+for program in kbd53 kbd53d kbd53-ui; do
     test "$("$prefix/bin/$program" --version)" = "$program $version"
     if grep -aFq -- "$HOME/" "$prefix/bin/$program"; then
         echo "Found personal build path in $program" >&2
@@ -39,6 +39,9 @@ for program in kbd53 kbd53d; do
     fi
 done
 desktop-file-validate "$prefix/share/applications/kbd53.desktop"
+cmp packaging/kbd53.png "$prefix/share/icons/hicolor/512x512/apps/kbd53.png"
+cmp bin/kbd53-ui/src/menu.m "$src/bin/kbd53-ui/src/menu.m"
+cmp crates/kbd53-macos/src/desktop.m "$src/crates/kbd53-macos/src/desktop.m"
 cmp "$src/Cargo.lock" Cargo.lock
 for path in .git .claude .codex .agents .aws .ssh .env .omx KBDSwitcher.c target dist; do
     test ! -e "$src/$path"
@@ -72,8 +75,8 @@ for package in metadata["packages"]:
 PY
 echo "PASS project author and MITNC-1.0 in Cargo metadata, source archive and both packages"
 notices="$doc/THIRD-PARTY-NOTICES"
-python3 scripts/third-party-notices.py | cmp - "$notices"
-for name in x11rb libloading gethostname; do grep -q "^$name " "$notices"; done
+python3 "$src/scripts/third-party-notices.py" | cmp - "$notices"
+for name in x11rb libloading gethostname spellbook epaint_default_fonts egui eframe; do grep -q "^$name " "$notices"; done
 for lang in en ru; do
     for file in index.dic index.aff license; do
         test -s "$prefix/share/kbd53/dicts/$lang/$file"
@@ -86,7 +89,11 @@ echo "PASS $version package contents, sources, licenses and desktop entry"
 root="$work/root"
 db="$root/var/lib/dpkg"
 mkdir -p "$db"/{info,updates,triggers} "$root/var/log" "$root/tmp"
-mapfile -t deps < <(dpkg-deb -f "$deb" Depends | tr , '\n' | awk '{print $1}')
+mapfile -t deps < <(
+    for package in "$deb" ${KBD_TEST_PREVIOUS_DEB:+"$KBD_TEST_PREVIOUS_DEB"}; do
+        dpkg-deb -f "$package" Depends
+    done | tr , '\n' | awk 'NF {print $1}' | sort -u
+)
 dpkg-query -s "${deps[@]}" > "$db/status"
 for dep in "${deps[@]}"; do
     for list in /var/lib/dpkg/info/"$dep"{,:amd64}.list; do

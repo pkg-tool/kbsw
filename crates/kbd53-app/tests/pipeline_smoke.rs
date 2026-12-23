@@ -142,7 +142,7 @@ fn replay(
     keys: &[u32],
     second: Layout,
     mut cfg: Config,
-    convert_reply: Option<&str>,
+    commands: &[(&str, &str)],
 ) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("kbd53.sock");
@@ -160,7 +160,7 @@ fn replay(
         injector: Box::new(injector.clone()),
         layout: Box::new(controller.clone()),
         window: Box::new(MockActiveAppObserver { next: None }),
-        config_path: None,
+        config_path: Some(dir.path().join("config.toml")),
         socket_path: socket.clone(),
         version: "test",
         layout_toggle_keys: vec![CAPS],
@@ -169,22 +169,33 @@ fn replay(
     let worker = thread::spawn(move || run(deps, cfg));
     let event_count = format!("events={}", keys.len());
     let status = wait_for_input(&socket, &event_count);
-    let converted = convert_reply
-        .map(|_| ipc::send(&socket, "CONVERT"))
-        .transpose();
+    let replies: Vec<_> = commands
+        .iter()
+        .map(|(command, _)| ipc::send(&socket, command))
+        .collect();
     let quit = ipc::send(&socket, "QUIT").unwrap();
     assert_eq!(quit, "OK bye");
     worker.join().unwrap().unwrap();
     assert!(!socket.exists(), "IPC socket left behind after QUIT");
-    assert_eq!(converted.unwrap().as_deref(), convert_reply);
+    for (&(command, expected), reply) in commands.iter().zip(replies) {
+        let reply = reply.unwrap();
+        if command == "STATUS" {
+            assert!(
+                reply.split_whitespace().any(|s| s == expected),
+                "expected {expected}, got {reply}"
+            );
+        } else {
+            assert_eq!(reply, expected, "{command}");
+        }
+    }
 
     let status = status.unwrap();
     assert!(status.starts_with("OK "), "{status}");
     let switches = controller.switch_log.lock().unwrap().clone();
-    let before_convert = if convert_reply.is_some() {
-        0
-    } else {
+    let before_convert = if commands.is_empty() {
         switches.len()
+    } else {
+        0
     };
     let words = keys.iter().filter(|&&k| matches!(k, SPACE | ENTER)).count();
     for expected in [
@@ -209,13 +220,56 @@ fn replay(
 }
 
 fn automatic(initial: LayoutId, keys: &[u32]) -> Output {
-    replay(initial, keys, russian(), Config::default(), None)
+    replay(initial, keys, russian(), Config::default(), &[])
 }
 
 fn manual(initial: LayoutId, keys: &[u32], expected: &str) -> Output {
     let mut cfg = Config::default();
     cfg.detection.min_word_len = cfg.detection.max_word_len;
-    replay(initial, keys, russian(), cfg, Some(expected))
+    replay(initial, keys, russian(), cfg, &[("CONVERT", expected)])
+}
+
+#[test]
+fn ipc_cycles_the_same_word_and_exposes_only_actions_that_remain_available() {
+    let mut cfg = Config::default();
+    cfg.general.cycle_word = true;
+    let output = replay(
+        EN,
+        &[34, 35, 48, 32, 20, 49],
+        russian(),
+        cfg,
+        &[
+            ("STATUS", "can_word=true"),
+            ("WORD", "OK converted word"),
+            ("STATUS", "can_word=true"),
+            ("CYCLE ON", "OK cycle_word=true"),
+            ("WORD", "OK converted word"),
+            ("STATUS", "corrections=2"),
+            ("UNDO", "OK undone"),
+            ("STATUS", "can_word=false"),
+            ("STATUS", "can_undo=false"),
+            ("CYCLE OFF", "OK cycle_word=false"),
+            ("STATUS", "cycle_word=false"),
+        ],
+    );
+    assert_eq!(output.switches, [RU, EN, RU]);
+
+    let output = replay(
+        EN,
+        &[34, 35, 48, 32, 20, 49],
+        russian(),
+        Config::default(),
+        &[
+            ("WORD", "OK converted word"),
+            ("STATUS", "can_word=false"),
+            ("STATUS", "can_undo=true"),
+            ("WORD", "OK nothing to convert"),
+            ("CYCLE ON", "OK cycle_word=true"),
+            ("STATUS", "can_undo=false"),
+            ("WORD", "OK nothing to convert"),
+        ],
+    );
+    output.replaced(RU, 6, "привет");
 }
 
 #[test]
@@ -275,7 +329,7 @@ fn auto_same_text_us_to_de_activates_target_without_retype_or_return() {
     cfg.rules.dictionaries = vec!["de".into()];
     cfg.detection.return_layout_after_retype = true;
     cfg.detection.switch_settle_ms = 0;
-    let out = replay(EN, &[35, 30, 22, 31, SPACE], german, cfg, None);
+    let out = replay(EN, &[35, 30, 22, 31, SPACE], german, cfg, &[]);
     assert!(out.calls.is_empty(), "unexpected edit: {:?}", out.calls);
     assert_eq!(out.switches, [DE]);
     assert_eq!(out.contexts, [EN, DE]);

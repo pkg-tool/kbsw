@@ -1,46 +1,98 @@
 .DEFAULT_GOAL := release
-.PHONY: build release archive package package-offline check-package run daemon ui stop doctor configure install-dicts test lint fmt install-mutants mutants verify
+.PHONY: linux macos install-zigbuild install-rcodesign check-macos build release archive package package-offline check-package run daemon ui stop doctor configure install-dicts test lint fmt install-mutants mutants verify
 
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 
+PLATFORM ?= $(if $(filter Darwin,$(shell uname -s)),macos,linux)
+ifeq ($(shell uname -s),Darwin)
+ifeq ($(origin MACOS_ARCH),undefined)
+# Development commands need just the local Rust target.
+build release run daemon ui configure: MACOS_ARCH = $(shell uname -m)
+endif
+endif
+MACOS_ARCH ?= universal
+DIST_DIR ?= dist
+export PLATFORM MACOS_ARCH DIST_DIR LINUX_GLIBC
+
+DEBUG_DIR := $(CARGO_TARGET_DIR)/debug
+ifeq ($(shell uname -s),Darwin)
+DEBUG_DIR := $(CARGO_TARGET_DIR)/$(shell rustc -vV | sed -n 's/^host: //p')/debug
+else ifneq ($(LINUX_GLIBC),)
+DEBUG_DIR := $(CARGO_TARGET_DIR)/x86_64-unknown-linux-gnu/debug
+endif
+
 build:
-	cargo build --workspace --locked
-	install -m755 packaging/linux/kbd53-ui packaging/linux/kbd53-indicator "$(CARGO_TARGET_DIR)/debug/"
+	./scripts/build-release.sh --debug
 
 release:
 	./scripts/build-release.sh
 
-archive: release
-	./scripts/package-linux.sh --archive-only
+linux:
+	./scripts/build-release.sh --linux --package
 
-package: release
-	./scripts/package-linux.sh
+macos:
+	./scripts/build-release.sh --macos --package
 
-package-offline: export CARGO_NET_OFFLINE = true
-package-offline: release
-	./scripts/package-linux.sh --offline
+archive:
+	./scripts/build-release.sh --archive-only
+
+package:
+	./scripts/build-release.sh --package
+
+package-offline:
+	./scripts/build-release.sh --package --offline
 
 check-package:
-	./scripts/test-package.sh
+ifneq ($(PLATFORM),macos)
+	./scripts/test-package.sh "$(DIST_DIR)"
+endif
+ifneq ($(PLATFORM),linux)
+	$(MAKE) check-macos
+endif
 
+MACOS_PACKAGE = $(DIST_DIR)/kbd53-$(shell awk -F '"' '/^version *=/ {print $$2; exit}' Cargo.toml)-macos-$(MACOS_ARCH).zip
+check-macos:
+ifeq ($(shell uname -s),Darwin)
+	./scripts/test-macos-native.sh "$(MACOS_PACKAGE)"
+else
+	python3 scripts/test-macos.py "$(MACOS_PACKAGE)"
+endif
+
+install-zigbuild:
+	python3 -m pip install --only-binary=:all: --no-deps --target target/tools/zig-dist ziglang==0.15.2
+	cargo install --locked --version 0.23.0 --root target/tools cargo-zigbuild
+
+install-rcodesign:
+	cargo install --locked --version 0.29.0 --root target/tools --bin rcodesign apple-codesign
+
+ifeq ($(shell uname -s),Darwin)
+# Start the real bundle via Launch Services so macOS can identify the
+# application when requesting permissions, including in a development run.
+run ui daemon configure: macos
+	mkdir -p "$(CARGO_TARGET_DIR)/macos-$(MACOS_ARCH)"
+	ditto -x -k "$(MACOS_PACKAGE)" "$(CARGO_TARGET_DIR)/macos-$(MACOS_ARCH)"
+	codesign --verify --deep --strict "$(CARGO_TARGET_DIR)/macos-$(MACOS_ARCH)/kbd53.app"
+	open $(if $(filter daemon,$@),,-W) "$(CARGO_TARGET_DIR)/macos-$(MACOS_ARCH)/kbd53.app" $(if $(filter daemon,$@),--args --autostart)
+else
 run: build
-	"$(CARGO_TARGET_DIR)/debug/kbd53d"
+	"$(DEBUG_DIR)/kbd53d"
 
 daemon: build
-	@"$(CARGO_TARGET_DIR)/debug/kbd53d" </dev/null >/dev/null 2>&1 &
+	@"$(DEBUG_DIR)/kbd53d" </dev/null >/dev/null 2>&1 &
 
 ui: build
-	"$(CARGO_TARGET_DIR)/debug/kbd53-ui"
-
-stop:
-	"$(CARGO_TARGET_DIR)/debug/kbd53" quit
-
-doctor: build
-	"$(CARGO_TARGET_DIR)/debug/kbd53" doctor
+	"$(DEBUG_DIR)/kbd53-ui"
 
 configure: build
-	"$(CARGO_TARGET_DIR)/debug/kbd53" configure
+	"$(DEBUG_DIR)/kbd53" configure
+endif
+
+stop:
+	"$(DEBUG_DIR)/kbd53" quit
+
+doctor: build
+	"$(DEBUG_DIR)/kbd53" doctor
 
 install-dicts:
 	./scripts/fetch-dicts.sh

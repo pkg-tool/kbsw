@@ -12,7 +12,7 @@ publish.workspace = true
 all = "warn"
 style = "warn"
 
-[dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 kbd53-core = { workspace = true }
 kbd53-platform = { workspace = true }
 libc = { workspace = true }

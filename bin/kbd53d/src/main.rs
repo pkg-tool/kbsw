@@ -1,11 +1,16 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use clap::Parser;
+#[cfg(target_os = "linux")]
 use kbd53_app::{ipc, pipeline::run_daemon, singleton, Dependencies};
+#[cfg(target_os = "linux")]
 use kbd53_linux::{layout, EvdevReader, UinputInjector};
+#[cfg(target_os = "linux")]
 use kbd53_platform::PlatformError;
+#[cfg(target_os = "linux")]
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -27,6 +32,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(target_os = "linux")]
 fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let _instance = singleton::acquire(&singleton::default_lock_path())?;
     let cfg = kbd53_config::load(args.config.as_deref())?;
@@ -54,6 +60,7 @@ fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn connect_desktop(autostart: bool) -> Result<layout::Desktop, PlatformError> {
     if !autostart {
         return layout::create();
@@ -76,4 +83,19 @@ fn connect_desktop(autostart: bool) -> Result<layout::Desktop, PlatformError> {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+}
+
+// On macOS keep the menu, event tap and permissions in one app process.
+#[cfg(target_os = "macos")]
+fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::process::CommandExt;
+    let ui = std::env::current_exe()?.with_file_name("kbd53-ui");
+    let mut launch = std::process::Command::new(ui);
+    if args.autostart {
+        launch.arg("--autostart");
+    }
+    if let Some(path) = args.config {
+        launch.arg("--config").arg(path);
+    }
+    Err(launch.exec().into())
 }

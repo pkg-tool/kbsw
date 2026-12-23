@@ -3,7 +3,9 @@
 
 [general]
 auto = true               # false — только ручное исправление
-hotkey = "Pause"          # Pause, F12, DoubleShift или off
+# hotkey = "DoubleShift"  # DoubleShift, F12, Pause (F15 на Mac) или off
+# По умолчанию в Linux используется Pause, в macOS — DoubleShift.
+cycle_word = false        # повторное исправление меняет раскладку того же слова по кругу
 paused = false            # начать сеанс на паузе
 log_level = "info"
 
@@ -25,10 +27,10 @@ pairs = []
 dictionaries = ["en", "ru", "de"]
 
 [apps]
-# Идентификаторы приложений GNOME или WM_CLASS на X11
+# Идентификаторы приложений GNOME, WM_CLASS на X11 или Bundle ID на Mac
 # blocklist = ["org.gnome.Terminal", "Code"]
 blocklist = []
 
 [ipc]
-# По умолчанию используется $XDG_RUNTIME_DIR/kbd53.sock
+# По умолчанию используется $XDG_RUNTIME_DIR/kbd53.sock, если задан XDG_RUNTIME_DIR
 # socket = "/run/user/1000/kbd53-custom.sock"

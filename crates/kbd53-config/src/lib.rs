@@ -90,6 +90,16 @@ pub fn set_auto(explicit: Option<&Path>, enabled: bool) -> Result<(), String> {
     set_general(explicit, "auto", toml_edit::value(enabled))
 }
 
+pub fn set_cycle_word(explicit: Option<&Path>, enabled: bool) -> Result<(), String> {
+    // Omit the default so a user can switch back to a pre-9.1 daemon.
+    let value = if enabled {
+        toml_edit::value(true)
+    } else {
+        toml_edit::Item::None
+    };
+    set_general(explicit, "cycle_word", value)
+}
+
 pub fn set_hotkey(explicit: Option<&Path>, hotkey: Hotkey) -> Result<(), String> {
     set_general(explicit, "hotkey", toml_edit::value(hotkey.name()))
 }
@@ -119,10 +129,14 @@ fn set_general(explicit: Option<&Path>, key: &str, value: toml_edit::Item) -> Re
     if !doc.contains_key("general") {
         doc["general"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
-    doc["general"]
+    let general = doc["general"]
         .as_table_like_mut()
-        .ok_or("general должен быть таблицей")?
-        .insert(key, value);
+        .ok_or("general должен быть таблицей")?;
+    if value.is_none() {
+        general.remove(key);
+    } else {
+        general.insert(key, value);
+    }
     let content = doc.to_string();
     let cfg: Config = toml::from_str(&content).map_err(|e| e.to_string())?;
     cfg.validate()?;
@@ -145,6 +159,18 @@ mod tests {
     }
 
     #[test]
+    fn example_keeps_the_platform_defaults() {
+        let cfg: Config = toml::from_str(include_str!("../../../examples/config.toml")).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.general, GeneralConfig::default());
+        for key in [Hotkey::Pause, Hotkey::F12, Hotkey::DoubleShift, Hotkey::Off] {
+            let configured: GeneralConfig =
+                toml::from_str(&format!("hotkey = \"{}\"", key.name())).unwrap();
+            assert_eq!(configured.hotkey, key);
+        }
+    }
+
+    #[test]
     fn parses_minimal_toml() {
         let src = r#"
             [general]
@@ -155,6 +181,7 @@ mod tests {
             max_word_len = 32
         "#;
         let cfg: Config = toml::from_str(src).expect("parse");
+        assert!(!cfg.general.cycle_word);
         assert_eq!(cfg.general.log_level, "debug");
         assert_eq!(cfg.detection.min_word_len, 4);
         assert_eq!(cfg.detection.max_word_len, 32);
@@ -181,12 +208,18 @@ mod tests {
         let original = "# note\n[detection]\nswitch_settle_ms = 800\n[autostart]\nmanaged = false\n[model]\nenabled = false\n";
         std::fs::write(&path, original).unwrap();
         set_auto(Some(&path), false).unwrap();
+        set_cycle_word(Some(&path), true).unwrap();
         set_hotkey(Some(&path), Hotkey::DoubleShift).unwrap();
         let config = load(Some(&path)).unwrap();
         assert_eq!(config.general.hotkey, Hotkey::DoubleShift);
+        assert!(config.general.cycle_word);
         assert!(!config.general.auto);
         assert_eq!(config.detection.switch_settle_ms, 800);
-        assert!(std::fs::read_to_string(path).unwrap().contains(original));
+        set_cycle_word(Some(&path), false).unwrap();
+        assert!(!load(Some(&path)).unwrap().general.cycle_word);
+        let saved = std::fs::read_to_string(path).unwrap();
+        assert!(saved.contains(original));
+        assert!(!saved.contains("cycle_word"));
     }
 
     #[test]

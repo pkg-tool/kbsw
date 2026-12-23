@@ -14,13 +14,17 @@ if [[ -z "$package" ]]; then
     fi
 fi
 case "$session" in
-    wayland)
+    wayland|wayland-ibus)
         browser=${KBD_TEST_BROWSER:-/usr/lib/chromium}
         if [[ ! -x "$browser/chrome" && ! -x "$browser/chromium" ]]; then
             echo "Set KBD_TEST_BROWSER to the directory containing chrome or chromium" >&2
             exit 2
         fi
         desktop=(--ro-bind "$browser" /opt/chrome --setenv XDG_CURRENT_DESKTOP GNOME)
+        if [[ "$session" == wayland-ibus ]]; then
+            desktop+=(--setenv KBD_TEST_IBUS_ONLY 1)
+            session=wayland
+        fi
         ;;
     x11)
         xvfb=${KBD_TEST_XVFB:-/usr/bin/Xvfb}
@@ -30,7 +34,7 @@ case "$session" in
         fi
         desktop=(--ro-bind "$xvfb" /opt/Xvfb --setenv GDK_BACKEND x11)
         ;;
-    *) echo "Usage: $0 [wayland|x11]" >&2; exit 2;;
+    *) echo "Usage: $0 [wayland|wayland-ibus|x11]" >&2; exit 2;;
 esac
 
 mkdir -p "$repo/target/verification"

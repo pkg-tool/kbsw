@@ -11,16 +11,20 @@
 <h2>kbd53 · Проверка в Chromium</h2>
 <p>Локальное поле ввода</p>
 <textarea autofocus spellcheck="false" autocorrect="off"></textarea>
+<input value="Second field" spellcheck="false" autocomplete="off">
 <script>
-  // The driver reads the actual textarea value through the title of this test window.
+  // The driver reads the focused test field through the title of this local page.
   const box = document.querySelector('textarea');
   let leakedShortcut = false;
   function report() {
+    const active = document.activeElement;
+    const value = active instanceof HTMLInputElement ? active.value : box.value;
     document.title = leakedShortcut ? 'Unexpected shortcut' :
-      'kbd53 · ' + JSON.stringify(box.value).replaceAll(' ', '␣');
+      'kbd53 · ' + JSON.stringify(value).replaceAll(' ', '␣');
   }
-  box.addEventListener('input', report);
-  box.addEventListener('keydown', event => {
+  document.addEventListener('focusin', report);
+  document.addEventListener('input', report);
+  document.addEventListener('keydown', event => {
     if (event.code === 'Escape')
       box.value = '';
     if (['F12', 'Pause'].includes(event.code))

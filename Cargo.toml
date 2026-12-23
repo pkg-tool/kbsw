@@ -5,14 +5,16 @@ members = [
     "crates/kbd53-platform",
     "crates/kbd53-config",
     "crates/kbd53-linux",
+    "crates/kbd53-macos",
+    "bin/kbd53-ui",
     "crates/kbd53-app",
     "bin/kbd53d",
     "bin/kbd53",
 ]
-default-members = ["bin/kbd53d", "bin/kbd53"]
+default-members = ["bin/kbd53d", "bin/kbd53", "bin/kbd53-ui"]
 
 [workspace.package]
-version = "9.0.1"
+version = "9.2.1"
 edition = "2021"
 rust-version = "1.85"
 authors = ["pkg <pkg@example.com>"]
@@ -36,6 +38,7 @@ kbd53-core = { path = "crates/kbd53-core" }
 kbd53-platform = { path = "crates/kbd53-platform" }
 kbd53-config = { path = "crates/kbd53-config" }
 kbd53-linux = { path = "crates/kbd53-linux" }
+kbd53-macos = { path = "crates/kbd53-macos" }
 kbd53-app = { path = "crates/kbd53-app" }
 
 [profile.release]

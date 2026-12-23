@@ -1,7 +1,8 @@
-//! Local word lists, bundled vocabulary and optional Hunspell morphology.
+//! Local word lists, bundled vocabulary and Hunspell morphology in Rust.
 
 use std::collections::HashSet;
 use std::fs;
+use std::hash::RandomState;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,8 +11,7 @@ use kbd53_core::layout::Layout;
 use kbd53_core::rules::{Dictionaries, Lexicon};
 use tracing::{info, warn};
 
-#[cfg(target_os = "linux")]
-mod hunspell;
+type Forms = spellbook::Dictionary<RandomState>;
 
 /// Search user data first, then portable bundles and system packages.
 #[must_use]
@@ -28,6 +28,8 @@ pub(crate) fn default_dirs() -> Vec<PathBuf> {
         if let Some(bin) = exe.parent() {
             dirs.push(bin.join("dicts"));
             if let Some(prefix) = bin.parent() {
+                #[cfg(target_os = "macos")]
+                dirs.push(prefix.join("Resources/dicts"));
                 dirs.push(prefix.join("share/kbd53/dicts"));
             }
         }
@@ -102,12 +104,7 @@ impl Sources {
             parts.push(path.display().to_string());
         }
         if let Some(path) = &self.dic {
-            #[cfg(target_os = "linux")]
-            let morphology = hunspell::available();
-            #[cfg(not(target_os = "linux"))]
-            let morphology = false;
-            let mode = if morphology { "Hunspell" } else { "stems only" };
-            parts.push(format!("{} ({mode})", path.display()));
+            parts.push(format!("{} (Hunspell)", path.display()));
         }
         parts.join(" + ")
     }
@@ -124,8 +121,7 @@ fn has_word(path: &Path) -> bool {
         })
 }
 
-// Hunspell may construct a handle even for a missing or invalid file.
-// Only offer complete UTF-8 pairs to the C API.
+// Skip empty templates and incomplete or non-UTF-8 dictionary pairs.
 fn is_hunspell_pair(dic: &Path) -> bool {
     if !dic.is_file() || !dic.with_extension("aff").is_file() {
         return false;
@@ -179,8 +175,7 @@ fn parse(text: &str) -> impl Iterator<Item = String> + '_ {
 
 struct Dictionary {
     words: HashSet<String>,
-    #[cfg(target_os = "linux")]
-    forms: Option<hunspell::Hunspell>,
+    forms: Option<Forms>,
 }
 
 impl std::fmt::Debug for Dictionary {
@@ -200,31 +195,34 @@ impl Dictionary {
                 Err(error) => warn!(path = %path.display(), %error, "cannot read word list"),
             }
         }
-        let mut dictionary = Self {
-            words,
-            #[cfg(target_os = "linux")]
-            forms: None,
-        };
-        if let Some(path) = &sources.dic {
-            #[cfg(target_os = "linux")]
-            {
-                dictionary.forms = hunspell::Hunspell::open(path);
-                if dictionary.forms.is_some() {
-                    return dictionary;
-                }
+        let forms = sources
+            .dic
+            .as_deref()
+            .and_then(|path| load_forms(path, &mut words));
+        Self { words, forms }
+    }
+}
+
+fn load_forms(path: &Path, words: &mut HashSet<String>) -> Option<Forms> {
+    let text = fs::read_to_string(path)
+        .inspect_err(|e| {
+            warn!(path = %path.display(), error = %e, "cannot read dictionary");
+        })
+        .ok()?;
+    let result = fs::read_to_string(path.with_extension("aff"))
+        .map_err(|e| e.to_string())
+        .and_then(|aff| {
+            Forms::new_with_hasher(&aff, &text, RandomState::new()).map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(forms) => Some(forms),
+        Err(error) => {
+            warn!(path = %path.display(), %error, "using stems without affixes");
+            for line in text.lines().skip(1) {
+                words.extend(parse(line.split('/').next().unwrap_or_default()));
             }
-            match fs::read_to_string(path) {
-                Ok(text) => {
-                    // A standalone bundle remains usable without libhunspell.
-                    for line in text.lines().skip(1) {
-                        let head = line.split('/').next().unwrap_or_default();
-                        dictionary.words.extend(parse(head));
-                    }
-                }
-                Err(error) => warn!(path = %path.display(), %error, "cannot read Hunspell stems"),
-            }
+            None
         }
-        dictionary
     }
 }
 
@@ -233,11 +231,30 @@ impl Lexicon for Dictionary {
         if Lexicon::contains(&self.words, word) {
             return true;
         }
-        #[cfg(target_os = "linux")]
-        if let Some(forms) = &self.forms {
-            return forms.contains(word);
+        let Some(forms) = &self.forms else {
+            return false;
+        };
+        // Numbers and punctuation can be valid in a spelling checker. Here
+        // they would change the span to erase at the caret.
+        if word.len() > 255
+            || !word
+                .split(['\'', '’'])
+                .all(|s| !s.is_empty() && s.chars().all(char::is_alphabetic))
+        {
+            return false;
         }
-        false
+        if forms.check(word) {
+            return true;
+        }
+        let mut chars = word.chars();
+        match chars.next() {
+            Some(first) if first.is_lowercase() => {
+                let mut title = first.to_uppercase().collect::<String>();
+                title.push_str(chars.as_str());
+                forms.check(&title)
+            }
+            _ => forms.check(&word.to_lowercase()),
+        }
     }
 }
 
@@ -332,8 +349,17 @@ mod tests {
         assert!(!lexicon.contains(id, "разорванный"));
         assert!(!lexicon.contains(id, "дерево."));
         assert!(!lexicon.contains(id, "123"));
-        #[cfg(target_os = "linux")]
-        assert_eq!(lexicon.contains(id, "дерева"), hunspell::available());
+        assert!(lexicon.contains(id, "дерева"));
+    }
+
+    #[test]
+    fn a_missing_affix_file_keeps_stems_without_exposing_flags() {
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("test.dic");
+        fs::write(&path, "2\nTree/S\nДерево/A\n").unwrap();
+        let mut words = HashSet::new();
+        assert!(load_forms(&path, &mut words).is_none());
+        assert_eq!(words, HashSet::from(["tree".into(), "дерево".into()]));
     }
 
     #[test]

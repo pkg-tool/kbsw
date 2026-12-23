@@ -22,8 +22,9 @@ if not __debug__ or not (
     raise SystemExit("Run via scripts/test-desktop.sh in its isolated X11 namespace")
 
 gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
 gi.require_version("GdkX11", "3.0")
-from gi.repository import GdkX11, Gtk
+from gi.repository import Gdk, GdkX11, Gtk
 
 
 class Tray(dbus.service.Object):
@@ -181,12 +182,19 @@ def exercise(ui):
     ui.expect("manual mode preserves typing", "hello ghbdtn ", US)
     keyboard.tap(PAUSE)
     ui.expect("Pause corrects last word only", "hello привет ", RU)
+    keyboard.tap(PAUSE)
+    ui.expect("Repeated Pause with cycling off leaves the text alone", "hello привет ", RU)
     cmd("undo")
     ui.expect("CLI undo restores last word", "hello ghbdtn ", US)
     ui.clear()
+    cmd("cycle", "on")
     type_keys(GHBDTN)
     cmd("word")
     ui.expect("CLI corrects word before a separator", "привет", RU)
+    keyboard.tap(PAUSE)
+    ui.expect("Pause continues the cycle started by the CLI", "ghbdtn", US)
+    keyboard.tap(PAUSE)
+    ui.expect("Repeated Pause cycles the same word again", "привет", RU)
 
     before = keyboard.injected
     ui.focus(1)
@@ -195,6 +203,7 @@ def exercise(ui):
     cmd("undo")
     ui.expect("Undo after focus change leaves other window alone", "", RU)
     assert keyboard.injected == before and ui.text(0) == "привет"
+    cmd("cycle", "off")
 
     ui.clear()
     cmd("auto", "on")
@@ -244,8 +253,13 @@ def exercise(ui):
             marker.unlink()
         keyboard.pump(0.16)
         ui.clear()
+    cmd("cycle", "on")
     type_keys(GHBDTN + [SPACE])
     ui.expect("auto resumes after session reactivation", "привет ", RU)
+    assert "can_word=true" in cmd("status")
+    keyboard.tap(PAUSE)
+    ui.expect("Pause cycles the last auto-corrected word", "ghbdtn ", US)
+    cmd("cycle", "off")
 
     ui.clear()
     cmd("auto", "off")
@@ -254,6 +268,30 @@ def exercise(ui):
     ui.expect("double left Shift corrects", "привет", RU)
     type_keys([RIGHT_SHIFT, RIGHT_SHIFT])
     ui.expect("double right Shift undoes", "ghbdtn", US)
+    ui.clear()
+    type_keys(GHBDTN + [SPACE, CAPS, CAPS, LEFT_SHIFT, LEFT_SHIFT])
+    ui.expect("double Shift after two Caps layout toggles", "привет ", RU)
+    type_keys([CAPS, CAPS, RIGHT_SHIFT, RIGHT_SHIFT])
+    ui.expect("undo after two Caps layout toggles", "ghbdtn ", US)
+    ui.clear()
+    type_keys(GHBDTN[:3] + [22, CAPS, CAPS, 14] + GHBDTN[3:] + [LEFT_SHIFT, LEFT_SHIFT])
+    ui.expect("fix a typo inside a word after two Caps taps", "привет", RU)
+    ui.clear()
+    type_keys(GHBDTN)
+    previous = ui.active
+    before = keyboard.injected
+    ui.focus(1)
+    keyboard.pump(2.15)  # No click or keyboard input while focus is away.
+    ui.focus(previous)
+    type_keys([LEFT_SHIFT, LEFT_SHIFT])
+    ui.expect("leaving and returning without typing invalidates the word", "ghbdtn", US)
+    assert keyboard.injected == before and "can_word=false" in cmd("status")
+    ui.clear()
+    type_keys(GHBDTN + [SPACE])
+    keyboard.pump(16)  # Let the 15-second phrase history expire.
+    assert "can_word=true" in cmd("status")
+    type_keys([LEFT_SHIFT, LEFT_SHIFT])
+    ui.expect("double Shift still works after a long pause", "привет ", RU)
     ui.clear()
     cmd("hotkey", "F12")
     type_keys(GHBDTN + [F12])
@@ -273,6 +311,118 @@ def exercise(ui):
     assert keyboard.injected > 0
 
 
+def three_layouts(ui):
+    # A dict hit in Russian must not jump over German. The same bytes
+    # in two adjacent layouts must not cause a delete/retype round trip.
+    keyboard = ui.keyboard
+    assert cmd("layouts") == "OK 0=us,1=de,2=ru"
+    cmd("auto", "off")
+    cmd("hotkey", "F12")
+    cmd("cycle", "on")
+    ui.clear()
+    keyboard.type_keys([21, CAPS, CAPS, F12])  # Plain Caps Lock, no XKB group binding.
+    ui.expect("F12 after plain Caps Lock on and off", "z", 1)
+    ui.clear()
+    keyboard.type_keys(GHBDTN)
+    before = keyboard.injected
+    keyboard.tap(F12)
+    ui.expect("F12 selects German without rewriting identical text", "ghbdtn", 1)
+    assert keyboard.injected == before
+    keyboard.tap(F12)
+    ui.expect("F12 advances to Russian", "привет", 2)
+    keyboard.tap(F12)
+    ui.expect("F12 wraps to US", "ghbdtn", 0)
+    ui.clear()
+    keyboard.shift_tap(21)  # Y on US, Z on German, Н on Russian
+    keyboard.type_keys([SPACE, F12])
+    ui.expect("German letter and space", "Z ", 1)
+    keyboard.tap(F12)
+    ui.expect("Russian letter and space", "Н ", 2)
+    keyboard.tap(F12)
+    ui.expect("Original case and space after a full cycle", "Y ", 0)
+    keyboard.shift_tap(F12)
+    ui.expect("Shift+F12 reverses one step in a three-layout cycle", "Н ", 2)
+    ui.clear()
+    keyboard.type_keys([16, 44, 51, 44, 45, SPACE, F12])  # qz,zx
+    ui.expect("An unknown word stays whole in German", "qy,yx ", 1)
+    keyboard.tap(F12)
+    ui.expect("The comma key is a letter in the third layout", "йябяч ", 2)
+    keyboard.tap(F12)
+    ui.expect("A comma in the original word survives a full cycle", "qz,zx ", 0)
+    ui.clear()
+    keyboard.type_keys(GHBDTN + [F12, F12, F12])
+    ui.expect("Three quick F12 presses complete one cycle", "ghbdtn", 0)
+    assert "can_word=true" in cmd("status")
+    keyboard.type_keys([F12, F12])
+    ui.expect("Two quick F12 presses advance two layouts", "привет", 2)
+
+
+def editor_context(ui):
+    """Keep the same XID and text view while switching document buffers."""
+    keyboard = ui.keyboard
+    win = Gtk.Window(title="Editor")
+    view = Gtk.TextView()
+    win.add(view)
+    win.set_default_size(360, 110)
+    docs = [view.get_buffer(), Gtk.TextBuffer()]
+    for doc, initial in zip(docs, ["first line\n", "another document"]):
+        doc.set_text(initial)
+        doc.place_cursor(doc.get_end_iter())
+
+    def switch_document(_, event):
+        if event.hardware_keycode - 8 == 109 and event.state & Gdk.ModifierType.CONTROL_MASK:
+            view.set_buffer(docs[1] if view.get_buffer() == docs[0] else docs[0])
+            return True
+        return False
+
+    def contents():
+        return [doc.get_text(*doc.get_bounds(), False) for doc in docs]
+
+    win.connect("key-press-event", switch_document)
+    win.show_all()
+    view.grab_focus()
+    win.get_display().sync()
+    keyboard.pump(0.1)
+    xid = GdkX11.X11Window.get_xid(win.get_window())
+    hint = ClassHint(b"editor", b"IsolatedEditor0")
+    x11.XSetClassHint(ui.display, xid, C.byref(hint))
+    x11.XSetInputFocus(ui.display, xid, 2, 0)
+    x11.XSync(ui.display, False)
+    keyboard.pump(0.1)
+    assert view.has_focus(), (win.is_active(), win.get_focus(), view.get_mapped())
+    cmd("auto", "off")
+    cmd("cycle", "on")
+    cmd("hotkey", "DoubleShift")
+    cmd("switch", str(US))
+    before = keyboard.injected
+    for key in [103, 104, 109, 102]:  # Up, Page Up, Page Down, Home
+        docs[0].set_text("first line\n")
+        docs[0].place_cursor(docs[0].get_end_iter())
+        keyboard.type_keys(GHBDTN + [CAPS, CAPS, key, LEFT_SHIFT, LEFT_SHIFT])
+        keyboard.pump(0.1)
+        assert contents() == ["first line\nghbdtn", "another document"], contents()
+        assert keyboard.injected == before and "can_word=false" in cmd("status")
+    print("PASS line and page navigation invalidate the word without changing either document")
+    keyboard.type_keys([107, SPACE] + GHBDTN + [CAPS, CAPS])  # End
+    assert "can_word=true" in cmd("status")
+    for target in [1, 0]:
+        keyboard.stroke(29, 1)
+        keyboard.tap(109)  # Ctrl+PageDown switches documents in this editor.
+        keyboard.stroke(29, 0)
+        keyboard.type_keys([LEFT_SHIFT, LEFT_SHIFT])
+        keyboard.pump(0.1)
+        assert view.get_buffer() == docs[target]
+        assert contents() == ["first line\nghbdtn ghbdtn", "another document"], contents()
+        assert keyboard.injected == before and "can_word=false" in cmd("status")
+    print("PASS changing documents and returning in the same editor drops the old word")
+    keyboard.type_keys([28] + GHBDTN + [LEFT_SHIFT, LEFT_SHIFT])
+    keyboard.pump(0.2)
+    assert contents() == ["first line\nghbdtn ghbdtn\nпривет", "another document"], contents()
+    print("PASS new line accepts a fresh correction and keeps the previous lines")
+    win.destroy()
+    ui.focus(0)
+
+
 def check_settings():
     settings = launch("settings", ["kbd53-ui"])
     try:
@@ -282,7 +432,9 @@ def check_settings():
             if bus.name_has_owner("io.github.kbd53.ui"):
                 time.sleep(0.35)
                 assert settings.poll() is None
-                print("PASS X11 GTK 4 settings start before the daemon")
+                subprocess.run(["kbd53-ui"], check=True, timeout=4)
+                assert settings.poll() is None
+                print("PASS X11 Rust settings start before the daemon and reuse the same window")
                 return
             time.sleep(0.05)
         raise TimeoutError("Settings did not register on the session bus")
@@ -312,6 +464,19 @@ def main():
             tray = Tray()
             tray.check(ui.keyboard)
             exercise(ui)
+            editor_context(ui)
+            cmd("quit")
+            assert daemon.wait(timeout=3) == 0
+        finally:
+            if daemon.poll() is None:
+                daemon.terminate()
+                daemon.wait(timeout=3)
+        # Re-read the new XKB groups in a fresh daemon while keeping the
+        # same GTK editor and the same isolated X server.
+        subprocess.run(["setxkbmap", "-layout", "us,de,ru", "-option", ""], check=True)
+        daemon = start_daemon()
+        try:
+            three_layouts(ui)
             cmd("quit")
             assert daemon.wait(timeout=3) == 0
         finally:

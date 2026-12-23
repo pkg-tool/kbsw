@@ -4,7 +4,10 @@ use std::time::{Duration, Instant};
 
 use kbd53_core::buffer::{BufferConfig, Terminator};
 use kbd53_core::layout::KeyRoles;
-use kbd53_core::rules::{best_layout_for_replacement_units, previous_word_plan, Dictionaries};
+use kbd53_core::rules::{
+    best_layout_for_replacement_units, cycle_word_text, cycle_word_units, previous_word_plan,
+    Dictionaries,
+};
 use kbd53_core::{
     Decision, Detector, EventKind, KeyEvent, KeystrokeBuffer, Layout, LayoutId, LayoutMap,
     ModState, Word,
@@ -257,6 +260,46 @@ fn detector_rejects_unsafe_terminators_control_edges_and_digit_targets() {
         Decision::Keep,
         "target containing a digit must be treated as an identifier"
     );
+}
+
+#[test]
+fn cycle_boundaries_account_for_later_layouts_and_keep_the_exact_suffix() {
+    let [us, ru] = us_ru_layouts();
+    let mut de = us.clone();
+    de.id = ALT;
+    de.map.insert(44, 'y', 'Y');
+    let layouts = [us, de, ru];
+    let mut dicts = Dictionaries::new();
+    dicts.insert(US, ["test".into()].into());
+    dicts.insert(RU, ["мир".into(), "люблю".into(), "лю".into()].into());
+
+    for (input, original, german, russian) in [
+        ("test qz,zx  ", "qz,zx  ", "qy,yx  ", "йябяч  "),
+        ("test ,qzz", ",qzz", ",qyy", "бйяя"),
+        ("test,qzz", "qzz", "qyy", "йяя"),
+        ("qzz,vbh.  ", "vbh.  ", "vbh.  ", "мир.  "),
+        ("test K.,k.. ", "K.,k.. ", "K.,k.. ", "Люблю. "),
+        ("x&qzz", "qzz", "qyy", "йяя"),
+        ("test z", "z", "y", "я"),
+    ] {
+        let history = units(&layouts[0], input);
+        let word = cycle_word_units(&history, US, &layouts, &dicts).expect(input);
+        assert_eq!(word, units(&layouts[0], original), "{input}");
+        for (target, expected) in layouts.iter().zip([original, german, russian]) {
+            assert_eq!(
+                cycle_word_text(word, US, target, &dicts),
+                expected,
+                "{input}"
+            );
+        }
+    }
+
+    for input in ["", "  ", "... "] {
+        assert!(cycle_word_units(&units(&layouts[0], input), US, &layouts, &dicts).is_none());
+    }
+    let mut history = units(&layouts[0], "test");
+    history.push(kbd53_core::ReplacementUnit::new(28, false, '\n'));
+    assert!(cycle_word_units(&history, US, &layouts, &dicts).is_none());
 }
 
 #[test]

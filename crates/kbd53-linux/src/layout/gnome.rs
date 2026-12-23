@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use dbus::arg::{ArgType, RefArg};
 use dbus::blocking::stdintf::org_freedesktop_dbus::{Properties, RequestNameReply};
-use dbus::blocking::{Connection, SyncConnection};
+use dbus::blocking::SyncConnection;
 use dbus::channel::Sender;
 use kbd53_core::{Layout, LayoutId};
 use kbd53_platform::window::Focus;
@@ -75,17 +75,19 @@ fn unavailable(e: dbus::Error) -> PlatformError {
 }
 
 struct Window {
-    shell: Option<Shell>,
+    control: Control,
     session: Option<Session>,
 }
 
 impl ActiveAppObserver for Window {
     fn has_panel(&self) -> bool {
-        self.shell.is_some()
+        matches!(self.control, Control::Shell(_))
     }
 
     fn controls_changed(&mut self, _shortcut: Option<u32>) {
-        let Some(shell) = &self.shell else { return };
+        let Control::Shell(shell) = &self.control else {
+            return;
+        };
         // The name is acquired after the control socket is ready and released
         // by D-Bus even when the daemon crashes. No input data in the signal.
         match shell.0.request_name("org.kbd53.Daemon", false, false, true) {
@@ -100,7 +102,7 @@ impl ActiveAppObserver for Window {
     }
 
     fn on_panel(&self) -> bool {
-        let Some(shell) = &self.shell else {
+        let Control::Shell(shell) = &self.control else {
             return false;
         };
         let reply: Result<(bool,), _> =
@@ -127,16 +129,26 @@ impl ActiveAppObserver for Window {
                 ));
             }
         }
-        match &self.shell {
-            Some(shell) => shell.context().map(|(source, focus)| (focus, Some(source))),
-            None => Ok((Focus::default(), None)),
+        match &self.control {
+            Control::Shell(shell) => shell.context().map(|(source, focus)| (focus, Some(source))),
+            Control::Shortcut { ibus, .. } => Ok((
+                Focus {
+                    token: ibus_context(ibus),
+                    ..Focus::default()
+                },
+                None,
+            )),
         }
     }
 }
 
+#[derive(Clone)]
 enum Control {
     Shell(Shell),
-    Shortcut { ibus: Connection, keys: Vec<u16> },
+    Shortcut {
+        ibus: Arc<SyncConnection>,
+        keys: Vec<u16>,
+    },
 }
 
 struct GnomeLayoutController {
@@ -163,8 +175,8 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
     }
     let toggle_keys = toggle_keycodes_from_options(&gsettings_get(SCHEMA, "xkb-options")?);
     let session = Session::open();
-    let (control, method) = if let Some(bridge) = &shell {
-        (Control::Shell(bridge.clone()), "GNOME Shell")
+    let (control, method) = if let Some(bridge) = shell {
+        (Control::Shell(bridge), "GNOME Shell")
     } else {
         if session.is_none() {
             return Err(PlatformError::Unavailable(format!(
@@ -182,12 +194,15 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
                 "no supported GNOME switching shortcut; {BRIDGE_HELP}"
             ))
         })?;
-        let ibus = connect_ibus()?;
+        let ibus = Arc::new(connect_ibus()?);
         (Control::Shortcut { ibus, keys }, "GNOME shortcut + IBus")
     };
     Ok(Desktop {
+        window: Box::new(Window {
+            control: control.clone(),
+            session,
+        }),
         layout: Box::new(GnomeLayoutController { layouts, control }),
-        window: Box::new(Window { shell, session }),
         toggle_keys,
         method,
     })
@@ -226,7 +241,10 @@ impl LayoutController for GnomeLayoutController {
             })?;
         match &self.control {
             Control::Shell(shell) => shell.activate(&target.display_name, window),
-            Control::Shortcut { keys, .. } => {
+            Control::Shortcut { keys, ibus } => {
+                if ibus_context(ibus) != window {
+                    return Err(PlatformError::Unavailable("input context changed".into()));
+                }
                 if self.current()? == id {
                     // A stale pre-toggle reading must never justify a blind flip.
                     return Err(PlatformError::Unavailable(
@@ -239,7 +257,7 @@ impl LayoutController for GnomeLayoutController {
     }
 }
 
-fn connect_ibus() -> Result<Connection, PlatformError> {
+fn connect_ibus() -> Result<SyncConnection, PlatformError> {
     let address = Command::new("ibus")
         .arg("address")
         .output()
@@ -250,10 +268,25 @@ fn connect_ibus() -> Result<Connection, PlatformError> {
             "no local IBus connection; {BRIDGE_HELP}"
         )));
     }
-    Connection::new_address(addr.trim()).map_err(unavailable)
+    SyncConnection::new_address(addr.trim()).map_err(unavailable)
 }
 
-fn ibus_source(bus: &Connection) -> Result<String, PlatformError> {
+// An IBus client can reuse one context for several fields. Its identity
+// supplements key and pointer resets when the Shell bridge isn't available.
+fn ibus_context(bus: &SyncConnection) -> u64 {
+    let path: Result<dbus::Path<'static>, _> = bus
+        .with_proxy(IBUS, "/org/freedesktop/IBus", TIMEOUT)
+        .get(IBUS, "CurrentInputContext");
+    path.ok()
+        .and_then(|path| {
+            path.strip_prefix("/org/freedesktop/IBus/InputContext_")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_default()
+}
+
+fn ibus_source(bus: &SyncConnection) -> Result<String, PlatformError> {
     // org.freedesktop.IBus.GlobalEngine is a variant containing a serialized
     // IBusEngineDesc (type name, attachments, engine name, ...).
     let value: Box<dyn RefArg> = bus

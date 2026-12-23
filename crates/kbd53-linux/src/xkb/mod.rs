@@ -21,8 +21,7 @@ struct RuleNames {
     options: *const c_char,
 }
 
-// Link to the runtime SONAME so building does not require the -dev symlink.
-#[link(name = "libxkbcommon.so.0", kind = "dylib", modifiers = "+verbatim")]
+#[link(name = "xkbcommon")]
 unsafe extern "C" {
     fn xkb_context_new(flags: c_uint) -> *mut c_void;
     fn xkb_context_set_log_level(context: *mut c_void, level: c_uint);

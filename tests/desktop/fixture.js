@@ -1,6 +1,7 @@
 // Test-only Shell extension, registered in the throwaway home by inside.sh.
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as Keyboard from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
@@ -66,6 +67,7 @@ export default class Fixture extends Extension {
         const rect = window?.get_frame_rect();
         const focus = global.stage.get_key_focus();
         return JSON.stringify({title: window?.get_title(), wm: window?.get_wm_class(),
+            layout: Keyboard.getInputSourceManager().currentSource?.id,
             x: rect?.x, y: rect?.y, overview: Main.overview.visible, modal: Main.modalCount,
             focus: focus?.constructor.name, stageOwnsFocus: focus === global.stage,
             locked: Main.sessionMode.isLocked, greeter: Main.sessionMode.isGreeter,

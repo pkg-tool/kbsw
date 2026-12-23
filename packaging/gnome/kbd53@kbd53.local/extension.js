@@ -34,6 +34,18 @@ const iface = `<node>
 export default class Kbd53 extends Extension {
     enable() {
         this._manager = Keyboard.getInputSourceManager();
+        // A trip to another window and back can leave the same window ID.
+        // Give each focus interval its own token, even between key events.
+        this._focusToken = GLib.get_monotonic_time();
+        this._windowId = global.display.focus_window?.get_stable_sequence();
+        this._focusChanged = global.display.connect('notify::focus-window', () => {
+            const id = global.display.focus_window?.get_stable_sequence();
+            if (id === undefined || id === this._windowId)
+                return;
+            this._windowId = id;
+            this._focusToken++;
+            this._inputFocus = null;
+        });
         this._bin = '/usr/bin';
         const location = this.dir.get_child('bin-dir');
         if (location.query_exists(null)) {
@@ -97,6 +109,8 @@ export default class Kbd53 extends Extension {
     }
 
     disable() {
+        global.display.disconnect(this._focusChanged);
+        this._inputFocus = null;
         Gio.bus_unwatch_name(this._watch);
         Gio.DBus.session.signal_unsubscribe(this._subscription);
         this._bindHotkey('');
@@ -253,6 +267,8 @@ export default class Kbd53 extends Extension {
     }
 
     OnPanel() {
+        if (this._button.menu.isOpen || this._deferred || this._nextEdit)
+            return true;
         const [x, y] = global.get_pointer();
         const actor = global.stage.get_actor_at_pos(Clutter.PickMode.ALL, x, y);
         return (actor && (this._button.contains(actor) || this._button.menu.actor.contains(actor))) ||
@@ -283,7 +299,16 @@ export default class Kbd53 extends Extension {
             !Main.modalCount && (!focus || focus === global.stage) &&
             !keyboard?.isLocked?.() && !sensitive;
         const app = window?.get_gtk_application_id() ?? window?.get_wm_class() ?? '';
-        return [ready ? source.id : '', window?.get_stable_sequence() ?? 0, app, allowed];
+        // Some clients expose separate input objects for individual fields.
+        // Comparing identity requires neither surrounding text nor a title.
+        if (allowed) {
+            const input = Main.inputMethod?.currentFocus ?? null;
+            if (input && input !== this._inputFocus) {
+                this._inputFocus = input;
+                this._focusToken++;
+            }
+        }
+        return [ready ? source.id : '', window ? this._focusToken : 0, app, allowed];
     }
 
     Activate(id, expectedWindow) {

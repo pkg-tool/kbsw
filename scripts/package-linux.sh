@@ -6,6 +6,8 @@ umask 022
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 target=$(realpath -m -- "${CARGO_TARGET_DIR:-$root/target}")
 cache="$target/dict-cache"
+release="$target/release"
+if [[ -n ${LINUX_GLIBC:-} ]]; then release="$target/x86_64-unknown-linux-gnu/release"; fi
 dist="$root/dist"
 offline=false
 debian=true
@@ -49,9 +51,9 @@ trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/$name"
 share="$bundle/share"
 install -Dm755 -t "$bundle/bin" \
-    "$target/release/kbd53" "$target/release/kbd53d" \
-    "$root/packaging/linux/kbd53-ui" "$root/packaging/linux/kbd53-indicator"
-for binary in kbd53 kbd53d; do
+    "$release/kbd53" "$release/kbd53d" \
+    "$release/kbd53-ui" "$root/packaging/linux/kbd53-indicator"
+for binary in kbd53 kbd53d kbd53-ui; do
     file="$bundle/bin/$binary"
     if [[ $("$file" --version) != "$binary $version" ]] || grep -aFq -- "$HOME/" "$file"; then
         echo "$binary: wrong version or local path found. Rebuild with make release." >&2
@@ -59,20 +61,26 @@ for binary in kbd53 kbd53d; do
     fi
 done
 install -Dm644 "$root/packaging/linux/kbd53.desktop" "$share/applications/kbd53.desktop"
-install -Dm644 -t "$share/doc/kbd53" "$root/README.md" "$root/TESTING.md" \
+install -Dm644 "$root/packaging/kbd53.png" "$share/icons/hicolor/512x512/apps/kbd53.png"
+install -Dm644 -t "$share/doc/kbd53" "$root"/{README,TESTING,DESIGN,ROADMAP}.md \
     "$root/LICENSE" "$root/examples/config.toml" "$root/packaging/udev/99-kbd53-uinput.rules"
 python3 "$root/scripts/third-party-notices.py" > "$share/doc/kbd53/THIRD-PARTY-NOTICES"
 uuid=kbd53@kbd53.local
 install -Dm644 -t "$share/kbd53/gnome/$uuid" "$root/packaging/gnome/$uuid"/{metadata.json,extension.js}
 
 # The dynamic loader checks VERNEED, even for an individual weak symbol
-# whose version requirement is mandatory. Read both shipped executables.
+# whose version requirement is mandatory. Check all shipped executables.
 glibc=$(
-    LC_ALL=C readelf --wide --version-info "$bundle/bin/kbd53" "$bundle/bin/kbd53d" |
+    LC_ALL=C readelf --wide --version-info "$bundle/bin/kbd53" "$bundle/bin/kbd53d" "$bundle/bin/kbd53-ui" |
         awk '$2 == "Name:" && $3 ~ /^GLIBC_[0-9.]+$/ && $5 == "none" {print substr($3, 7)}' |
         sort -Vu | tail -n 1
 )
 : "${glibc:?cannot determine the required glibc version from the release binaries}"
+
+if [[ -n ${LINUX_GLIBC:-} ]] && ! printf '%s\n' "$glibc" "$LINUX_GLIBC" | sort -VC; then
+    echo "Expected at most glibc $LINUX_GLIBC, got $glibc." >&2
+    exit 1
+fi
 
 # Keep the upstream license files and relative links for both dictionaries.
 dict_args=(--download-cache "$cache")
@@ -100,12 +108,13 @@ archive -C "$stage" "$name" > "$stage/$name.tar.gz"
 (
     cd "$root"
     shopt -s globstar nullglob
-    files=(.cargo/mutants.toml .gitignore Cargo.toml Cargo.lock Makefile README.md TESTING.md DESIGN.md LICENSE
-           bin/*/Cargo.toml bin/*/src/**/*.rs crates/*/Cargo.toml crates/*/{src,tests}/**/*.rs
+    files=(.cargo/mutants.toml .gitignore Cargo.toml Cargo.lock Makefile {README,TESTING,DESIGN,ROADMAP}.md LICENSE
+           bin/*/Cargo.toml bin/*/build.rs bin/*/src/**/*.{rs,m}
+           crates/*/Cargo.toml crates/*/build.rs crates/*/{src,tests}/**/*.{rs,m}
            dicts/{en,ru,de}.txt examples/config.toml packaging/udev/*.rules
-           packaging/linux/{kbd53-ui,kbd53-indicator,kbd53.desktop}
+           packaging/kbd53.{svg,png} packaging/linux/{kbd53-indicator,kbd53.desktop}
            packaging/gnome/"$uuid"/{metadata.json,extension.js}
-           scripts/*.{py,sh} tests/**/*.{c,html,js,py,sh})
+           scripts/*.{py,sh} scripts/notices/*.txt tests/**/*.{c,html,js,py,sh})
     for file in "${files[@]}"; do
         [[ -f "$file" && ! -L "$file" ]] || { echo "Invalid source file: $file" >&2; exit 1; }
     done
@@ -131,8 +140,8 @@ Priority: optional
 Architecture: amd64
 Maintainer: ${DEB_MAINTAINER:-pkg <pkg@example.com>}
 Homepage: https://github.com/pkg-tool/kbsw
-Depends: libc6 (>= $glibc), libgcc-s1, libxkbcommon0 (>= 0.5.0), xkb-data, libdbus-1-3, python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.4), libhunspell-1.7-0
-Recommends: ibus, sudo, kmod, udev, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
+Depends: libc6 (>= $glibc), libgcc-s1, libxkbcommon0 (>= 0.5.0), libxkbcommon-x11-0, xkb-data, libdbus-1-3, libgl1, libegl1, libwayland-client0, libx11-6, libxi6, libxrandr2, libxcursor1
+Recommends: ibus, sudo, kmod, udev, python3, python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
 Suggests: gnome-shell-extension-appindicator
 Description: Automatic keyboard layout correction for GNOME and X11
  Correct words and sentences typed in the wrong keyboard layout using

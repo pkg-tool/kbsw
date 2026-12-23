@@ -13,6 +13,7 @@ from driver import Keyboard, cmd, launch, start_daemon, GHBDTN, HELLO, SPACE
 bus = dbus.SessionBus()
 base = "/org/gnome/Shell/Extensions/Kbd53"
 iface = "org.gnome.Shell.Extensions.Kbd53"
+ibus_only = os.getenv("KBD_TEST_IBUS_ONLY") == "1"
 
 
 def bridge(suffix):
@@ -23,7 +24,7 @@ def connect():
     for _ in range(80):
         try:
             probe = bridge("Test")
-            if json.loads(probe.Panel()) and not json.loads(probe.Info())["overview"]:
+            if (ibus_only or json.loads(probe.Panel())) and not json.loads(probe.Info())["overview"]:
                 return probe
         except dbus.DBusException:
             pass
@@ -67,7 +68,7 @@ def wait(condition, timeout=1.5):
         pump(0.03)
         if condition():
             return
-    raise AssertionError((state(), menu(), cmd("status")))
+    raise AssertionError((state(), None if ibus_only else menu(), cmd("status")))
 
 
 def expect(label, value, layout):
@@ -86,7 +87,11 @@ def expect(label, value, layout):
 def clear(layout=0):
     tap(1)  # Esc clears only our local test page.
     wait(lambda: text() == "")
-    assert cmd("switch", str(layout)) == "OK switched"
+    # The IBus backend uses the virtual keyboard to switch. Keep relaying
+    # its events while the client waits for the compositor's confirmation.
+    with subprocess.Popen(["kbd53", "switch", str(layout)], stdout=subprocess.PIPE, text=True) as client:
+        wait(lambda: client.poll() is not None, timeout=4)
+        assert client.returncode == 0 and client.stdout.read().strip() == "OK switched"
     pump(0.07)
 
 
@@ -124,29 +129,48 @@ def check_ui():
     probe.Shot("ui")
     pump(0.25)
     print("PASS settings and GNOME panel on startup", menu()["title"])
-    # Relative to the 480x564 window at 1x scale in the private session.
+    # Relative to the 516x632 window at 1x scale in the private session.
     frame = state()
     def control(x, y):
         click((frame["x"] + x, frame["y"] + y))
 
-    control(409, 98)
+    control(449, 74)
     wait(lambda: "paused=true" in cmd("status") and menu()["bindings"] == 0)
-    control(409, 98)
+    control(449, 74)
     wait(lambda: "paused=false" in cmd("status") and menu()["bindings"] == 2)
     print("PASS settings pause and resume")
-    control(424, 218)
+    control(459, 168)
     wait(lambda: not menu()["active"])
-    control(424, 218)
+    control(459, 168)
     wait(lambda: menu()["active"])
     print("PASS changing auto mode updates panel")
-    control(424, 449)
+    assert "cycle_word=false" in cmd("status")
+    control(459, 318)
+    wait(lambda: "cycle_word=true" in cmd("status"))
+    assert "auto=true" in cmd("status")
+    control(459, 318)
+    wait(lambda: "cycle_word=false" in cmd("status"))
+    print("PASS settings toggle word cycling independently of auto mode")
+    control(459, 496)
     wait(lambda: cmd("autostart", "status") == "OK on")
-    control(424, 449)
+    control(459, 496)
     wait(lambda: cmd("autostart", "status") == "OK off")
     print("PASS enable and disable XDG autostart")
-    control(200, 331)
+    control(312, 246)
+    wait(lambda: "hotkey=DoubleShift" in cmd("status") and menu()["bindings"] == 0)
+    control(459, 318)
+    wait(lambda: "cycle_word=true" in cmd("status"))
+    probe.Shot("cycle")
+    pump(0.2)
+    print("PASS choose Double Shift and enable cycling in settings")
+    control(200, 394)
     type_keys(GHBDTN + [SPACE])
     wait(lambda: ext.Context()[0] == "ru+mac" and "corrections=1 " in cmd("status"))
+    type_keys([42, 42])
+    wait(lambda: ext.Context()[0] == "us" and "corrections=2 " in cmd("status"))
+    type_keys([42, 42])
+    wait(lambda: ext.Context()[0] == "ru+mac" and "corrections=3 " in cmd("status"))
+    print("PASS settings shortcut cycles the test field after auto correction")
     pump(0.45)
     probe.Shot("sample")
     pump(0.2)
@@ -154,6 +178,9 @@ def check_ui():
     assert ui.poll() is None
     ui.terminate()
     ui.wait(timeout=4)
+    cmd("cycle", "off")
+    cmd("hotkey", "Pause")
+    wait(lambda: menu()["bindings"] == 2)
 
 
 def check_gtk():
@@ -178,7 +205,7 @@ def check_gtk():
     pump(0.2)
 
 
-def browser():
+def browser(*, use_panel=True):
     # The outer Bubblewrap namespace replaces the browser sandbox in this
     # fixture. No network, host profile or physical devices are mounted.
     chrome = "/opt/chrome/chrome" if Path("/opt/chrome/chrome").exists() else "/opt/chrome/chromium"
@@ -189,7 +216,11 @@ def browser():
         "--disable-dev-shm-usage", "--app=file:///test/entry.html"])
     wait(lambda: text() == "", 10)
     pump(0.3)
-    cmd("switch", "0")
+    if use_panel:
+        cmd("switch", "0")
+    elif state()["layout"] != "us":
+        tap(58)
+        wait(lambda: state()["layout"] == "us")
     probe.Move(650, 400)
     pump(0.2)
     probe.Move(660, 400)
@@ -227,6 +258,46 @@ def check_chromium():
     expect("Double left Shift", "привет", "ru+mac")
     type_keys([54, 54])
     expect("Double right Shift", "ghbdtn", "us")
+    clear()
+    cmd("cycle", "on")
+    type_keys(GHBDTN + [58, 58, 42, 42])
+    expect("Double Shift after two Caps layout toggles", "привет", "ru+mac")
+    type_keys([58, 58, 42, 42])
+    expect("Two Caps taps preserve the active word cycle", "ghbdtn", "us")
+    clear()
+    type_keys(GHBDTN + [58])
+    expect("Caps changes only the keyboard layout", "ghbdtn", "ru+mac")
+    type_keys([42, 42])
+    expect("Correct even when the target layout is already active", "привет", "ru+mac")
+    clear()
+    type_keys(GHBDTN + [58, 58])
+    before = keyboard.injected
+    tap(15)  # Tab into the second field of the same window.
+    expect("Second text field", "Second field", "us")
+    type_keys([42, 42])
+    expect("No cross-field correction", "Second field", "us")
+    shift_tap(15)
+    type_keys([42, 42])
+    expect("Returning to the first field keeps the old word forgotten", "ghbdtn", "us")
+    assert keyboard.injected == before and "can_word=false" in cmd("status")
+    clear()
+    type_keys(HELLO + [SPACE] + GHBDTN + [SPACE, SPACE, 42, 42])
+    expect("Double left Shift cycles the last word only", "hello привет  ", "ru+mac")
+    assert "can_word=true" in cmd("status")
+    type_keys([42, 42])
+    expect("Double left Shift wraps and keeps both spaces", "hello ghbdtn  ", "us")
+    panel("word")
+    expect("Panel continues the shortcut cycle", "hello привет  ", "ru+mac")
+    panel("word")
+    expect("Panel cycles the same word again", "hello ghbdtn  ", "us")
+    type_keys([54, 54])
+    expect("Double right Shift undoes only the last step", "hello привет  ", "ru+mac")
+    clear()
+    type_keys(GHBDTN + [42, 42, 42, 42])
+    expect("Two quick double Shift gestures wrap to US", "ghbdtn", "us")
+    type_keys([54, 54])
+    expect("Undo after quick gestures restores the intermediate word", "привет", "ru+mac")
+    cmd("cycle", "off")
     cmd("hotkey", "F12")
     wait(lambda: menu()["key"] == "F12" and menu()["bindings"] == 2)
     clear()
@@ -330,6 +401,63 @@ def check_chromium():
     expect("Ordinary click invalidates the previous word", "ghbdtn", "us")
 
 
+def check_without_extension():
+    # Match the two-layout GNOME configuration that uses IBus and a physical
+    # group shortcut. Only the test driver can see the independent Shell probe.
+    print("IBus engine", subprocess.check_output(["ibus", "engine"], text=True).strip())
+    daemon = start_daemon()
+    try:
+        assert "panel=false" in cmd("status")
+        cmd("auto", "on")
+        cmd("hotkey", "DoubleShift")
+        cmd("cycle", "on")
+        chrome = browser(use_panel=False)
+        try:
+            def check(sequence, expected, layout):
+                type_keys(sequence)
+                wait(lambda: text() == expected and state()["layout"] == layout)
+                pump(0.12)
+                assert text() == expected and state()["layout"] == layout, (state(), cmd("status"))
+                print("PASS GNOME without extension", repr(expected), layout)
+
+            check(GHBDTN + [58, 58, 42, 42], "привет", "ru+mac")
+            check([58, 58, 42, 42], "ghbdtn", "us")
+            check([58, 42, 42], "привет", "ru+mac")
+            before = keyboard.injected
+            check([15, 42, 42], "Second field", "ru+mac")
+            shift_tap(15)
+            check([42, 42], "привет", "ru+mac")
+            assert keyboard.injected == before and "can_word=false" in cmd("status")
+            clear()
+            check(GHBDTN + [SPACE], "привет ", "ru+mac")
+            check([58, 58, 42, 42], "ghbdtn ", "us")
+            before = keyboard.injected
+            check([28, 42, 42], "ghbdtn \n", "us")
+            assert keyboard.injected == before
+            check(GHBDTN + [58, 58, 42, 42], "ghbdtn \nпривет", "ru+mac")
+            clear()
+            type_keys(GHBDTN)
+            # Deliver the entire burst to evdev one frame ahead of Mutter.
+            # Until then both the initial and the predicted group are US.
+            burst = [(code, down) for code in (58, 58, 42, 42) for down in (1, 0)]
+            before = keyboard.injected
+            for event in burst:
+                keyboard.event(*event)
+            pump(0.016)
+            assert keyboard.injected == before, "sent a switch before Caps Lock settled"
+            keys(burst)
+            check([], "привет", "ru+mac")
+        finally:
+            chrome.terminate()
+            chrome.wait(timeout=5)
+        cmd("quit")
+        assert daemon.wait(timeout=4) == 0
+    finally:
+        if daemon.poll() is None:
+            daemon.terminate()
+            daemon.wait(timeout=3)
+
+
 def start_at_login():
     assert cmd("extension", "--status") == "OK on"
     env = {**os.environ, "LD_PRELOAD": "/test-devices.so"}
@@ -369,12 +497,21 @@ def restart_in_ui():
     wait(lambda: state().get("wm") == "io.github.kbd53.ui", 5)
     pump(0.6)
     frame = state()
-    click((frame["x"] + 409, frame["y"] + 98))
+    click((frame["x"] + 449, frame["y"] + 74))
     wait(lambda: "Вручную" in menu()["title"], 5)
     status = cmd("status")
     assert "hotkey=DoubleShift" in status and "auto=false" in status
+    assert "cycle_word=true" in status
     assert "can_word=false" in status and "can_undo=false" in status
     print("PASS GUI restart restores preferences with empty history")
+    click((frame["x"] + 433, frame["y"] + 609))
+    wait(lambda: "Остановлен" in menu()["title"], 5)
+    probe.Shot("stopped")
+    click((frame["x"] + 449, frame["y"] + 74))
+    wait(lambda: "Вручную" in menu()["title"], 5)
+    status = cmd("status")
+    assert "hotkey=DoubleShift" in status and "auto=false" in status and "cycle_word=true" in status
+    print("PASS immediate stop and restart in a single settings window")
     ui.terminate()
     ui.wait(timeout=4)
     assert "paused=false" in cmd("status")
@@ -382,6 +519,10 @@ def restart_in_ui():
     cmd("quit")
     wait(lambda: "Остановлен" in menu()["title"])
 
+
+if ibus_only:
+    check_without_extension()
+    raise SystemExit(0)
 
 daemon = start_at_login()
 try:
@@ -393,6 +534,7 @@ try:
     chrome.wait(timeout=5)
     cmd("auto", "off")
     cmd("hotkey", "DoubleShift")
+    cmd("cycle", "on")
     cmd("quit")
     assert daemon.wait(timeout=4) == 0
     wait(lambda: menu()["bindings"] == 0 and "Остановлен" in menu()["title"])

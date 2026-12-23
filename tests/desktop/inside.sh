@@ -47,8 +47,22 @@ else
         cp -r /usr/share/gnome-shell/extensions/kbd53@kbd53.local "$local_dir"
         printf '%s' '/opt/old-kbd53/bin' > "$local_dir/bin-dir"
     fi
-    timeout 6 kbd53 extension
     export WAYLAND_DISPLAY=kbd53-test
+    if [[ ${KBD_TEST_IBUS_ONLY:-} == 1 ]]; then
+        # Give Shell an already running IBus instead of relying on the
+        # desktop login scripts and a file monitor inside the namespace.
+        export IBUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/ibus-test.sock"
+        ibus-daemon --panel disable --address "$IBUS_ADDRESS" >/results/ibus.log 2>&1 &
+        ibus_pid=$!
+        for _ in {1..100}; do
+            kill -0 "$ibus_pid"
+            [[ -S "$XDG_RUNTIME_DIR/ibus-test.sock" ]] && break
+            sleep 0.05
+        done
+        gdbus wait --address "$IBUS_ADDRESS" -t 5 org.freedesktop.IBus
+    else
+        timeout 6 kbd53 extension
+    fi
     gnome-shell --headless --wayland --no-x11 --virtual-monitor 1200x840 \
         --wayland-display "$WAYLAND_DISPLAY" >/results/gnome.log 2>&1 &
     pid=$!

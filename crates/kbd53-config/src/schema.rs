@@ -54,6 +54,10 @@ impl Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Hotkey {
     #[serde(alias = "pause")]
+    #[cfg_attr(
+        target_os = "macos",
+        serde(rename = "F15", alias = "f15", alias = "Pause")
+    )]
     Pause,
     #[serde(alias = "f12")]
     F12,
@@ -67,7 +71,13 @@ impl Hotkey {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Pause => "Pause",
+            Self::Pause => {
+                if cfg!(target_os = "macos") {
+                    "F15"
+                } else {
+                    "Pause"
+                }
+            }
             Self::F12 => "F12",
             Self::DoubleShift => "DoubleShift",
             Self::Off => "off",
@@ -75,13 +85,15 @@ impl Hotkey {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct GeneralConfig {
     pub log_level: String,
     pub paused: bool,
     pub auto: bool,
     pub hotkey: Hotkey,
+    /// Repeat the previous-word command in system layout order.
+    pub cycle_word: bool,
 }
 
 impl Default for GeneralConfig {
@@ -90,7 +102,12 @@ impl Default for GeneralConfig {
             log_level: "info".into(),
             paused: false,
             auto: true,
-            hotkey: Hotkey::Pause,
+            hotkey: if cfg!(target_os = "macos") {
+                Hotkey::DoubleShift
+            } else {
+                Hotkey::Pause
+            },
+            cycle_word: false,
         }
     }
 }

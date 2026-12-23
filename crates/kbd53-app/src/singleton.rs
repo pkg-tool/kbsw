@@ -22,6 +22,7 @@ fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+#[cfg(target_os = "linux")]
 pub fn default_lock_path() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -30,12 +31,19 @@ pub fn default_lock_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(format!("/tmp/kbd53d-{}.lock", uid())))
 }
 
+#[cfg(target_os = "macos")]
+pub fn default_lock_path() -> PathBuf {
+    crate::ipc::fallback_dir().join("kbd53d.lock")
+}
+
 /// Keep the returned file open for the entire lifetime of the daemon.
 pub fn acquire(path: &Path) -> Result<File, SingletonError> {
     let error = |source| SingletonError::Io {
         path: path.into(),
         source,
     };
+    #[cfg(target_os = "macos")]
+    crate::ipc::prepare_directory(path).map_err(error)?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)

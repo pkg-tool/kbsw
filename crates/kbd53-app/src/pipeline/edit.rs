@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use kbd53_core::buffer::Terminator;
 use kbd53_core::rules::{
-    best_layout_for_replacement_units, previous_word_plan, sentence_plan, short_prefix,
+    best_layout_for_replacement_units, cycle_word_text, cycle_word_units, previous_word_plan,
+    sentence_plan, short_prefix,
 };
-use kbd53_core::{LayoutId, Word};
+use kbd53_core::{LayoutId, ReplacementUnit, Word};
 use kbd53_platform::PlatformError;
 
 use super::{find_layout, sync_layout_context, OrchState};
@@ -15,17 +16,67 @@ use super::{find_layout, sync_layout_context, OrchState};
 pub(super) struct Undo {
     pub(super) when: Instant,
     layout: LayoutId,
+    // Two layouts may render exactly the same word. Undo just the switch then.
+    replacement: Option<RestoreText>,
+}
+
+struct RestoreText {
+    // When auto-correction restores the keyboard layout, the visible word
+    // still belongs to the layout used to type it.
+    layout: LayoutId,
     original: String,
     corrected_len: u32,
+}
+
+/// The visible word can outlive a sentence or a layout change. Keep the
+/// physical keys fixed even when a step in the cycle produces punctuation.
+pub(super) struct LastWord {
+    keys: Vec<ReplacementUnit>,
+    source: LayoutId,
+    shown: LayoutId,
+    visible: String,
+}
+
+impl Undo {
+    fn new(layout: LayoutId, text_layout: LayoutId, original: String, text: &str) -> Self {
+        Self {
+            when: Instant::now(),
+            layout,
+            replacement: (original != text).then(|| RestoreText {
+                layout: text_layout,
+                original,
+                corrected_len: text.chars().count() as u32,
+            }),
+        }
+    }
+
+    pub(super) fn phrase_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.when) > super::SENTENCE_IDLE
+            && self
+                .replacement
+                .as_ref()
+                .is_some_and(|text| text.original.trim_end().contains(char::is_whitespace))
+    }
 }
 
 fn unavailable(reason: &str) -> PlatformError {
     PlatformError::Unavailable(reason.into())
 }
 
-fn check_caret(state: &mut OrchState) -> Result<(), PlatformError> {
-    if state.refresh_context()? || state.blocked() {
+fn check_caret(state: &mut OrchState, expected: Option<LayoutId>) -> Result<(), PlatformError> {
+    if state.refresh_context()? || state.blocked() || state.caps_interrupted {
         return Err(unavailable("focus changed, restricted or paused"));
+    }
+    if expected.is_some_and(|id| id != state.current_layout) {
+        return Err(unavailable("layout changed during correction"));
+    }
+    // A word typed before a physical toggle has an independent source.
+    // Confirm where the keyboard ended up before planning another switch.
+    if expected.is_none()
+        && state.last_toggle.is_some()
+        && (state.last_word.is_some() || state.undo.is_some())
+    {
+        confirm_layout(state, state.current_layout)?;
     }
     if !state.held.is_empty() || state.latest.load(Ordering::Acquire) != state.processed {
         return Err(unavailable("input continued during correction"));
@@ -33,39 +84,44 @@ fn check_caret(state: &mut OrchState) -> Result<(), PlatformError> {
     Ok(())
 }
 
+fn confirm_layout(state: &mut OrchState, target: LayoutId) -> Result<(), PlatformError> {
+    let budget = Duration::from_millis(state.cfg.detection.switch_settle_ms);
+    let start = Instant::now();
+    loop {
+        let current = state.layout_ctl.current();
+        if matches!(current, Ok(id) if id == target) {
+            state.last_toggle = None;
+            return Ok(());
+        }
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            current?;
+            return Err(unavailable(
+                "layout switch was not confirmed; text left untouched",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(4).min(remaining));
+    }
+}
+
 /// A layout request is not an acknowledgement. Update our decoder and
 /// injector together only when the desktop has actually changed groups.
 pub(super) fn switch(state: &mut OrchState, target: LayoutId) -> Result<(), PlatformError> {
     find_layout(&state.layouts, target)?;
-    check_caret(state)?;
-    if target == state.current_layout {
+    check_caret(state, Some(state.current_layout))?;
+    let request = target != state.current_layout;
+    if !request && state.last_toggle.is_none() {
         return Ok(());
     }
 
-    let budget = Duration::from_millis(state.cfg.detection.switch_settle_ms);
-    {
-        let ctl = &mut state.layout_ctl;
-        let start = Instant::now();
-        ctl.switch_to(target, state.focus.token, state.injector.as_mut())?;
-        loop {
-            let current = ctl.current();
-            if matches!(current, Ok(id) if id == target) {
-                break;
-            }
-            if start.elapsed() >= budget {
-                current?;
-                return Err(unavailable(
-                    "layout switch was not confirmed; text left untouched",
-                ));
-            }
-            std::thread::sleep(
-                Duration::from_millis(4).min(budget.saturating_sub(start.elapsed())),
-            );
-        }
+    if request {
+        state
+            .layout_ctl
+            .switch_to(target, state.focus.token, state.injector.as_mut())?;
     }
-    state.last_toggle = None;
+    confirm_layout(state, target)?;
     sync_layout_context(state, target);
-    state.statistics.switches_done += 1;
+    state.statistics.switches_done += u64::from(request);
     Ok(())
 }
 
@@ -81,36 +137,55 @@ fn guarded_edit(
     }
     state.injector.validate_text(layout, text)?;
     switch(state, target)?;
-    check_caret(state)?;
+    check_caret(state, Some(target))?;
 
     state.clear_history();
     state.injector.replace(count, text)
 }
 
-fn replace(
-    state: &mut OrchState,
-    target: LayoutId,
-    original: String,
-    text: String,
-    restore: bool,
-) -> Result<(), PlatformError> {
-    let source = state.current_layout;
-    let count =
-        u32::try_from(original.chars().count()).map_err(|_| unavailable("edit too large"))?;
-    guarded_edit(state, target, count, &text)?;
-    state.statistics.corrections += 1;
-    state.undo = Some(Undo {
-        when: Instant::now(),
-        layout: source,
-        original,
-        corrected_len: text.chars().count() as u32,
-    });
-    if restore && source != target {
+fn restore_keyboard(state: &mut OrchState, layout: LayoutId) -> Result<(), PlatformError> {
+    if state.current_layout != layout {
         // Keep the new keymap through the final synthetic release.
         std::thread::sleep(Duration::from_millis(12));
-        switch(state, source)?;
+        switch(state, layout)?;
     }
     Ok(())
+}
+
+fn write_change(
+    state: &mut OrchState,
+    target: LayoutId,
+    original: &str,
+    text: &str,
+) -> Result<bool, PlatformError> {
+    if original == text {
+        switch(state, target)?;
+        state.clear_history();
+        return Ok(false);
+    }
+    let count =
+        u32::try_from(original.chars().count()).map_err(|_| unavailable("edit too large"))?;
+    guarded_edit(state, target, count, text)?;
+    state.statistics.corrections += 1;
+    Ok(true)
+}
+
+/// Remember only an edit that actually completed.
+fn replace(
+    state: &mut OrchState,
+    source: LayoutId,
+    target: LayoutId,
+    original: String,
+    text: &str,
+    cycle: Option<LastWord>,
+) -> Result<bool, PlatformError> {
+    let layout = state.current_layout;
+    let changed = write_change(state, target, &original, text)?;
+    if changed || cycle.is_some() {
+        state.undo = Some(Undo::new(layout, source, original, text));
+        state.last_word = cycle;
+    }
+    Ok(changed)
 }
 
 pub(super) struct AutoEdit {
@@ -121,6 +196,27 @@ pub(super) struct AutoEdit {
 }
 
 impl AutoEdit {
+    fn last_word(&self, history: &[ReplacementUnit]) -> Option<LastWord> {
+        let count = self.original.chars().count();
+        let units = &history[history.len().checked_sub(count)?..];
+        if self.text.chars().count() != count
+            || !self.original.chars().eq(units.iter().map(|u| u.original))
+        {
+            return None;
+        }
+        let last = units.iter().rposition(|u| !u.original.is_whitespace())?;
+        let start = units[..last]
+            .iter()
+            .rposition(|u| u.original.is_whitespace())
+            .map_or(0, |i| i + 1);
+        Some(LastWord {
+            keys: units[start..].to_vec(),
+            source: self.from,
+            shown: self.to,
+            visible: self.text.chars().skip(start).collect(),
+        })
+    }
+
     fn matches_history(&self, state: &OrchState, end: usize) -> bool {
         let history = &state.sentence_units;
         let Some(start) = end.checked_sub(self.original.chars().count()) else {
@@ -134,6 +230,140 @@ impl AutoEdit {
                 .chars()
                 .eq(history[start..end].iter().map(|u| u.original))
     }
+}
+
+#[test]
+fn automatic_cycle_requires_matching_keystrokes_and_visible_length() {
+    let keys = [
+        ReplacementUnit::new(44, false, 'z'),
+        ReplacementUnit::new(57, false, ' '),
+    ];
+    let mut edit = AutoEdit {
+        from: LayoutId(0),
+        to: LayoutId(1),
+        original: "z ".into(),
+        text: "я ".into(),
+    };
+    assert!(edit.last_word(&keys).is_some());
+    edit.text = "мы ".into();
+    assert!(edit.last_word(&keys).is_none());
+    edit.text = "а ".into();
+    edit.original = "a ".into();
+    assert!(edit.last_word(&keys).is_none());
+}
+
+impl LastWord {
+    // Spaces and punctuation after a pause or a cycle still belong to the
+    // edit. They must be replayed exactly, including their original case.
+    pub(super) fn append_separator(&mut self, unit: ReplacementUnit) -> bool {
+        // After a space, even a comma can start a new word in another layout.
+        if self.keys.len() >= super::MAX_SENTENCE
+            || unit.original.is_alphanumeric()
+            || (!unit.original.is_whitespace() && self.visible.ends_with(char::is_whitespace))
+        {
+            return false;
+        }
+        self.keys.push(unit);
+        self.visible.push(unit.original);
+        true
+    }
+
+    pub(super) fn backspace(&mut self) -> bool {
+        // Never follow a deletion across a separator or guess how to map
+        // an edited cycle back to the original physical keys.
+        if self.source != self.shown
+            || self.keys.len() < 2
+            || !self.visible.ends_with(char::is_alphanumeric)
+        {
+            return false;
+        }
+        self.keys.pop();
+        self.visible.pop();
+        true
+    }
+
+    pub(super) fn unfinished(self, layout: LayoutId) -> Option<Vec<ReplacementUnit>> {
+        (self.source == layout
+            && self.shown == layout
+            && !self.visible.contains(char::is_whitespace))
+        .then_some(self.keys)
+    }
+
+    pub(super) fn capture(state: &OrchState) -> Option<Self> {
+        let keys = cycle_word_units(
+            &state.sentence_units,
+            state.current_layout,
+            &state.layouts,
+            &state.dicts,
+        )?;
+        Some(Self {
+            keys: keys.to_vec(),
+            source: state.current_layout,
+            shown: state.current_layout,
+            visible: keys.iter().map(|u| u.original).collect(),
+        })
+    }
+
+    fn next(
+        &self,
+        state: &OrchState,
+        after: LayoutId,
+    ) -> Result<Option<(LayoutId, String)>, PlatformError> {
+        let index = state
+            .layouts
+            .iter()
+            .position(|layout| layout.id == after)
+            .ok_or_else(|| unavailable("word layout is no longer available"))?;
+        for next in state.layouts[index + 1..]
+            .iter()
+            .chain(&state.layouts[..index])
+        {
+            let text = cycle_word_text(&self.keys, self.source, next, &state.dicts);
+            // Some XKB variants have dead keys or cannot type the preserved
+            // punctuation. Try the next group without touching the editor.
+            match state.injector.validate_text(next, &text) {
+                Ok(()) => return Ok(Some((next.id, text))),
+                Err(PlatformError::Unsupported(_)) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    fn advance(mut self, state: &mut OrchState, steps: usize) -> Result<String, PlatformError> {
+        let Some((mut target, mut text)) = self.next(state, self.shown)? else {
+            state.last_word = Some(self);
+            return Ok("no compatible layout".into());
+        };
+        // Several complete shortcuts can already be in the input queue.
+        // Write once, but undo to the immediately preceding step.
+        let mut keyboard = state.current_layout;
+        let mut prior = None;
+        for _ in 1..steps {
+            let Some(next) = self.next(state, target)? else {
+                break;
+            };
+            keyboard = target;
+            prior = Some((target, text));
+            (target, text) = next;
+        }
+        let changed = write_change(state, target, &self.visible, &text)?;
+        let (layout, original) = prior.unwrap_or((self.shown, self.visible));
+        state.undo = Some(Undo::new(keyboard, layout, original, &text));
+        self.shown = target;
+        self.visible = text;
+        state.last_word = Some(self);
+        Ok(word_result(changed))
+    }
+}
+
+fn word_result(changed: bool) -> String {
+    if changed {
+        "converted word"
+    } else {
+        "already correct"
+    }
+    .into()
 }
 
 /// A space can arrive before an earlier separator is replayed. Keep that
@@ -228,59 +458,53 @@ pub(super) fn plan_switch(
 }
 
 pub(super) fn apply_switch(state: &mut OrchState, edit: AutoEdit) -> Result<(), PlatformError> {
-    let AutoEdit {
-        from,
-        to,
-        original,
-        text,
-    } = edit;
-    if state.current_layout != from {
+    if state.current_layout != edit.from {
         return Err(unavailable("source layout changed before correction"));
     }
-    if original == text || !state.cfg.detection.allow_retype {
-        switch(state, to)?;
+    if !state.cfg.detection.allow_retype {
+        switch(state, edit.to)?;
         state.clear_history();
         return Ok(());
     }
-    replace(
-        state,
-        to,
-        original,
-        text,
-        state.cfg.detection.return_layout_after_retype,
-    )
+
+    // Only the final word of a multiword auto-correction can be cycled.
+    let cycle = if state.cfg.general.cycle_word {
+        edit.last_word(&state.sentence_units)
+    } else {
+        None
+    };
+    let changed = replace(state, edit.from, edit.to, edit.original, &edit.text, cycle)?;
+    if changed && state.cfg.detection.return_layout_after_retype {
+        restore_keyboard(state, edit.from)?;
+    }
+    Ok(())
 }
 
-pub(super) fn apply_word(state: &mut OrchState) -> Result<String, PlatformError> {
-    check_caret(state)?;
-    let Some(plan) = previous_word_plan(
-        &state.sentence_units,
-        state.current_layout,
-        &state.layouts,
-        &state.dicts,
-    ) else {
+pub(super) fn apply_word(state: &mut OrchState, steps: usize) -> Result<String, PlatformError> {
+    check_caret(state, None)?;
+    if state.cfg.general.cycle_word {
+        return match state.last_word.take().or_else(|| LastWord::capture(state)) {
+            Some(cycle) => cycle.advance(state, steps),
+            None => Ok("nothing to convert".into()),
+        };
+    }
+    let (keys, source) = match &state.last_word {
+        Some(word) => (&word.keys, word.source),
+        None => (&state.sentence_units, state.current_layout),
+    };
+    let Some(plan) = previous_word_plan(keys, source, &state.layouts, &state.dicts) else {
         return Ok("nothing to convert".into());
     };
-    let start = state
-        .sentence_units
+    let start = keys
         .len()
         .checked_sub(plan.backspaces)
         .ok_or_else(|| unavailable("correction exceeds input history"))?;
-    let original: String = state.sentence_units[start..]
-        .iter()
-        .map(|u| u.original)
-        .collect();
-    if original == plan.text {
-        switch(state, plan.target)?;
-        state.clear_history();
-        return Ok("already correct".into());
-    }
-    replace(state, plan.target, original, plan.text, false)?;
-    Ok("converted word".into())
+    let original = keys[start..].iter().map(|u| u.original).collect();
+    replace(state, source, plan.target, original, &plan.text, None).map(word_result)
 }
 
 pub(super) fn apply_convert(state: &mut OrchState) -> Result<String, PlatformError> {
-    check_caret(state)?;
+    check_caret(state, None)?;
     if state.sentence_units.is_empty() {
         return Ok("nothing to convert".into());
     }
@@ -304,20 +528,30 @@ pub(super) fn execute_convert(
     let layout = find_layout(&state.layouts, target)?;
     let plan = sentence_plan(&state.sentence_units, layout, &state.dicts);
     let original: String = state.sentence_units.iter().map(|u| u.original).collect();
-    if original == plan.text {
-        switch(state, target)?;
-        state.clear_history();
+    if !replace(
+        state,
+        state.current_layout,
+        target,
+        original,
+        &plan.text,
+        None,
+    )? {
         return Ok("already correct".into());
     }
-    replace(state, target, original, plan.text, false)?;
     Ok(format!("converted {} chars", plan.backspaces))
 }
 
 pub(super) fn undo(state: &mut OrchState) -> Result<String, PlatformError> {
-    check_caret(state)?;
+    check_caret(state, None)?;
     let Some(edit) = state.undo.take() else {
         return Ok("nothing to undo".into());
     };
-    guarded_edit(state, edit.layout, edit.corrected_len, &edit.original)?;
+    if let Some(text) = edit.replacement {
+        guarded_edit(state, text.layout, text.corrected_len, &text.original)?;
+        restore_keyboard(state, edit.layout)?;
+    } else {
+        switch(state, edit.layout)?;
+        state.clear_history();
+    }
     Ok("undone".into())
 }

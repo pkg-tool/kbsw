@@ -8,7 +8,7 @@ use std::time::Instant;
 use kbd53_app::dictionary;
 use kbd53_core::buffer::BufferConfig;
 use kbd53_core::layout::KeyRoles;
-use kbd53_core::rules::{previous_word_plan, Dictionaries};
+use kbd53_core::rules::{cycle_word_text, cycle_word_units, previous_word_plan, Dictionaries};
 use kbd53_core::{
     Decision, Detector, EventKind, KeyEvent, KeystrokeBuffer, Layout, LayoutId, ModState,
     ReplacementUnit,
@@ -33,6 +33,13 @@ fn fixtures() -> ([Layout; 2], Dictionaries) {
         }
     }
     let dicts = dictionary::build(&["en".into(), "ru".into()], &layouts, dirs.as_slice());
+    if dirs.is_some() {
+        // Inflected forms from the packaged affix rules, absent from the
+        // fallback lists. A stems-only build must not pass the release check.
+        for (id, word) in [(0, "jumping"), (1, "деревьями"), (1, "красивыми")] {
+            assert!(dicts.contains(LayoutId(id), word), "missing {word}");
+        }
+    }
     (layouts, dicts)
 }
 
@@ -97,10 +104,24 @@ fn manual(input: &str, from: &Layout, layouts: &[Layout], dicts: &Dictionaries) 
     let plan = previous_word_plan(&units, from.id, layouts, dicts).expect("word before caret");
     assert_ne!(plan.target, from.id);
     assert_eq!(plan.backspaces, plan.text.chars().count());
+    // On a two-layout desktop the first cycle step should match the ordinary
+    // manual correction. Coming back must restore even ambiguous punctuation.
+    let target = layouts.iter().find(|l| l.id == plan.target).unwrap();
+    let word = cycle_word_units(&units, from.id, layouts, dicts).expect("cycle word");
+    assert_eq!(word.len(), plan.backspaces, "span for {input:?}");
+    assert_eq!(
+        cycle_word_text(word, from.id, target, dicts),
+        plan.text,
+        "cycle {input:?}"
+    );
     let prefix = input
         .chars()
         .take(units.len() - plan.backspaces)
         .collect::<String>();
+    assert_eq!(
+        cycle_word_text(word, from.id, from, dicts),
+        &input[prefix.len()..]
+    );
     prefix + &plan.text
 }
 

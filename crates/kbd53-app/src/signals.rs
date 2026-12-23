@@ -1,8 +1,8 @@
 #![allow(unsafe_code)]
 
-//! Minimal SIGINT/SIGTERM/SIGHUP handler via a self-pipe.
+//! Minimal SIGINT/SIGTERM/SIGHUP handler via a Unix socket pair.
 //!
-//! Idea: the signal handler writes one byte to a pipe; a reader thread
+//! Idea: the signal handler writes one byte to a socket. A reader thread
 //! picks up the corresponding sentinel and forwards it to the
 //! orchestrator.
 //!
@@ -11,7 +11,8 @@
 //! - SIGHUP → reload the config.
 
 use std::io::Read;
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::IntoRawFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crossbeam_channel::Sender;
@@ -35,7 +36,7 @@ extern "C" fn handler(sig: libc::c_int) {
         libc::SIGHUP => b'H',
         _ => return,
     };
-    // SAFETY: write to our self-pipe; one byte; errors ignored (the
+    // SAFETY: write to our socket; one byte; errors ignored (the
     // pipe may be closed during shutdown).
     unsafe {
         let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
@@ -44,26 +45,11 @@ extern "C" fn handler(sig: libc::c_int) {
 
 /// Install handlers and start the reader thread.
 pub fn install(sink: Sender<Signal>) -> std::io::Result<()> {
-    let mut fds = [0i32; 2];
-    // SAFETY: pipe2 takes a 2-element array of i32 — fds is on the stack.
-    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
-    if rc < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let read_fd: RawFd = fds[0];
-    let write_fd: RawFd = fds[1];
-
-    // Never block a signal handler if the event loop is already busy.
-    // SAFETY: both descriptors have just been created by pipe2.
-    if unsafe { libc::fcntl(write_fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-        let error = std::io::Error::last_os_error();
-        unsafe {
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
-        return Err(error);
-    }
-    WRITE_FD.store(write_fd, Ordering::Relaxed);
+    // UnixStream::pair creates close-on-exec descriptors on both platforms.
+    // The writer must stay valid for the lifetime of the signal handlers.
+    let (mut reader, writer) = UnixStream::pair()?;
+    writer.set_nonblocking(true)?;
+    WRITE_FD.store(writer.into_raw_fd(), Ordering::Relaxed);
 
     // SAFETY: sigaction with our static handler function and no union
     // fields.
@@ -81,12 +67,9 @@ pub fn install(sink: Sender<Signal>) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("kbd53-signals".into())
         .spawn(move || {
-            // SAFETY: read_fd was returned by pipe2; once File takes
-            // ownership it is closed exactly once on Drop.
-            let mut file = unsafe { std::fs::File::from_raw_fd(read_fd) };
             let mut byte = [0u8; 1];
             loop {
-                match file.read(&mut byte) {
+                match reader.read(&mut byte) {
                     Ok(0) => return,
                     Ok(_) => {
                         let s = match byte[0] {
@@ -99,7 +82,7 @@ pub fn install(sink: Sender<Signal>) -> std::io::Result<()> {
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(e) => {
-                        error!(error = %e, "signal pipe read failed");
+                        error!(error = %e, "signal socket read failed");
                         return;
                     }
                 }

@@ -42,6 +42,7 @@ pub(crate) enum IpcKind {
     Word,
     Undo,
     Auto(bool),
+    Cycle(bool),
     Hotkey(Hotkey),
 }
 
@@ -94,20 +95,24 @@ fn uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-fn fallback_dir() -> PathBuf {
+pub(crate) fn fallback_dir() -> PathBuf {
     PathBuf::from(format!("/tmp/kbd53-{}", uid()))
 }
 
 #[must_use]
 fn default_socket_path() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
+    // Finder and a terminal do not share shell-specific XDG variables.
+    #[cfg(target_os = "linux")]
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .unwrap_or_else(fallback_dir)
-        .join("kbd53.sock")
+        .unwrap_or_else(fallback_dir);
+    #[cfg(target_os = "macos")]
+    let dir = fallback_dir();
+    dir.join("kbd53.sock")
 }
 
-fn prepare_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn prepare_directory(path: &Path) -> io::Result<()> {
     let dir = fallback_dir();
     if path.parent() != Some(&dir) {
         return Ok(());
@@ -154,7 +159,7 @@ pub(crate) struct IpcListener {
     socket_path: PathBuf,
     id: SocketId,
     listener: UnixListener,
-    worker: OnceCell<JoinHandle<()>>,
+    worker: OnceCell<(UnixStream, JoinHandle<()>)>,
 }
 
 impl IpcListener {
@@ -191,15 +196,28 @@ impl IpcListener {
             );
         }
         let listener = self.listener.try_clone()?;
+        listener.set_nonblocking(true)?;
+        let (stop, closed) = UnixStream::pair()?;
         let worker = thread::Builder::new()
             .name("kbd53-ipc".into())
             .spawn(move || {
-                for incoming in listener.incoming() {
-                    let mut client = match incoming {
-                        Ok(client) => client,
-                        Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                while ready(&listener, &closed) {
+                    let mut client = match listener.accept() {
+                        Ok((client, _)) => client,
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                ErrorKind::Interrupted | ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue
+                        }
                         Err(_) => break,
                     };
+                    // BSD accept can inherit O_NONBLOCK from the listener.
+                    if client.set_nonblocking(false).is_err() {
+                        continue;
+                    }
                     match read_line(&mut client, MAX_REQUEST, IO_TIMEOUT)
                         .and_then(|line| parse(&line))
                     {
@@ -216,20 +234,36 @@ impl IpcListener {
                     }
                 }
             })?;
-        let _ = self.worker.set(worker);
+        let _ = self.worker.set((stop, worker));
         Ok(())
     }
 }
 
+// A listening socket cannot be shut down portably. Waking poll with a
+// private descriptor also works after the path was replaced or unlinked.
+#[allow(unsafe_code)]
+fn ready(listener: &UnixListener, closed: &UnixStream) -> bool {
+    let mut fds = [listener.as_raw_fd(), closed.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    loop {
+        // SAFETY: both descriptors and the two-element array are live throughout poll.
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
+            return fds[1].revents == 0 && fds[0].revents & libc::POLLIN != 0;
+        }
+        if io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
 impl Drop for IpcListener {
-    #[allow(unsafe_code)]
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            // SAFETY: the live listener owns this fd. On Linux shutdown wakes
-            // accept on its duplicate without connecting to a possibly new path.
-            if unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) } == 0 {
-                let _ = worker.join();
-            }
+        if let Some((stop, worker)) = self.worker.take() {
+            drop(stop);
+            let _ = worker.join();
         }
         let _ = self.id.remove(&self.socket_path);
     }
@@ -286,6 +320,8 @@ fn parse(s: &str) -> Result<IpcKind, IpcError> {
         ("WORD", None) => Ok(IpcKind::Word),
         ("UNDO", None) => Ok(IpcKind::Undo),
         ("HOTKEY", Some("PAUSE")) => Ok(IpcKind::Hotkey(Hotkey::Pause)),
+        #[cfg(target_os = "macos")]
+        ("HOTKEY", Some("F15")) => Ok(IpcKind::Hotkey(Hotkey::Pause)),
         ("HOTKEY", Some("F12")) => Ok(IpcKind::Hotkey(Hotkey::F12)),
         ("HOTKEY", Some("DOUBLESHIFT" | "DOUBLE-SHIFT")) => {
             Ok(IpcKind::Hotkey(Hotkey::DoubleShift))
@@ -293,6 +329,8 @@ fn parse(s: &str) -> Result<IpcKind, IpcError> {
         ("HOTKEY", Some("OFF")) => Ok(IpcKind::Hotkey(Hotkey::Off)),
         ("AUTO", Some("ON")) => Ok(IpcKind::Auto(true)),
         ("AUTO", Some("OFF")) => Ok(IpcKind::Auto(false)),
+        ("CYCLE", Some("ON")) => Ok(IpcKind::Cycle(true)),
+        ("CYCLE", Some("OFF")) => Ok(IpcKind::Cycle(false)),
         _ => Err(IpcError::Malformed(
             "unknown command or invalid arguments".into(),
         )),
@@ -330,7 +368,15 @@ mod tests {
         assert_eq!(parse("word").unwrap(), IpcKind::Word);
         assert_eq!(parse("Auto ON").unwrap(), IpcKind::Auto(true));
         assert_eq!(parse("auto off").unwrap(), IpcKind::Auto(false));
+        assert_eq!(parse("cycle on").unwrap(), IpcKind::Cycle(true));
+        assert_eq!(parse("CYCLE OFF").unwrap(), IpcKind::Cycle(false));
         assert_eq!(parse("switch 2").unwrap(), IpcKind::Switch(LayoutId(2)));
+        assert_eq!(
+            parse("hotkey pause").unwrap(),
+            IpcKind::Hotkey(Hotkey::Pause)
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(parse("hotkey F15").unwrap(), IpcKind::Hotkey(Hotkey::Pause));
     }
 
     #[test]
@@ -343,6 +389,8 @@ mod tests {
             "switch 2 3",
             "quit now",
             "auto yes",
+            "cycle",
+            "cycle yes",
         ] {
             assert!(parse(invalid).is_err(), "{invalid:?}");
         }
@@ -360,9 +408,12 @@ mod tests {
         assert!(IpcListener::bind(&path).is_err());
         drop(active);
         let guard = IpcListener::bind(&path).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        guard.spawn(tx).unwrap();
         fs::remove_file(&path).unwrap();
         let replacement = UnixListener::bind(&path).unwrap();
         drop(guard);
+        assert!(rx.try_recv().unwrap_err().is_disconnected());
         assert!(UnixStream::connect(&path).is_ok());
         drop(replacement);
     }

@@ -1,7 +1,7 @@
 //! One owner of the input history, current focus, and pending edit.
 
 mod edit;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use std::collections::HashSet;
@@ -28,12 +28,16 @@ use crate::dictionary;
 use crate::ipc::{IpcKind, IpcListener, IpcRequest, IpcResponse};
 use crate::signals::{self, Signal};
 
-use edit::{apply_convert, apply_switch, apply_word, undo, Undo};
+use edit::{apply_convert, apply_switch, apply_word, undo, LastWord, Undo};
 
 const SENTENCE_IDLE: Duration = Duration::from_secs(15);
 const TOGGLE_GRACE: Duration = Duration::from_millis(250);
+// A pair of physical toggles may end in the initial group. Give the
+// compositor two frames to process them before accepting the same group.
+const TOGGLE_SETTLE: Duration = Duration::from_millis(34);
 const PAUSE: u32 = 119;
 const F12: u32 = 88;
+const CAPS_LOCK: u32 = 58;
 const MAX_SENTENCE: usize = 256;
 const EDIT_DEADLINE: Duration = Duration::from_millis(750);
 
@@ -107,9 +111,14 @@ fn run_loop(
     fallback_indicator: bool,
 ) -> Result<(), RunError> {
     let layouts = deps.layout.list()?;
-    let current = deps.layout.current()?;
-    find_layout(&layouts, current)?;
     let focus = deps.window.focus()?;
+    // An IME may be active at login. While input is restricted we only
+    // need a map to initialize the decoder. Every edit re-reads the source.
+    let current = match deps.layout.current() {
+        Err(_) if focus.restricted && !layouts.is_empty() => layouts[0].id,
+        current => current?,
+    };
+    find_layout(&layouts, current)?;
     deps.injector.set_layout_context(&layouts, current);
     let (detector, dicts) = build_detector(&cfg, &layouts);
     let buffer = build_buffer(&cfg, &layouts);
@@ -118,8 +127,8 @@ fn run_loop(
     let (tx, rx) = bounded(256);
     let (ipc_tx, ipc_rx) = bounded(16);
     let listener = IpcListener::bind(&deps.socket_path)?;
-    spawn_input_thread(deps.input, tx, &latest)?;
     listener.spawn(ipc_tx)?;
+    let input = spawn_input_thread(deps.input, tx, &latest)?;
     if fallback_indicator {
         start_indicator(deps.socket_path);
     }
@@ -138,7 +147,10 @@ fn run_loop(
         config_path: deps.config_path,
         version: deps.version,
         last_toggle: None,
+        layout_known: true,
         layout_toggle_keys: deps.layout_toggle_keys,
+        last_word: None,
+        caps_interrupted: false,
         sentence_units: Vec::new(),
         sentence_last_event: None,
         dicts,
@@ -154,6 +166,7 @@ fn run_loop(
     info!(?current, layouts = state.layouts.len(), "ready");
     state.publish_controls();
     let timer = tick(Duration::from_millis(250));
+    let focus_timer = tick(Duration::from_secs(1));
     loop {
         let ready = state.pending.as_ref().and_then(|pending| pending.ready);
         let deadline = ready.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
@@ -185,9 +198,17 @@ fn run_loop(
                 },
                 Ok(Signal::Term) | Err(_) => break,
             },
-            recv(timer) -> _ => state.expire(),
+            recv(timer) -> _ => state.expire(Instant::now()),
+            recv(focus_timer) -> _ => state.check_idle_focus(),
         }
     }
+    // Keep the socket and the session lock until the old input tap is gone.
+    // Closing both receivers also unblocks a sender with a full queue.
+    state.window.controls_changed(None);
+    drop(state);
+    drop(rx);
+    drop(ipc_rx);
+    let _ = input.join();
     Ok(())
 }
 
@@ -201,8 +222,8 @@ struct Statistics {
 
 enum Action {
     Auto(edit::AutoEdit, Duration),
-    Word,
-    Undo,
+    Word(usize),
+    Undo { queued_words: usize },
 }
 
 struct ShiftTap {
@@ -259,8 +280,15 @@ struct OrchState {
     layout_ctl: Box<dyn LayoutController>,
     config_path: Option<PathBuf>,
     version: &'static str,
-    last_toggle: Option<(LayoutId, Instant)>,
+    last_toggle: Option<Instant>,
+    // A system shortcut, click or focus change can change the layout
+    // outside this process. A prediction needs a known starting group.
+    layout_known: bool,
     layout_toggle_keys: Vec<u32>,
+    last_word: Option<LastWord>,
+    // An ordinary Caps Lock tap temporarily makes the old case unreliable.
+    // A second tap with no intervening input restores it.
+    caps_interrupted: bool,
     sentence_units: Vec<ReplacementUnit>,
     sentence_last_event: Option<Instant>,
     dicts: Dictionaries,
@@ -300,40 +328,117 @@ impl OrchState {
     }
 
     fn clear_history(&mut self) {
-        self.buffer.reset();
-        self.sentence_units.clear();
-        self.sentence_last_event = None;
+        self.clear_sentence();
+        self.last_word = None;
+        self.caps_interrupted = false;
         self.shift = None;
         self.pending = None;
-        self.overlap = None;
         self.undo = None;
     }
 
-    fn expire(&mut self) {
+    fn invalidate_context(&mut self) {
+        self.clear_history();
+        self.last_toggle = None;
+        self.layout_known = false;
+    }
+
+    fn clear_sentence(&mut self) {
+        self.buffer.reset();
+        self.sentence_units.clear();
+        self.sentence_last_event = None;
+        self.overlap = None;
+    }
+
+    fn has_history(&self) -> bool {
+        !self.sentence_units.is_empty() || self.last_word.is_some() || self.undo.is_some()
+    }
+
+    fn manual_actions(&self) -> (bool, bool) {
+        let ready = !self.caps_interrupted && !self.held.contains(&CAPS_LOCK);
+        let word = self.last_word.is_some()
+            || self
+                .sentence_units
+                .iter()
+                .any(|unit| unit.original.is_alphanumeric());
+        (ready && word, ready && self.undo.is_some())
+    }
+
+    // A layout change or an idle timer ends the automatic typing session,
+    // but neither moves the caret. Never split a manual gesture at the timer.
+    fn keep_last_word(&mut self) {
+        if !self.sentence_units.is_empty() {
+            self.last_word = LastWord::capture(self);
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.action, Action::Auto(..)))
+        {
+            self.pending = None;
+        }
+        self.clear_sentence();
+    }
+
+    fn expire(&mut self, now: Instant) {
         if self
             .sentence_last_event
-            .is_some_and(|t| t.elapsed() > SENTENCE_IDLE)
-            || self
-                .undo
-                .as_ref()
-                .is_some_and(|u| u.when.elapsed() > SENTENCE_IDLE)
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|p| p.when.elapsed() > EDIT_DEADLINE)
+            .is_some_and(|t| now.saturating_duration_since(t) > SENTENCE_IDLE)
         {
-            self.clear_history();
+            self.keep_last_word();
+        }
+        if self
+            .undo
+            .as_ref()
+            .is_some_and(|edit| edit.phrase_expired(now))
+        {
+            self.undo = None;
+        }
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| now.saturating_duration_since(p.when) > EDIT_DEADLINE)
+        {
+            self.pending = None;
+        }
+    }
+
+    fn observe_focus(&mut self, focus: Focus) -> bool {
+        if focus == self.focus {
+            return false;
+        }
+        if self.has_history() {
+            debug!("focus changed, discarding the previous edit");
+        }
+        self.invalidate_context();
+        self.focus = focus;
+        true
+    }
+
+    // Focus can leave and return without a physical key (window manager,
+    // app dialogs or session lock). Drop the word as soon as we notice.
+    fn check_idle_focus(&mut self) {
+        if !self.has_history() || !self.held.is_empty() || self.pending.is_some() {
+            return;
+        }
+        match self.window.focus() {
+            Ok(focus) if focus.restricted && self.window.on_panel() => {}
+            Ok(focus) => {
+                self.observe_focus(focus);
+            }
+            Err(_) => self.invalidate_context(),
         }
     }
 
     fn refresh_context(&mut self) -> Result<bool, PlatformError> {
-        let (focus, source) = self.window.context()?;
-        let moved = focus != self.focus;
-        if moved {
-            self.clear_history();
-            self.focus = focus;
-            self.last_toggle = None;
+        if let Some(when) = self.last_toggle {
+            // Read only after short bursts have settled. The input reader
+            // continues counting new presses and can still veto a rewrite.
+            if let Some(delay) = TOGGLE_SETTLE.checked_sub(when.elapsed()) {
+                std::thread::sleep(delay);
+            }
         }
+        let (focus, source) = self.window.context()?;
+        let moved = self.observe_focus(focus);
         if self.blocked() {
             return Ok(moved);
         }
@@ -348,9 +453,8 @@ impl OrchState {
                 })?,
             None => self.layout_ctl.current()?,
         };
-        let previous = self.current_layout;
-        self.observe_layout(observed);
-        Ok(moved || previous != self.current_layout)
+        self.observe_layout(observed, Instant::now());
+        Ok(moved)
     }
 
     fn blocked(&self) -> bool {
@@ -367,17 +471,51 @@ impl OrchState {
 
     /// Reconcile desktop and physical input in order. A hardware toggle
     /// can reach evdev just before the compositor commits its new group.
-    fn observe_layout(&mut self, observed: LayoutId) {
-        if let Some((old, when)) = self.last_toggle {
-            if old == observed && when.elapsed() < TOGGLE_GRACE {
+    fn observe_layout(&mut self, observed: LayoutId, now: Instant) {
+        if let Some(when) = self.last_toggle {
+            // After several taps, a late reply can describe any intermediate group.
+            if self.layout_known
+                && self.current_layout != observed
+                && now.saturating_duration_since(when) < TOGGLE_GRACE
+            {
                 return;
             }
             self.last_toggle = None;
         }
+        self.layout_known = true;
         if observed != self.current_layout {
-            self.clear_history();
+            self.keep_last_word();
             sync_layout_context(self, observed);
         }
+    }
+
+    fn queue_shortcut(&mut self, undo: bool, when: Instant) {
+        // Accumulate completed gestures, not key repeats. Undo consumes
+        // just the last queued step and ends the cycle.
+        if let Some(pending) = self.pending.as_mut().filter(|p| {
+            self.cfg.general.cycle_word && when.saturating_duration_since(p.when) <= EDIT_DEADLINE
+        }) {
+            match pending.action {
+                Action::Word(steps) => {
+                    pending.action = if undo {
+                        Action::Undo {
+                            queued_words: steps,
+                        }
+                    } else {
+                        Action::Word(steps + 1)
+                    };
+                    return;
+                }
+                Action::Undo { .. } => return,
+                Action::Auto(..) => {}
+            }
+        }
+        let action = if undo {
+            Action::Undo { queued_words: 0 }
+        } else {
+            Action::Word(1)
+        };
+        self.pending = Some(Pending::new(action, when));
     }
 
     // A chord or a long hold is never a tap. Left and right Shift
@@ -409,12 +547,7 @@ impl OrchState {
                     return;
                 };
                 if tap.second {
-                    let action = if tap.code == 42 {
-                        Action::Word
-                    } else {
-                        Action::Undo
-                    };
-                    self.pending = Some(Pending::new(action, raw.timestamp));
+                    self.queue_shortcut(tap.code == 54, raw.timestamp);
                 } else {
                     self.shift = Some(ShiftTap {
                         released: true,
@@ -432,7 +565,7 @@ impl OrchState {
         self.track_shift(&raw);
         if raw.raw_code == 0 {
             self.held.clear();
-            self.clear_history();
+            self.invalidate_context();
             return Ok(());
         }
         if raw.raw_code == RawKeyEvent::TOUCHPAD && raw.kind == EventKind::Press {
@@ -444,8 +577,8 @@ impl OrchState {
             self.held.remove(&raw.raw_code);
             self.pending = None;
             self.buffer.reset();
-            if (!self.sentence_units.is_empty() || self.undo.is_some()) && !self.window.on_panel() {
-                self.clear_history();
+            if !self.has_history() || !self.window.on_panel() {
+                self.invalidate_context();
             }
             return Ok(());
         }
@@ -471,15 +604,32 @@ impl OrchState {
         if self.paused {
             return Ok(());
         }
-        if raw.kind == EventKind::Press
-            && raw.modifiers.remove(ModState::CAPS_LOCK).is_empty()
-            && self.layout_toggle_keys.contains(&raw.raw_code)
-        {
-            self.observe_toggle();
+        let bare =
+            raw.kind == EventKind::Press && raw.modifiers.remove(ModState::CAPS_LOCK).is_empty();
+        let toggle = self.layout_toggle_keys.contains(&raw.raw_code);
+        if bare && (toggle || raw.raw_code == CAPS_LOCK) {
+            self.pending = None;
+            if self.has_history() {
+                let focus = self.window.focus()?;
+                self.observe_focus(focus);
+            }
+            if toggle {
+                self.observe_toggle();
+            } else {
+                self.keep_last_word();
+                // Linux reports the physical key with CAPS_LOCK. Quartz
+                // holds the key in `held` until the lock itself is off.
+                if raw.modifiers.contains(ModState::CAPS_LOCK) {
+                    self.caps_interrupted = !self.caps_interrupted && self.has_history();
+                }
+            }
             return Ok(());
         }
-        if raw.modifiers.has_command() {
+        if self.caps_interrupted {
             self.clear_history();
+        }
+        if raw.modifiers.has_command() || raw.raw_code == CAPS_LOCK {
+            self.invalidate_context();
             return Ok(());
         }
         // Shift alone may introduce the undo shortcut. Preserve the last edit.
@@ -490,12 +640,8 @@ impl OrchState {
         if hotkey && raw.kind == EventKind::Repeat {
             return Ok(());
         }
-        self.defer_auto_edit();
-        if !hotkey && raw.raw_code == F12 {
-            // Allow existing desktop bindings to invoke "kbd53 convert".
-            self.held.remove(&raw.raw_code);
-            self.buffer.reset();
-            return Ok(());
+        if !hotkey {
+            self.defer_auto_edit();
         }
         self.refresh_context()?;
         if self.blocked() {
@@ -503,29 +649,46 @@ impl OrchState {
             return Ok(());
         }
         if hotkey {
-            let action = if raw.modifiers.contains(ModState::SHIFT) {
-                Action::Undo
-            } else {
-                Action::Word
-            };
-            self.pending = Some(Pending::new(action, raw.timestamp));
+            self.queue_shortcut(raw.modifiers.contains(ModState::SHIFT), raw.timestamp);
         } else {
             self.undo = None;
-            if raw.raw_code == 14
-                && raw.kind == EventKind::Press
-                && raw.modifiers.is_empty()
-                && self.buffer.backspace(raw.timestamp)
-            {
-                self.sentence_units.pop();
-                self.sentence_last_event = Some(raw.timestamp);
-                return Ok(());
+            if raw.raw_code == 14 && raw.kind == EventKind::Press && raw.modifiers.is_empty() {
+                if self.buffer.backspace(raw.timestamp) {
+                    self.sentence_units.pop();
+                    self.sentence_last_event = Some(raw.timestamp);
+                    return Ok(());
+                }
+                // A pause or two layout toggles can end automatic detection
+                // while the user is still editing the same unfinished word.
+                self.keep_last_word();
+                if self.last_word.as_mut().is_some_and(LastWord::backspace) {
+                    return Ok(());
+                }
             }
             if raw.kind == EventKind::Repeat || raw.raw_code == 14 {
                 self.clear_history();
                 self.buffer.discard_until_space();
                 return Ok(());
             }
+            self.expire(raw.timestamp);
             let event = decode_raw_event(&self.layouts, self.current_layout, raw);
+            if let Some(mut word) = self.last_word.take() {
+                if let Some(ch) = event.text.filter(|c| !c.is_control()) {
+                    let unit = ReplacementUnit::new(
+                        event.raw_code,
+                        event.modifiers.contains(ModState::SHIFT),
+                        ch,
+                    );
+                    if word.append_separator(unit) {
+                        self.last_word = Some(word);
+                        return Ok(());
+                    }
+                    if let Some(prefix) = word.unfinished(self.current_layout) {
+                        self.sentence_units = prefix;
+                        self.buffer.discard_until_space();
+                    }
+                }
+            }
             let previous_press = self.sentence_last_event;
             self.remember(&event);
             let word = self.buffer.push(&event);
@@ -593,7 +756,16 @@ impl OrchState {
     fn finish_pending(&mut self) -> Result<(), PlatformError> {
         if self.latest.load(Ordering::Acquire) != self.processed {
             debug!("correction deferred because input continued");
-            self.defer_auto_edit();
+            // The next event may be another shortcut. Ordinary typing and
+            // cursor movement discard the pending command in on_key.
+            if !self.cfg.general.cycle_word
+                || self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.action, Action::Auto(..)))
+            {
+                self.defer_auto_edit();
+            }
             return Ok(());
         }
         let Some(Pending { action, when, .. }) = self.pending.take() else {
@@ -604,8 +776,21 @@ impl OrchState {
             return Ok(());
         }
         let result = match action {
-            Action::Word => apply_word(self)?,
-            Action::Undo => undo(self)?,
+            Action::Word(steps) => {
+                // A first Shift tap from the next gesture may already be up.
+                let shift = self.shift.take();
+                let result = apply_word(self, steps)?;
+                self.shift = shift;
+                result
+            }
+            Action::Undo { queued_words: 0 } => undo(self)?,
+            Action::Undo { queued_words } => {
+                if queued_words > 1 {
+                    apply_word(self, queued_words - 1)?;
+                }
+                self.clear_history();
+                "undone".into()
+            }
             Action::Auto(edit, _) => {
                 apply_switch(self, edit)?;
                 "auto".into()
@@ -616,6 +801,11 @@ impl OrchState {
     }
 
     fn observe_toggle(&mut self) {
+        self.keep_last_word();
+        self.last_toggle = Some(Instant::now());
+        if !self.layout_known {
+            return;
+        }
         let Some(cur) = self
             .layouts
             .iter()
@@ -624,8 +814,6 @@ impl OrchState {
             return;
         };
         let next = self.layouts[(cur + 1) % self.layouts.len()].id;
-        self.clear_history();
-        self.last_toggle = Some((self.current_layout, Instant::now()));
         sync_layout_context(self, next);
     }
 
@@ -636,11 +824,7 @@ impl OrchState {
             self.sentence_last_event = None;
             return;
         };
-        if self
-            .sentence_last_event
-            .is_some_and(|t| key.timestamp.saturating_duration_since(t) > SENTENCE_IDLE)
-            || self.sentence_units.len() >= MAX_SENTENCE
-        {
+        if self.sentence_units.len() >= MAX_SENTENCE {
             self.sentence_units.clear();
             self.overlap = None;
         }
@@ -675,16 +859,20 @@ impl OrchState {
     }
 
     fn handle_ipc(&mut self, req: IpcRequest) {
-        self.expire();
+        self.expire(Instant::now());
         let update_controls = matches!(
             req.kind,
-            IpcKind::Hotkey(_) | IpcKind::Auto(_) | IpcKind::Pause | IpcKind::Resume
+            IpcKind::Hotkey(_)
+                | IpcKind::Auto(_)
+                | IpcKind::Cycle(_)
+                | IpcKind::Pause
+                | IpcKind::Resume
         );
         let reply = match req.kind {
             IpcKind::Status => {
                 let app = self.focus.app.as_ref().map(|app| &app.0);
-                let active = self.layout_ctl.current().unwrap_or(self.current_layout);
-                let layout = self.layouts.iter().find(|l| l.id == active).map(|l| {
+                let active = self.layout_ctl.current().ok();
+                let layout = self.layouts.iter().find(|l| Some(l.id) == active).map(|l| {
                     if l.display_name.contains('+') {
                         &l.display_name
                     } else {
@@ -692,10 +880,11 @@ impl OrchState {
                     }
                 });
                 let stats = &self.statistics;
+                let (can_word, can_undo) = self.manual_actions();
                 IpcResponse::Ok(format!(
-                    "paused={} layout={layout:?} app={app:?} events={} words={} switches={} blocked={} auto={} corrections={} hotkey={} can_word={} can_undo={} panel={}",
+                    "paused={} layout={layout:?} app={app:?} events={} words={} switches={} blocked={} auto={} corrections={} hotkey={} can_word={can_word} can_undo={} panel={} cycle_word={}",
                     self.paused, stats.events_seen, stats.words_seen, stats.switches_done, self.blocked(), self.cfg.general.auto,
-                    stats.corrections, self.cfg.general.hotkey.name(), !self.sentence_units.is_empty(), self.undo.is_some(), self.window.has_panel()
+                    stats.corrections, self.cfg.general.hotkey.name(), can_undo, self.window.has_panel(), self.cfg.general.cycle_word
                 ))
             }
             IpcKind::Hotkey(key) => {
@@ -719,8 +908,20 @@ impl OrchState {
                     Err(e) => IpcResponse::Err(e),
                 }
             }
+            IpcKind::Cycle(enabled) => {
+                match kbd53_config::set_cycle_word(self.config_path.as_deref(), enabled) {
+                    Ok(()) => {
+                        if self.cfg.general.cycle_word != enabled {
+                            self.clear_history();
+                            self.cfg.general.cycle_word = enabled;
+                        }
+                        IpcResponse::Ok(format!("cycle_word={enabled}"))
+                    }
+                    Err(e) => IpcResponse::Err(e),
+                }
+            }
             IpcKind::Pause | IpcKind::Resume => {
-                self.clear_history();
+                self.invalidate_context();
                 self.paused = matches!(req.kind, IpcKind::Pause);
                 IpcResponse::Ok(if self.paused { "paused" } else { "resumed" }.into())
             }
@@ -737,7 +938,7 @@ impl OrchState {
                     .join(","),
             ),
             IpcKind::Switch(id) => {
-                self.clear_history();
+                self.keep_last_word();
                 let result = self.refresh_context().and_then(|_| edit::switch(self, id));
                 match result {
                     Ok(()) => IpcResponse::Ok("switched".into()),
@@ -748,7 +949,7 @@ impl OrchState {
             IpcKind::Word | IpcKind::Convert | IpcKind::Undo => {
                 let result = match req.kind {
                     IpcKind::Undo => undo(self),
-                    IpcKind::Word => apply_word(self),
+                    IpcKind::Word => apply_word(self, 1),
                     _ => apply_convert(self),
                 };
                 match result {
@@ -828,7 +1029,7 @@ fn spawn_input_thread(
     mut src: Box<dyn InputSource>,
     sink: Sender<OrchEvent>,
     latest: &Arc<AtomicU64>,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     let latest = Arc::downgrade(latest);
     std::thread::Builder::new()
         .name("kbd53-input".into())
@@ -855,6 +1056,5 @@ fn spawn_input_thread(
                     }
                 }
             }
-        })?;
-    Ok(())
+        })
 }
