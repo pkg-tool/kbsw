@@ -56,9 +56,14 @@ jobs:
 
   macos:
     name: macOS Apple Silicon and Universal
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
-    steps:
+    outputs:
+      started: ${{ steps.runner.outputs.started }}
+    steps: &macos-steps
+      - name: Record runner assignment
+        id: runner
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -67,8 +72,8 @@ jobs:
           python-version: '3.12'
       - name: Install Rust targets
         run: |
-          test "$(uname -m)" = arm64
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-apple-darwin
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --target aarch64-apple-darwin,x86_64-apple-darwin
           cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
       - name: Run native tests
         run: cargo test --locked --workspace --exclude kbd53-linux
@@ -88,10 +93,25 @@ jobs:
           retention-days: 7
           overwrite: true
 
+  # GitHub can cancel an unassigned arm64 job when capacity runs out.
+  # Use another pool only if the original runner never started the build.
+  macos_fallback:
+    name: macOS Apple Silicon and Universal (Intel host)
+    needs: macos
+    if: >-
+      !cancelled() && needs.macos.outputs.started != 'true' &&
+      (needs.macos.result == 'cancelled' || needs.macos.result == 'failure')
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    steps: *macos-steps
+
   release:
     name: Publish new version
-    needs: [linux, macos]
-    if: github.event_name == 'push' && github.repository == 'pkg-tool/kbsw' && github.ref == 'refs/heads/master'
+    needs: [linux, macos, macos_fallback]
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.repository == 'pkg-tool/kbsw' &&
+      github.ref == 'refs/heads/master' && needs.linux.result == 'success' &&
+      (needs.macos.result == 'success' || needs.macos_fallback.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

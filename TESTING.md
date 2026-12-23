@@ -6,6 +6,9 @@
 Ubuntu 24.04 builds and tests the Debian package, portable archive and source bundle.
 An Apple Silicon runner builds both ZIPs, mounts the compressed DMGs read-only,
 checks the app signature and runs both executables with `--version`.
+If GitHub cannot allocate the runner, an Intel Mac builds the same artifacts
+and checks both images. Only the Universal binary can run on that host.
+Once the first runner starts, any failed build or test blocks publication.
 Interactive keyboard input and macOS permission prompts still need a desktop test.
 
 After both jobs pass on the current tip of `pkg-tool/kbsw` master, GitHub Actions publishes the
