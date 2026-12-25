@@ -19,4 +19,4 @@ libc = { workspace = true }
 dbus = { workspace = true }
 tracing = { workspace = true }
 tempfile = { workspace = true }
-x11rb = { version = "0.13.2", features = ["xkb"] }
+x11rb = { version = "0.13.2", features = ["xkb", "xfixes"] }

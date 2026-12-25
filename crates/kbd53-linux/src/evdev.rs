@@ -228,7 +228,13 @@ impl Device {
             });
         }
         if is_pointer_button(ev.code) {
-            return (ev.value == 1).then(|| RawKeyEvent::press(RawKeyEvent::POINTER, timestamp));
+            let mut raw = RawKeyEvent::press(RawKeyEvent::POINTER, timestamp);
+            match ev.value {
+                1 => {}
+                0 if ev.code == BTN_MOUSE || ev.code == BTN_TOUCH => raw.kind = EventKind::Release,
+                _ => return None,
+            }
+            return Some(raw);
         }
         let DeviceRole::Keyboard(modifiers) = &mut self.role else {
             // Some mice expose a full keyboard bitmap for macro keys.
@@ -1284,7 +1290,10 @@ mod tests {
             assert!(has_pointer_buttons(&bitmap([usize::from(code)])));
             let click = stroke(&mut device, code, 1).unwrap();
             assert_eq!(click.raw_code, RawKeyEvent::POINTER);
-            assert!(stroke(&mut device, code, 0).is_none());
+            assert_eq!(
+                stroke(&mut device, code, 0).map(|ev| ev.kind),
+                matches!(code, BTN_MOUSE | BTN_TOUCH).then_some(EventKind::Release)
+            );
             assert!(stroke(&mut device, code, 2).is_none());
         }
         let letter = stroke(&mut device, KEY_A, 1).unwrap();

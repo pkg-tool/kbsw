@@ -14,6 +14,7 @@ bus = dbus.SessionBus()
 base = "/org/gnome/Shell/Extensions/Kbd53"
 iface = "org.gnome.Shell.Extensions.Kbd53"
 ibus_only = os.getenv("KBD_TEST_IBUS_ONLY") == "1"
+xwayland = os.getenv("KBD_TEST_XWAYLAND") == "1"
 
 
 def bridge(suffix):
@@ -183,13 +184,52 @@ def check_ui():
     wait(lambda: menu()["bindings"] == 2)
 
 
+def drag(points, y):
+    probe.Move(points[0], y)
+    pump(0.08)
+    probe.Click(True)
+    keyboard.event(272, 1)
+    for x in points[1:]:
+        probe.Move(x, y)
+        pump(0.04)
+    # Keep holding the button after reaching the final character.
+    pump(0.16)
+    probe.Click(False)
+    keyboard.event(272, 0)
+    pump(0.08)
+
+
+def drag_gtk_word():
+    frame = state()
+    drag([frame["x"] + x for x in (210, 90, 43, 26, 3)], frame["y"] + 16)
+
+
 def check_gtk():
-    gtk = launch("gtk", ["python3", "/test/gtk_target.py"], GTK_IM_MODULE="wayland")
+    gtk = launch("gtk", ["python3", "/test/gtk_target.py"], GTK_IM_MODULE="wayland", GTK_A11Y="atspi")
     wait(lambda: text() == "", 5)
     pump(0.25)
     cmd("switch", "0")
     type_keys(GHBDTN + [SPACE])
     expect("GTK entry", "привет ", "ru+mac")
+    tap(105)
+    select_left(6)
+    tap(119)
+    expect("GTK selected word with Pause", "ghbdtn ", "us")
+    shift_tap(119)
+    expect("GTK undo selected word", "привет ", "ru+mac")
+    # Select All must supersede the previous, shorter IM range.
+    select_left(3)
+    keyboard.stroke(29, 1)
+    tap(30)
+    keyboard.stroke(29, 0)
+    pump(0.08)
+    tap(119)
+    expect("GTK Select All with Pause", "ghbdtn ", "us")
+    drag_gtk_word()
+    tap(119)
+    expect("GTK drag with delayed release", "привет ", "ru+mac")
+    shift_tap(119)
+    expect("GTK undo drag", "ghbdtn ", "us")
     cmd("switch", "0")
     pump(0.1)
     tap(15)  # Tab into Gtk.PasswordEntry
@@ -212,7 +252,8 @@ def browser(*, use_panel=True):
     app = launch("chrome", [chrome, "--user-data-dir=/tmp/test-profile", "--password-store=basic",
         "--no-first-run", "--test-type", "--disable-fre", "--disable-gpu",
         "--disable-background-networking", "--disable-component-update", "--disable-sync",
-        "--ozone-platform=wayland", "--no-default-browser-check", "--no-sandbox",
+        "--ozone-platform=x11" if xwayland else "--ozone-platform=wayland",
+        "--no-default-browser-check", "--no-sandbox",
         "--disable-dev-shm-usage", "--app=file:///test/entry.html"])
     wait(lambda: text() == "", 10)
     pump(0.3)
@@ -228,7 +269,118 @@ def browser(*, use_panel=True):
     return app
 
 
+def select_left(count):
+    keyboard.stroke(42, 1)
+    type_keys([105] * count)
+    keyboard.stroke(42, 0)
+    pump(0.06)
+
+
+def expect_selection_denied():
+    source, token, _, allowed = ext.Context()
+    assert source and allowed and token, "test field must have keyboard focus"
+    try:
+        now = time.monotonic_ns() // 1000
+        ext.Selection(token, dbus.UInt64(now - 20000), dbus.UInt64(now), False)
+    except dbus.DBusException as error:
+        assert error.get_dbus_name() == iface + ".Unavailable", error
+    else:
+        raise AssertionError("selection exposed to another D-Bus client")
+
+
+def check_selection():
+    def check(label, expected, layout):
+        wait(lambda: text() == expected and state()["layout"] == layout)
+        pump(0.1)
+        assert text() == expected and state()["layout"] == layout, (state(), cmd("status"))
+        print("PASS Chromium selection", label, repr(expected), layout)
+
+    cmd("auto", "off")
+    cmd("cycle", "on")
+    cmd("hotkey", "DoubleShift")
+    clear()
+    type_keys(HELLO + [SPACE] + GHBDTN + [SPACE] + HELLO)
+    type_keys([105] * 6)
+    select_left(6)
+    if not ibus_only:
+        # The test driver has no right to request the selected text.
+        expect_selection_denied()
+    before = keyboard.injected
+    type_keys([42, 42])
+    check("in the middle", "hello привет hello", "ru+mac")
+    assert keyboard.injected - before == (14 if ibus_only else 12), "unexpected deletions"
+    type_keys([42, 42])
+    check("cycle", "hello ghbdtn hello", "us")
+    type_keys([54, 54])
+    check("undo", "hello привет hello", "ru+mac")
+    cmd("cycle", "off")
+    tap(58)
+    wait(lambda: state()["layout"] == "us")
+    select_left(6)
+    type_keys([42, 42])
+    check("target already active", "hello ghbdtn hello", "us")
+    select_left(6)
+    before = keyboard.injected
+    type_keys([106, 42, 42])
+    check("deselection", "hello ghbdtn hello", "us")
+    assert keyboard.injected == before
+    clear()
+    type_keys(GHBDTN)
+    select_left(3)
+    keyboard.stroke(29, 1)
+    tap(30)
+    keyboard.stroke(29, 0)
+    pump(0.06)
+    type_keys([42, 42])
+    check("Ctrl+A supersedes a shorter selection", "привет", "ru+mac")
+    # Double-click the word in the middle of the first line. This uses
+    # Mutter's real click tracker and the browser's own word boundaries.
+    clear()
+    type_keys(HELLO + [SPACE] + GHBDTN + [SPACE] + HELLO)
+    select_left(5)
+    probe.Move(222, 279)
+    pump(0.08)
+    for _ in range(2):
+        for down in (True, False):
+            probe.Click(down)
+            keyboard.event(272, int(down))
+            pump(0.05)
+    type_keys([42, 42])
+    check("double-click", "hello привет hello", "ru+mac")
+    type_keys([54, 54])
+    check("undo double-click", "hello ghbdtn hello", "us")
+    clear()
+    shift_tap(GHBDTN[0])
+    type_keys(GHBDTN[1:])
+    drag([540, 480, 250, 150, 100], 279)
+    type_keys([42, 42])
+    check("mouse drag with capital letter", "Привет", "ru+mac")
+    select_left(6)
+    before = keyboard.injected
+    click((540, 331))
+    type_keys([42, 42])
+    check("click after selection", "Привет", "ru+mac")
+    assert keyboard.injected == before
+    clear()
+    type_keys([15, 15, 107])  # Tab into the read-only input, then End.
+    wait(lambda: text() == "ghbdtn")
+    select_left(6)
+    before = keyboard.injected
+    type_keys([42, 42])
+    pump(0.35)
+    check("read-only field", "ghbdtn", "us")
+    assert keyboard.injected == before
+    shift_tap(15)
+    shift_tap(15)
+    wait(lambda: text() == "")
+    cmd("auto", "on")
+    cmd("hotkey", "Pause")
+    if not ibus_only:
+        wait(lambda: menu()["bindings"] == 2)
+
+
 def check_chromium():
+    check_selection()
     type_keys(GHBDTN + [SPACE])
     expect("English to Russian", "привет ", "ru+mac")
     type_keys(HELLO + [SPACE])
@@ -447,9 +599,66 @@ def check_without_extension():
             assert keyboard.injected == before, "sent a switch before Caps Lock settled"
             keys(burst)
             check([], "привет", "ru+mac")
+            check_selection()
         finally:
             chrome.terminate()
             chrome.wait(timeout=5)
+        cmd("auto", "off")
+        cmd("hotkey", "DoubleShift")
+        gtk = launch("gtk", ["python3", "/test/gtk_target.py"], GTK_IM_MODULE="wayland", GTK_A11Y="atspi")
+        try:
+            wait(lambda: text() == "", 5)
+            pump(0.25)
+            if state()["layout"] != "us":
+                tap(58)
+                wait(lambda: state()["layout"] == "us")
+            type_keys(GHBDTN)
+            tap(102)
+            keyboard.stroke(42, 1)
+            type_keys([106] * 6)
+            keyboard.stroke(42, 0)
+            pump(0.08)
+            type_keys([42, 42])
+            wait(lambda: text() == "привет" and state()["layout"] == "ru+mac")
+            print("PASS GTK selection without the GNOME extension")
+            type_keys([54, 54])
+            wait(lambda: text() == "ghbdtn" and state()["layout"] == "us")
+            select_left(6)
+            type_keys([42, 42])
+            wait(lambda: text() == "привет" and state()["layout"] == "ru+mac")
+            print("PASS GTK reverse selection without the GNOME extension")
+            type_keys([54, 54])
+            wait(lambda: text() == "ghbdtn" and state()["layout"] == "us")
+            drag_gtk_word()
+            type_keys([42, 42])
+            wait(lambda: text() == "привет" and state()["layout"] == "ru+mac")
+            print("PASS GTK drag with delayed release without the GNOME extension")
+            type_keys([54, 54])
+            wait(lambda: text() == "ghbdtn" and state()["layout"] == "us")
+            tap(15)
+            type_keys(GHBDTN + [SPACE])
+            wait(lambda: state().get("title") == "protected-ok")
+            select_left(7)
+            before = keyboard.injected
+            type_keys([42, 42])
+            pump(0.25)
+            assert keyboard.injected == before and state()["title"] == "protected-ok"
+            print("PASS GTK hidden selection is not replayed")
+            tap(15)
+            wait(lambda: state().get("title") == "read-only")
+            tap(102)
+            keyboard.stroke(42, 1)
+            type_keys([106] * 6)
+            keyboard.stroke(42, 0)
+            pump(0.08)
+            before = keyboard.injected
+            type_keys([42, 42])
+            pump(0.35)
+            assert keyboard.injected == before and state()["layout"] == "us"
+            print("PASS GTK read-only selection is not replayed")
+        finally:
+            gtk.terminate()
+            gtk.wait(timeout=4)
         cmd("quit")
         assert daemon.wait(timeout=4) == 0
     finally:
@@ -520,6 +729,23 @@ def restart_in_ui():
     wait(lambda: "Остановлен" in menu()["title"])
 
 
+if ibus_only or xwayland:
+    os.environ.update(DISPLAY=state()["display"], XAUTHORITY=state()["auth"])
+
+if xwayland:
+    daemon = start_daemon()
+    try:
+        chrome = browser()
+        try:
+            check_selection()
+        finally:
+            chrome.terminate()
+            chrome.wait(timeout=5)
+    finally:
+        cmd("quit")
+        assert daemon.wait(timeout=4) == 0
+    raise SystemExit(0)
+
 if ibus_only:
     check_without_extension()
     raise SystemExit(0)
@@ -530,8 +756,6 @@ try:
     check_gtk()
     chrome = browser()
     check_chromium()
-    chrome.terminate()
-    chrome.wait(timeout=5)
     cmd("auto", "off")
     cmd("hotkey", "DoubleShift")
     cmd("cycle", "on")
@@ -539,6 +763,17 @@ try:
     assert daemon.wait(timeout=4) == 0
     wait(lambda: menu()["bindings"] == 0 and "Остановлен" in menu()["title"])
     print("PASS panel releases shortcuts on shutdown")
+    keys([(29, 1), (30, 1), (30, 0), (29, 0)])  # Select All in the test browser.
+    name = "org.kbd53.Daemon"
+    assert bus.request_name(name) == dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER
+    try:
+        pump(0.35)
+        expect_selection_denied()
+        print("PASS a different process claiming the daemon name cannot read the selection")
+    finally:
+        bus.release_name(name)
+    chrome.terminate()
+    chrome.wait(timeout=5)
     restart_in_ui()
     cmd("extension", "--disable")
     wait(lambda: cmd("extension", "--status") == "OK off")

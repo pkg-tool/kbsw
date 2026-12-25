@@ -1,0 +1,446 @@
+use super::*;
+use kbd53_platform::window::{Selection, MAX_SELECTION_CHARS};
+
+struct Selected {
+    reads: std::collections::VecDeque<Option<Selection>>,
+    focus: Focus,
+    interrupt: Option<Arc<AtomicU64>>,
+    move_on_read: Option<usize>,
+}
+
+fn range(text: &str, token: u64) -> Selection {
+    Selection {
+        text: text.into(),
+        token,
+    }
+}
+
+impl Selected {
+    fn new(text: &str) -> Self {
+        Self {
+            reads: [Some(range(text, 5)), Some(range(text, 5))].into(),
+            focus: Focus::default(),
+            interrupt: None,
+            move_on_read: None,
+        }
+    }
+}
+
+impl ActiveAppObserver for Selected {
+    fn focus(&mut self) -> Result<Focus, PlatformError> {
+        Ok(self.focus.clone())
+    }
+
+    fn selection(
+        &mut self,
+        _: &Focus,
+        _: SelectionGesture,
+    ) -> Result<Option<Selection>, PlatformError> {
+        let value = self.reads.pop_front().expect("unexpected selection read");
+        if self.move_on_read == Some(self.reads.len()) {
+            self.focus.token += 1;
+        }
+        if self.reads.is_empty() {
+            if let Some(serial) = &self.interrupt {
+                serial.fetch_add(1, Ordering::Release);
+            }
+        }
+        Ok(value)
+    }
+}
+
+fn highlight(h: &mut TestHarness) {
+    h.key(105, EventKind::Press, ModState::SHIFT | ModState::CTRL);
+    h.key(105, EventKind::Release, ModState::NONE);
+}
+
+#[test]
+fn configured_shortcut_replaces_the_selection_even_without_typing_history() {
+    for (hotkey, keys) in [
+        (Hotkey::DoubleShift, &[42, 42][..]),
+        (Hotkey::F12, &[F12]),
+        (Hotkey::Pause, &[PAUSE]),
+    ] {
+        let mut h = typing();
+        h.state.cfg.general.auto = false;
+        h.state.cfg.general.hotkey = hotkey;
+        h.state.cfg.general.cycle_word = false;
+        h.state.window = Box::new(Selected::new("Ghbdtn  "));
+        highlight(&mut h);
+        h.state.expire(Instant::now() + SENTENCE_IDLE * 2);
+        h.type_keys(keys);
+        assert_eq!(*h.calls.lock().unwrap(), [Text("Привет  ".into())]);
+        assert_eq!(h.state.statistics.corrections, 1);
+        assert_eq!(h.state.current_layout, RU);
+        assert!(h.state.last_word.is_none() && h.state.selection_gesture.is_none());
+        h.type_keys(keys);
+        assert_eq!(h.calls.lock().unwrap().len(), 1);
+        assert_eq!(undo(&mut h.state).unwrap(), "undone");
+        assert_eq!(h.state.current_layout, US);
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [
+                Text("Привет  ".into()),
+                Backspace(8),
+                Text("Ghbdtn  ".into())
+            ]
+        );
+    }
+}
+
+#[test]
+fn selection_uses_its_own_alphabet_and_undo_restores_the_original_keyboard() {
+    let mut h = typing();
+    h.state.window = Box::new(Selected::new("руддщ"));
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[RawKeyEvent::POINTER, PAUSE]);
+    assert_eq!(*h.calls.lock().unwrap(), [Text("hello".into())]);
+    assert!(h.switches.lock().unwrap().is_empty());
+    assert_eq!(undo(&mut h.state).unwrap(), "undone");
+    assert_eq!(*h.switches.lock().unwrap(), [RU, US]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Text("hello".into()), Backspace(5), Text("руддщ".into())]
+    );
+}
+
+#[test]
+fn selected_text_preserves_spaces_case_and_word_boundaries() {
+    let mut h = typing();
+    h.state.window = Box::new(Selected::new(" Ghbdtn  vbh! "));
+    h.key(30, EventKind::Press, ModState::CTRL);
+    h.key(30, EventKind::Release, ModState::NONE);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(*h.calls.lock().unwrap(), [Text(" Привет  мир! ".into())]);
+}
+
+#[test]
+fn cycle_keeps_original_keys_when_an_intermediate_layout_looks_identical() {
+    let mut h = typing_with_german();
+    h.state.window = Box::new(Selected::new("ghbdtn"));
+    highlight(&mut h);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(h.state.current_layout, LayoutId(8));
+    assert_eq!(h.state.statistics.corrections, 0);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(h.state.current_layout, RU);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(h.state.current_layout, US);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [
+            Text("ghbdtn".into()),
+            Backspace(6),
+            Text("привет".into()),
+            Backspace(6),
+            Text("ghbdtn".into())
+        ]
+    );
+}
+
+#[test]
+fn identical_next_layout_without_cycling_does_not_overwrite_the_selection() {
+    let mut h = typing_with_german();
+    h.state.cfg.general.cycle_word = false;
+    h.state.window = Box::new(Selected::new("ghbdtn"));
+    highlight(&mut h);
+    h.type_keys(&[PAUSE]);
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert_eq!(h.state.current_layout, LayoutId(8));
+    assert!(h.state.last_word.is_none());
+    assert_eq!(undo(&mut h.state).unwrap(), "undone");
+    assert_eq!(h.state.current_layout, US);
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_multi_cursor_command_disarms_the_single_range() {
+    let mut h = typing();
+    h.state.window = Box::new(Selected::new("ghbdtn"));
+    highlight(&mut h);
+    h.key(32, EventKind::Press, ModState::CTRL);
+    h.key(32, EventKind::Release, ModState::NONE);
+    h.type_keys(&[PAUSE]);
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert!(h.switches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn input_during_a_long_replacement_stops_the_next_batch_and_leaves_no_undo() {
+    struct Interrupted(Arc<AtomicU64>);
+    impl InputInjector for Interrupted {
+        fn replace(
+            &mut self,
+            count: u32,
+            _: &str,
+            check_input: &dyn Fn() -> Result<(), PlatformError>,
+        ) -> Result<(), PlatformError> {
+            assert_eq!(count, 0);
+            check_input()?;
+            self.0.fetch_add(1, Ordering::Release);
+            check_input()
+        }
+    }
+
+    let mut h = typing();
+    h.state.injector = Box::new(Interrupted(h.state.latest.clone()));
+    h.state.window = Box::new(Selected::new(&"ghbdtn ".repeat(10)));
+    highlight(&mut h);
+    assert!(apply_word(&mut h.state, 1).is_err());
+    assert_eq!(h.state.latest.load(Ordering::Acquire), 1);
+    assert!(!h.state.has_history());
+    assert_eq!(h.state.statistics.corrections, 0);
+}
+
+#[test]
+fn invalid_selections_never_fall_back_to_the_previous_word() {
+    for text in [
+        "",
+        " ",
+        "123",
+        "ghб",
+        "a\tb",
+        "a\nb",
+        "🔎",
+        &"x".repeat(MAX_SELECTION_CHARS + 1),
+    ] {
+        let mut h = typing();
+        h.type_keys(&GHBDTN);
+        h.state.window = Box::new(Selected::new(text));
+        highlight(&mut h);
+        h.type_keys(&[PAUSE]);
+        assert!(h.calls.lock().unwrap().is_empty());
+        assert!(h.switches.lock().unwrap().is_empty());
+        assert!(!h.state.has_history());
+    }
+}
+
+#[test]
+fn largest_supported_selection_is_measured_in_characters() {
+    let mut h = typing();
+    h.state.window = Box::new(Selected::new(&"ф".repeat(MAX_SELECTION_CHARS)));
+    highlight(&mut h);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Text("a".repeat(MAX_SELECTION_CHARS))]
+    );
+}
+
+#[test]
+fn a_drag_binds_to_the_new_field_on_release_and_uses_its_full_interval() {
+    for code in [RawKeyEvent::POINTER, RawKeyEvent::TOUCHPAD] {
+        let mut h = typing();
+        h.type_keys(&GHBDTN);
+        let start = Instant::now() - Duration::from_secs(2);
+        h.state.on_key(RawKeyEvent::press(code, start)).unwrap();
+        assert_eq!(h.state.held.contains(&code), code == RawKeyEvent::TOUCHPAD);
+        assert_eq!(h.state.has_history(), code == RawKeyEvent::TOUCHPAD);
+        let mut window = Selected::new("ghbdtn");
+        window.focus.token = 7;
+        h.state.window = Box::new(window);
+        h.key(code, EventKind::Release, ModState::NONE);
+        let gesture = h.state.selection_gesture.unwrap();
+        assert_eq!(gesture.start, start);
+        assert!(gesture.end > start);
+        assert_eq!(h.state.focus.token, 7);
+        assert!(!h.state.has_history());
+        h.type_keys(&[PAUSE]);
+        assert_eq!(*h.calls.lock().unwrap(), [Text("привет".into())]);
+    }
+}
+
+#[test]
+fn interrupted_touch_cannot_replay_text_at_a_different_caret() {
+    let mut h = typing();
+    h.key(RawKeyEvent::TOUCHPAD, EventKind::Press, ModState::NONE);
+    h.type_keys(&GHBDTN);
+    assert!(h.state.has_history());
+    h.key(RawKeyEvent::TOUCHPAD, EventKind::Release, ModState::NONE);
+    h.type_keys(&[PAUSE]);
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert!(h.state.selection_gesture.is_none());
+}
+
+#[test]
+fn shift_during_a_tap_cannot_reuse_the_previous_highlight() {
+    let mut h = typing();
+    h.state.window = Box::new(Selected::new("ghbdtn"));
+    highlight(&mut h);
+    h.key(RawKeyEvent::TOUCHPAD, EventKind::Press, ModState::NONE);
+    h.type_keys(&[42]);
+    h.key(RawKeyEvent::TOUCHPAD, EventKind::Release, ModState::NONE);
+    h.type_keys(&[PAUSE]);
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_touchpad_button_release_can_precede_lifting_the_finger() {
+    let mut h = typing();
+    h.state.window = Box::new(Selected::new("ghbdtn"));
+    h.key(RawKeyEvent::TOUCHPAD, EventKind::Press, ModState::NONE);
+    h.type_keys(&[RawKeyEvent::POINTER]);
+    h.key(RawKeyEvent::TOUCHPAD, EventKind::Release, ModState::NONE);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(*h.calls.lock().unwrap(), [Text("привет".into())]);
+}
+
+#[test]
+fn a_focus_change_on_caps_discards_a_selection_even_if_the_user_comes_back() {
+    let mut h = typing();
+    h.state.window = Box::new(Selected::new("ghbdtn"));
+    highlight(&mut h);
+    h.state.window = Box::new(TestWindow(Focus {
+        token: 4,
+        ..Focus::default()
+    }));
+    h.type_keys(&[CAPS]);
+    assert!(h.state.selection_gesture.is_none());
+    h.state.window = Box::new(Selected::new("ghbdtn"));
+    h.type_keys(&[CAPS, PAUSE]);
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn navigation_in_another_field_starts_a_new_selection_even_in_the_same_direction() {
+    let mut h = typing();
+    highlight(&mut h);
+    let mut window = Selected::new("ghbdtn");
+    window.focus.token = 9;
+    h.state.window = Box::new(window);
+    let before = Instant::now();
+    highlight(&mut h);
+    assert!(h.state.selection_gesture.unwrap().start >= before);
+}
+
+#[test]
+fn select_all_can_extend_the_same_primary_owner_but_other_commands_cancel_it() {
+    for (code, modifier) in [(29, ModState::CTRL), (125, ModState::META)] {
+        let mut h = typing();
+        highlight(&mut h);
+        let start = h.state.selection_gesture.unwrap().start;
+        h.key(code, EventKind::Press, modifier);
+        h.key(30, EventKind::Press, modifier);
+        h.key(30, EventKind::Release, modifier);
+        h.key(code, EventKind::Release, ModState::NONE);
+        assert_eq!(h.state.selection_gesture.unwrap().start, start);
+        h.key(code, EventKind::Press, modifier);
+        h.key(47, EventKind::Press, modifier);
+        assert!(h.state.selection_gesture.is_none());
+    }
+}
+
+#[test]
+fn keyboard_range_extends_in_one_direction_and_restarts_after_reversal() {
+    let mut h = typing();
+    let first = Instant::now() - Duration::from_secs(2);
+    h.state
+        .on_key(RawKeyEvent {
+            raw_code: 105,
+            kind: EventKind::Press,
+            timestamp: first,
+            modifiers: ModState::SHIFT,
+        })
+        .unwrap();
+    h.key(105, EventKind::Repeat, ModState::SHIFT);
+    let gesture = h.state.selection_gesture.unwrap();
+    assert_eq!(gesture.start, first);
+    assert!(gesture.end > first);
+    h.key(105, EventKind::Release, ModState::SHIFT);
+    h.key(106, EventKind::Press, ModState::SHIFT);
+    assert!(h.state.selection_gesture.unwrap().start > first);
+}
+
+#[test]
+fn focus_change_during_either_selection_read_vetoes_input() {
+    for remaining in [1, 0] {
+        let mut h = typing();
+        let mut window = Selected::new("ghbdtn");
+        window.move_on_read = Some(remaining);
+        h.state.window = Box::new(window);
+        highlight(&mut h);
+        assert!(apply_word(&mut h.state, 1).is_err());
+        assert!(h.calls.lock().unwrap().is_empty());
+        assert!(!h.state.has_history());
+        assert!(h.state.selection_gesture.is_none());
+    }
+}
+
+#[test]
+fn zero_backspaces_are_reserved_for_a_verified_selection() {
+    let mut h = typing();
+    for (count, text) in [(0, "привет"), (1, "")] {
+        let previous = edit::EditRange::Previous(count);
+        assert!(edit::guarded_edit(&mut h.state, RU, previous, text).is_err());
+    }
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert!(h.switches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn changing_the_range_text_or_input_before_replay_aborts_the_whole_edit() {
+    for (after, interrupted) in [
+        (None, false),
+        (Some(range("ghbdtn", 6)), false),
+        (Some(range("hello", 5)), false),
+        (Some(range("ghbdtn", 5)), true),
+    ] {
+        let mut h = typing();
+        let mut window = Selected::new("ghbdtn");
+        window.reads[1] = after;
+        if interrupted {
+            window.interrupt = Some(h.state.latest.clone());
+        }
+        h.state.window = Box::new(window);
+        highlight(&mut h);
+        assert!(apply_word(&mut h.state, 1).is_err());
+        if !interrupted {
+            assert_eq!(h.state.current_layout, US);
+        }
+        assert!(h.calls.lock().unwrap().is_empty());
+        assert!(!h.state.has_history());
+        assert_eq!(h.state.statistics.corrections, 0);
+    }
+}
+
+#[test]
+fn moving_the_caret_or_changing_focus_discards_the_selection_gesture() {
+    for code in [106, 1, 15, 28, 14, 111, 0] {
+        let mut h = typing();
+        h.state.window = Box::new(Selected::new("ghbdtn"));
+        highlight(&mut h);
+        h.type_keys(&[code, PAUSE]);
+        assert!(h.calls.lock().unwrap().is_empty());
+        assert!(h.state.selection_gesture.is_none());
+    }
+    let mut h = typing();
+    highlight(&mut h);
+    let mut window = Selected::new("ghbdtn");
+    window.focus.token = 8;
+    h.state.window = Box::new(window);
+    h.state.check_idle_focus();
+    h.type_keys(&[PAUSE]);
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn blocked_focus_pause_and_disabled_hotkeys_never_request_selected_text() {
+    for mode in 0..4 {
+        let mut h = typing();
+        let mut window = Selected::new("ghbdtn");
+        window.reads.clear();
+        h.state.paused = mode == 0;
+        window.focus.restricted = mode == 1;
+        if mode == 2 {
+            h.state.cfg.general.hotkey = Hotkey::Off;
+        }
+        if mode == 3 {
+            window.focus.app = Some(kbd53_platform::AppId("KeepOut".into()));
+            h.state.cfg.apps.blocklist.push("keepout".into());
+        }
+        h.state.window = Box::new(window);
+        highlight(&mut h);
+        h.type_keys(&[PAUSE, F12, 42, 42]);
+        assert!(h.calls.lock().unwrap().is_empty());
+    }
+}

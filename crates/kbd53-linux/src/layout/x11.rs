@@ -1,10 +1,12 @@
 //! Native X11 keyboard groups and input focus. An Xwayland server only
 //! mirrors the compositor's keymap and cannot select the desktop layout.
 
+mod selection;
+
 use std::sync::Arc;
 
 use kbd53_core::{Layout, LayoutId};
-use kbd53_platform::window::Focus;
+use kbd53_platform::window::{Focus, Selection, SelectionGesture};
 use kbd53_platform::{ActiveAppObserver, AppId, InputInjector, LayoutController, PlatformError};
 use x11rb::connection::Connection as _;
 use x11rb::cookie::Cookie;
@@ -35,18 +37,17 @@ struct Observer {
     shortcut: Option<u8>,
 }
 
-fn unavailable(error: impl std::fmt::Display) -> PlatformError {
+pub(super) fn unavailable(error: impl std::fmt::Display) -> PlatformError {
     PlatformError::Unavailable(format!("X11: {error}"))
 }
 
-fn reply<T: TryParse>(
+pub(super) fn reply<T: TryParse>(
     request: Result<Cookie<'_, RustConnection, T>, ConnectionError>,
 ) -> Result<T, PlatformError> {
     request.map_err(unavailable)?.reply().map_err(unavailable)
 }
 
-/// Read the native XKB setup without changing focus, groups or modifiers.
-pub(super) fn connect() -> Result<Desktop, PlatformError> {
+pub(super) fn local_display() -> Result<String, PlatformError> {
     let display = std::env::var("DISPLAY").map_err(unavailable)?;
     if !display.starts_with(':') && !display.starts_with("unix:") && !display.starts_with("unix/:")
     {
@@ -54,12 +55,11 @@ pub(super) fn connect() -> Result<Desktop, PlatformError> {
             "a local X11 display is required".into(),
         ));
     }
-    let (conn, screen) = RustConnection::connect(Some(&display)).map_err(unavailable)?;
-    if reply(conn.query_extension(b"XWAYLAND"))?.present {
-        return Err(PlatformError::Unsupported(
-            "Xwayland cannot switch native input sources".into(),
-        ));
-    }
+    Ok(display)
+}
+
+pub(super) fn local_connection(display: &str) -> Result<(RustConnection, Window), PlatformError> {
+    let (conn, screen) = RustConnection::connect(Some(display)).map_err(unavailable)?;
     if !reply(conn.xkb_use_extension(1, 0))?.supported {
         return Err(PlatformError::Unsupported("XKB 1.0 is required".into()));
     }
@@ -69,6 +69,35 @@ pub(super) fn connect() -> Result<Desktop, PlatformError> {
         .get(screen)
         .ok_or_else(|| unavailable("unknown screen"))?
         .root;
+    Ok((conn, root))
+}
+
+pub(super) fn caps_locked(conn: &RustConnection) -> Result<bool, PlatformError> {
+    let state = reply(conn.xkb_get_state(ID::USE_CORE_KBD.into()))?;
+    Ok(state.locked_mods & ModMask::LOCK != ModMask::default())
+}
+
+/// Shell identified a focused X11 client. Xwayland cannot switch its
+/// layout, but XGetInputFocus and the client's PRIMARY still work.
+pub(super) fn focused_selection(
+    gesture: SelectionGesture,
+) -> Result<Option<Selection>, PlatformError> {
+    let (conn, root) = local_connection(&local_display()?)?;
+    let window = reply(conn.get_input_focus())?.focus;
+    if window <= 1 || window == root {
+        return Ok(None);
+    }
+    selection::primary(&conn, root, window, gesture)
+}
+
+/// Read the native XKB setup without changing focus, groups or modifiers.
+pub(super) fn connect() -> Result<Desktop, PlatformError> {
+    let (conn, root) = local_connection(&local_display()?)?;
+    if reply(conn.query_extension(b"XWAYLAND"))?.present {
+        return Err(PlatformError::Unsupported(
+            "Xwayland cannot switch native input sources".into(),
+        ));
+    }
     let rules_atom = reply(conn.intern_atom(true, b"_XKB_RULES_NAMES"))?.atom;
     if rules_atom == x11rb::NONE {
         return Err(unavailable("the server does not publish _XKB_RULES_NAMES"));
@@ -188,6 +217,29 @@ impl Display {
 }
 
 impl ActiveAppObserver for Observer {
+    fn selection(
+        &mut self,
+        focus: &Focus,
+        gesture: SelectionGesture,
+    ) -> Result<Option<Selection>, PlatformError> {
+        if focus.restricted || focus.app.as_ref().is_none_or(super::terminal) {
+            return Ok(None);
+        }
+        if self.focus()? != *focus {
+            return Err(unavailable("keyboard focus changed"));
+        }
+        let selected = selection::primary(
+            &self.display.conn,
+            self.display.root,
+            focus.token as Window,
+            gesture,
+        )?;
+        if self.focus()? != *focus {
+            return Err(unavailable("keyboard focus changed"));
+        }
+        Ok(selected)
+    }
+
     fn controls_changed(&mut self, shortcut: Option<u32>) {
         // Xorg's evdev map starts at keycode 8. Reserve this one shortcut
         // only, so F12 does not also open the browser's developer tools.

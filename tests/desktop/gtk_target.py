@@ -11,11 +11,16 @@ from gi.repository import Gtk
 
 def build(app):
     window = Gtk.ApplicationWindow(application=app, title='kbd53 · ""', default_width=425)
+    window.set_decorated(False)  # Keep the drag coordinates independent of titlebar themes.
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=15)
     window.set_child(box)
     entry = Gtk.Entry(placeholder_text="Текст")
     private = Gtk.PasswordEntry(placeholder_text="Приватное поле")
-    for item in (entry, private):
+    readonly = Gtk.Entry(text="ghbdtn", editable=False)
+    focus = Gtk.EventControllerFocus()
+    focus.connect("enter", lambda *_: window.set_title("read-only"))
+    readonly.add_controller(focus)
+    for item in (entry, private, readonly):
         box.append(item)
     entry.connect("changed", lambda e: window.set_title("kbd53 · " + json.dumps(e.get_text())))
 

@@ -48,28 +48,33 @@ else
         printf '%s' '/opt/old-kbd53/bin' > "$local_dir/bin-dir"
     fi
     export WAYLAND_DISPLAY=kbd53-test
-    if [[ ${KBD_TEST_IBUS_ONLY:-} == 1 ]]; then
-        # Give Shell an already running IBus instead of relying on the
-        # desktop login scripts and a file monitor inside the namespace.
-        export IBUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/ibus-test.sock"
-        ibus-daemon --panel disable --address "$IBUS_ADDRESS" >/results/ibus.log 2>&1 &
-        ibus_pid=$!
-        for _ in {1..100}; do
-            kill -0 "$ibus_pid"
-            [[ -S "$XDG_RUNTIME_DIR/ibus-test.sock" ]] && break
-            sleep 0.05
-        done
-        gdbus wait --address "$IBUS_ADDRESS" -t 5 org.freedesktop.IBus
-    else
+    shell_args=(--no-x11)
+    if [[ ${KBD_TEST_IBUS_ONLY:-} == 1 || ${KBD_TEST_XWAYLAND:-} == 1 ]]; then
+        # Exercise the PRIMARY bridge and native X11 clients separately.
+        # The default Wayland suite still runs without an X server.
+        shell_args=()
+        if [[ -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ]]; then
+            export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+        fi
+    fi
+    if [[ ${KBD_TEST_IBUS_ONLY:-} != 1 ]]; then
         timeout 6 kbd53 extension
     fi
-    gnome-shell --headless --wayland --no-x11 --virtual-monitor 1200x840 \
+    gnome-shell --headless --wayland "${shell_args[@]}" --virtual-monitor 1200x840 \
         --wayland-display "$WAYLAND_DISPLAY" >/results/gnome.log 2>&1 &
     pid=$!
     gdbus wait --session -t 10 org.gnome.Shell
     # On Shell 46 the D-Bus service that lists extensions also opens GTK.
     dbus-update-activation-environment WAYLAND_DISPLAY
     gnome-extensions list --enabled
+    if [[ ${KBD_TEST_IBUS_ONLY:-} == 1 ]]; then
+        # Shell restarts IBus with XIM when its private Xwayland starts.
+        # Wait for the engine on that bus before launching the daemon.
+        for _ in {1..70}; do
+            ibus engine >/dev/null 2>&1 && break
+            sleep 0.06
+        done
+    fi
 fi
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 python3 -u "/test/$XDG_SESSION_TYPE.py" > /results/result.log 2>&1

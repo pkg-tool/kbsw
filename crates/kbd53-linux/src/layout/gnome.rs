@@ -1,16 +1,18 @@
 //! GNOME owns the active XKB group. IBus observes it, but setting an IBus
 //! engine alone does not change Mutter's keyboard map on Wayland.
 
+mod xwayland;
+
 use std::process::Command;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use dbus::arg::{ArgType, RefArg};
 use dbus::blocking::stdintf::org_freedesktop_dbus::{Properties, RequestNameReply};
 use dbus::blocking::SyncConnection;
 use dbus::channel::Sender;
 use kbd53_core::{Layout, LayoutId};
-use kbd53_platform::window::Focus;
+use kbd53_platform::window::{Focus, Selection, SelectionGesture};
 use kbd53_platform::{ActiveAppObserver, AppId, InputInjector, LayoutController, PlatformError};
 
 use super::{language_for_xkb_layout, Desktop};
@@ -22,26 +24,54 @@ const SHELL: &str = "org.gnome.Shell";
 const PATH: &str = "/org/gnome/Shell/Extensions/Kbd53";
 const BRIDGE: &str = "org.gnome.Shell.Extensions.Kbd53";
 const IBUS: &str = "org.freedesktop.IBus";
+// ibus-daemon allocates its fallback context before any client connects.
+// It can own the global engine while a read-only document has focus.
+const IBUS_FALLBACK_CONTEXT: u64 = 1;
 const TIMEOUT: Duration = Duration::from_millis(150);
 const BRIDGE_HELP: &str = "enable the kbd53 GNOME extension and restart kbd53d";
 
-#[derive(Clone)]
-struct Shell(Arc<SyncConnection>);
+struct Shell {
+    session: SyncConnection,
+    xwayland_ibus: OnceLock<SyncConnection>,
+}
 
 pub fn extension_active() -> bool {
     Shell::connect().is_some()
 }
 
+// GLib and Rust use CLOCK_MONOTONIC on Linux. Send absolute microseconds so
+// a busy Shell or a delayed D-Bus reply cannot change the matching interval.
+fn gesture_times(gesture: SelectionGesture) -> Result<(u64, u64), PlatformError> {
+    let now = Instant::now();
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is an initialized, writable clock_gettime output.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return Err(PlatformError::io(
+            "monotonic clock",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    let micros = ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000;
+    let timestamp = |t| micros.saturating_sub(now.saturating_duration_since(t).as_micros() as u64);
+    Ok((timestamp(gesture.start), timestamp(gesture.end)))
+}
+
 impl Shell {
     fn connect() -> Option<Self> {
-        let shell = Self(Arc::new(SyncConnection::new_session().ok()?));
+        let shell = Self {
+            session: SyncConnection::new_session().ok()?,
+            xwayland_ibus: OnceLock::new(),
+        };
         shell.context().ok()?;
         Some(shell)
     }
 
     fn context(&self) -> Result<(String, Focus), PlatformError> {
         let (source, token, app, allowed): (String, u64, String, bool) = self
-            .0
+            .session
             .with_proxy(SHELL, PATH, TIMEOUT)
             .method_call(BRIDGE, "Context", ())
             .map_err(unavailable)?;
@@ -57,7 +87,7 @@ impl Shell {
 
     fn activate(&self, code: &str, window: u64) -> Result<(), PlatformError> {
         let (accepted,): (bool,) = self
-            .0
+            .session
             .with_proxy(SHELL, PATH, TIMEOUT)
             .method_call(BRIDGE, "Activate", (code, window))
             .map_err(unavailable)?;
@@ -68,6 +98,50 @@ impl Shell {
         }
         Ok(())
     }
+
+    fn selection(
+        &self,
+        expected: u64,
+        gesture: SelectionGesture,
+    ) -> Result<Option<Selection>, PlatformError> {
+        let (start, end) = gesture_times(gesture)?;
+        let (x11, token, text): (bool, u64, String) = self
+            .session
+            .with_proxy(SHELL, PATH, TIMEOUT)
+            .method_call(
+                BRIDGE,
+                "Selection",
+                (expected, start, end, gesture.key.is_none()),
+            )
+            .map_err(|_| {
+                PlatformError::Unavailable("GNOME could not verify the selection".into())
+            })?;
+        if x11 {
+            // Xwayland clients bypass Shell's Wayland input method.
+            if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
+                if self.xwayland_ibus.get().is_none() {
+                    if let Ok(ibus) = connect_ibus() {
+                        let _ = self.xwayland_ibus.set(ibus);
+                    }
+                }
+                if self
+                    .xwayland_ibus
+                    .get()
+                    .is_some_and(|bus| ibus_context(bus) == IBUS_FALLBACK_CONTEXT)
+                {
+                    return Ok(None);
+                }
+            }
+            return super::x11::focused_selection(gesture);
+        }
+        if text.is_empty() && token == 0 {
+            return Ok(None);
+        }
+        if !text.is_empty() && !super::primary::valid_text(&text) {
+            return Err(PlatformError::Unavailable("invalid GNOME selection".into()));
+        }
+        super::atspi::verify(Selection { text, token }, true)
+    }
 }
 
 fn unavailable(e: dbus::Error) -> PlatformError {
@@ -77,6 +151,18 @@ fn unavailable(e: dbus::Error) -> PlatformError {
 struct Window {
     control: Control,
     session: Option<Session>,
+    primary: Option<xwayland::Primary>,
+    retry_primary: Option<Instant>,
+}
+
+impl Window {
+    fn connect_primary(&mut self) {
+        self.primary = xwayland::Primary::connect().ok();
+        self.retry_primary = self
+            .primary
+            .is_none()
+            .then(|| Instant::now() + Duration::from_secs(5));
+    }
 }
 
 impl ActiveAppObserver for Window {
@@ -86,14 +172,22 @@ impl ActiveAppObserver for Window {
 
     fn controls_changed(&mut self, _shortcut: Option<u32>) {
         let Control::Shell(shell) = &self.control else {
+            // Only the daemon calls this. CLI and settings probes should
+            // never start Xwayland or subscribe to selection changes.
+            if self.primary.is_none() {
+                self.connect_primary();
+            }
             return;
         };
         // The name is acquired after the control socket is ready and released
         // by D-Bus even when the daemon crashes. No input data in the signal.
-        match shell.0.request_name("org.kbd53.Daemon", false, false, true) {
+        match shell
+            .session
+            .request_name("org.kbd53.Daemon", false, false, true)
+        {
             Ok(RequestNameReply::AlreadyOwner) => {
                 if let Ok(signal) = dbus::Message::new_signal(PATH, BRIDGE, "Changed") {
-                    let _ = shell.0.send(signal);
+                    let _ = shell.session.send(signal);
                 }
             }
             Ok(RequestNameReply::PrimaryOwner) => {}
@@ -107,14 +201,39 @@ impl ActiveAppObserver for Window {
         };
         let reply: Result<(bool,), _> =
             shell
-                .0
+                .session
                 .with_proxy(SHELL, PATH, TIMEOUT)
                 .method_call(BRIDGE, "OnPanel", ());
         matches!(reply, Ok((true,)))
     }
 
     fn focus(&mut self) -> Result<Focus, PlatformError> {
+        if self.primary.as_mut().is_some_and(|p| p.drain().is_err())
+            || self
+                .retry_primary
+                .is_some_and(|when| Instant::now() >= when)
+        {
+            self.connect_primary();
+        }
         self.context().map(|(focus, _)| focus)
+    }
+
+    fn selection(
+        &mut self,
+        focus: &Focus,
+        gesture: SelectionGesture,
+    ) -> Result<Option<Selection>, PlatformError> {
+        if focus.restricted || focus.token == 0 || focus.app.as_ref().is_some_and(super::terminal) {
+            return Ok(None);
+        }
+        match &self.control {
+            Control::Shell(shell) => shell.selection(focus.token, gesture),
+            Control::Shortcut { .. } if focus.token == IBUS_FALLBACK_CONTEXT => Ok(None),
+            Control::Shortcut { .. } => match &mut self.primary {
+                Some(primary) => primary.selection(gesture),
+                None => Ok(None),
+            },
+        }
     }
 
     fn context(&mut self) -> Result<(Focus, Option<String>), PlatformError> {
@@ -144,7 +263,7 @@ impl ActiveAppObserver for Window {
 
 #[derive(Clone)]
 enum Control {
-    Shell(Shell),
+    Shell(Arc<Shell>),
     Shortcut {
         ibus: Arc<SyncConnection>,
         keys: Vec<u16>,
@@ -176,7 +295,7 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
     let toggle_keys = toggle_keycodes_from_options(&gsettings_get(SCHEMA, "xkb-options")?);
     let session = Session::open();
     let (control, method) = if let Some(bridge) = shell {
-        (Control::Shell(bridge), "GNOME Shell")
+        (Control::Shell(Arc::new(bridge)), "GNOME Shell")
     } else {
         if session.is_none() {
             return Err(PlatformError::Unavailable(format!(
@@ -201,6 +320,8 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
         window: Box::new(Window {
             control: control.clone(),
             session,
+            primary: None,
+            retry_primary: None,
         }),
         layout: Box::new(GnomeLayoutController { layouts, control }),
         toggle_keys,

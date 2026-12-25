@@ -18,6 +18,8 @@ use crate::VIRTUAL_DEVICE_NAME;
 // The text keys and supported desktop shortcuts are all in this range.
 // Registering KEY_MAX would also advertise mouse and gamepad buttons.
 const LAST_KEY: u16 = 127;
+// Keep individual writes below the small event queues of evdev clients.
+const BATCH_SIZE: usize = 24;
 
 pub struct UinputInjector {
     file: File,
@@ -63,28 +65,37 @@ impl UinputInjector {
         check_ioctl(rc, "UI_DEV_CREATE")?;
         Ok(Self { file, map: None })
     }
+}
 
-    fn send(&mut self, events: &[input_event]) -> Result<(), PlatformError> {
-        // Keep individual writes below the small event queues of evdev clients.
-        // Each event pair is a complete key transition followed by SYN_REPORT.
-        for (index, chunk) in events.chunks(24).enumerate() {
-            if index != 0 {
-                std::thread::sleep(Duration::from_millis(1));
+fn send(
+    file: &mut impl Write,
+    mut events: &[input_event],
+    check_input: Option<&dyn Fn() -> Result<(), PlatformError>>,
+) -> Result<(), PlatformError> {
+    while !events.is_empty() {
+        let mut len = events.len().min(BATCH_SIZE);
+        if let Some(check) = check_input {
+            // Replacement chords occupy four events, or eight with Shift.
+            // A press before the final SYN_REPORT means both keys are down.
+            if len < events.len() && events[len - 2].value == 1 {
+                len -= 4;
             }
-            // SAFETY: input_event has the C kernel layout. All fields are initialized
-            // and its size (timeval + 2*u16 + i32) has no inter-field or tail padding.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    chunk.as_ptr().cast::<u8>(),
-                    std::mem::size_of_val(chunk),
-                )
-            };
-            self.file
-                .write_all(bytes)
-                .map_err(|e| PlatformError::io("write(/dev/uinput)", e))?;
+            check()?;
         }
-        Ok(())
+        let (chunk, rest) = events.split_at(len);
+        // SAFETY: input_event has the C kernel layout. All fields are initialized
+        // and its size (timeval + 2*u16 + i32) has no inter-field or tail padding.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(chunk.as_ptr().cast::<u8>(), std::mem::size_of_val(chunk))
+        };
+        file.write_all(bytes)
+            .map_err(|e| PlatformError::io("write(/dev/uinput)", e))?;
+        events = rest;
+        if !events.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
+    Ok(())
 }
 
 fn check_ioctl(rc: libc::c_int, operation: &str) -> Result<(), PlatformError> {
@@ -184,13 +195,18 @@ impl InputInjector for UinputInjector {
             .try_for_each(|ch| encode(&layout.map, ch).map(|_| ()))
     }
 
-    fn replace(&mut self, count: u32, text: &str) -> Result<(), PlatformError> {
+    fn replace(
+        &mut self,
+        count: u32,
+        text: &str,
+        check_input: &dyn Fn() -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError> {
         let map = self
             .map
             .as_ref()
             .ok_or_else(|| PlatformError::Unavailable("no active keyboard map".into()))?;
         let events = replacement_events(map, count, text)?;
-        self.send(&events)
+        send(&mut self.file, &events, Some(check_input))
     }
 
     fn shortcut(&mut self, keys: &[u16]) -> Result<(), PlatformError> {
@@ -199,13 +215,43 @@ impl InputInjector for UinputInjector {
         }
         let mut events = Vec::new();
         chord(&mut events, keys);
-        self.send(&events)
+        send(&mut self.file, &events, None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_replacement_never_leaves_shift_down() {
+        let mut map = LayoutMap::new();
+        map.insert(35, 'р', 'Р');
+        let events = replacement_events(&map, 5, "Рр").unwrap();
+        let checks = std::cell::Cell::new(0);
+        let mut written = Vec::new();
+        let check = || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                return Err(PlatformError::Unavailable("input changed".into()));
+            }
+            Ok(())
+        };
+        let result = send(&mut written, &events, Some(&check));
+        assert!(matches!(result, Err(PlatformError::Unavailable(_))));
+        assert_eq!(checks.get(), 2);
+        // Five complete Backspaces. Shift and the letter start the next batch.
+        assert_eq!(written.len(), 20 * std::mem::size_of::<input_event>());
+    }
+
+    #[test]
+    fn input_before_the_first_batch_prevents_deletion() {
+        let events = replacement_events(&LayoutMap::new(), 6, " ").unwrap();
+        let mut written = Vec::new();
+        let stop = || Err(PlatformError::Unavailable("input changed".into()));
+        assert!(send(&mut written, &events, Some(&stop)).is_err());
+        assert!(written.is_empty());
+    }
 
     #[test]
     fn preflight_rejects_an_untypable_suffix_before_deletion() {

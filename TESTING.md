@@ -19,6 +19,11 @@ for all seven packages and `SHA256SUMS` before making the draft public.
 Repeating a build preserves the published files. A later successful run can
 finish an interrupted draft owned by the workflow.
 
+Add the English highlights for a version to `releases/<version>.md` (for example
+[`releases/9.3.0.md`](releases/9.3.0.md)). The publisher appends versioned links
+to all downloads, the installation guide and macOS permission notes. If the file
+is missing, the release still ships with the download and installation details.
+
 Run `python3 tests/test_release.py` with Python 3.11+ to test publication offline.
 On macOS, `make macos-dmg MACOS_ARCH=arm64` builds an Apple Silicon image.
 Use `make macos-dmg` for Universal. The app has an ad hoc signature and no
@@ -40,7 +45,7 @@ make check-package PLATFORM=linux
 
 Для `make check-package` в Linux нужны установленные зависимости из поля Depends пакета, `fakeroot` и `desktop-file-utils`. Используйте обычную учётную запись без sudo. Скрипт проверяет контрольные суммы, состав пакетов, уведомления о лицензиях, отсутствие домашнего пути в исполняемых файлах, ярлык приложения и словари. Для проверки установки и удаления он создаёт отдельную базу dpkg и временное дерево файлов. Если нужно проверить обновление, передайте путь к предыдущей доверенной сборке в `KBD_TEST_PREVIOUS_DEB`. Эта проверка не меняет группы пользователя, права устройств или рабочий стол.
 
-Для проверки повторяемости распакуйте `dist/kbd53-9.2.1-source.tar.gz` в пустую папку. Выполните в ней `make package` с теми же параметрами `PLATFORM`, `LINUX_GLIBC` и `MACOS_ARCH` и сравните `dist/SHA256SUMS` с исходным файлом. Используйте одинаковые версии компилятора, системных библиотек и упаковщиков. Для разных копий Git задайте одно значение `SOURCE_DATE_EPOCH`. Чтобы проверить сборку без сети, повторите `make package-offline` в том же дереве. Для готового внешнего кеша архивов словарей есть `scripts/package-linux.sh --cache КАТАЛОГ` после `make release`.
+Для проверки повторяемости распакуйте `dist/kbd53-9.3.0-source.tar.gz` в пустую папку. Выполните в ней `make package` с теми же параметрами `PLATFORM`, `LINUX_GLIBC` и `MACOS_ARCH` и сравните `dist/SHA256SUMS` с исходным файлом. Используйте одинаковые версии компилятора, системных библиотек и упаковщиков. Для разных копий Git задайте одно значение `SOURCE_DATE_EPOCH`. Чтобы проверить сборку без сети, повторите `make package-offline` в том же дереве. Для готового внешнего кеша архивов словарей есть `scripts/package-linux.sh --cache КАТАЛОГ` после `make release`.
 
 ### Что дал cargo-mutants
 
@@ -65,6 +70,13 @@ make check-package PLATFORM=linux
 Службу и настройки проверяли отдельно. В первом прогоне 12 изменений прошли незамеченными. В тесты добавлены команды через Unix-сокет, проверка доступности действий в меню и отмена последнего шага в очереди на трёх раскладках. В итоговом прогоне на изменённых строках обнаружены все 66 собравшихся вариантов, ещё 5 не скомпилировались.
 
 Для macOS инструмент выявил три незамеченных изменения в обработке Shift. Если устройство сообщает только общий флаг, при повторном нажатии нужно различать нажатие и отпускание той же клавиши. Добавленный тест проверяет обе стороны клавиатуры и немедленное повторное нажатие. Эти тесты выполняются и в Linux.
+
+Mutation testing for selected text revealed gaps around interrupted touchpad
+taps, focus changes during Caps Lock, the zero-Backspace guard and selection
+offsets far into a document. The targeted Linux run for changes in `rules.rs`,
+`pipeline.rs`, `pipeline/edit.rs` and macOS `desktop.rs` caught 85 of 91 mutations.
+Four failed to compile. Two survived in the native macOS observer, which Linux
+test binaries exclude. The focus guard and UTF-16 range checks run on both systems.
 
 ```sh
 make mutants
@@ -124,7 +136,7 @@ done
 
 ```sh
 mkdir -p target/verification/dict-test
-dpkg-deb -x dist/kbd53_9.2.1_amd64.deb target/verification/dict-test
+dpkg-deb -x dist/kbd53_9.3.0_amd64.deb target/verification/dict-test
 KBD53_TEST_DICTS="$PWD/target/verification/dict-test/usr/share/kbd53/dicts" \
   cargo test --locked -p kbd53-app --test real_words -- --nocapture
 ```
@@ -145,12 +157,34 @@ KBD53_TEST_DICTS="$PWD/target/verification/dict-test/usr/share/kbd53/dicts" \
 ```sh
 KBD_TEST_BROWSER=/path/to/chromium scripts/test-desktop.sh wayland
 KBD_TEST_BROWSER=/path/to/chromium scripts/test-desktop.sh wayland-ibus
+KBD_TEST_BROWSER=/path/to/chromium scripts/test-desktop.sh wayland-x11
 scripts/test-desktop.sh x11
-KBD_TEST_PACKAGE="$PWD/dist/kbd53-9.2.1-linux-x86_64.tar.gz" \
+KBD_TEST_PACKAGE="$PWD/dist/kbd53-9.3.0-linux-x86_64.tar.gz" \
   KBD_TEST_BROWSER=/path/to/chromium scripts/test-desktop.sh wayland
 ```
 
-`wayland-ibus` starts a private IBus daemon before GNOME Shell and leaves the kbd53 extension disabled. It requires `ibus` and `ibus-daemon`. The test uses the same two XKB sources as the extension test. In Chromium it checks the actual text and layout after one or two Caps Lock taps, repeated double Shift, automatic correction, Tab, Shift+Tab and Enter. Returning to a previous field must leave its text unchanged. The X11 suite also changes focus without typing, waits beyond the phrase timeout, and switches documents inside one GTK text view.
+`wayland-ibus` lets the private GNOME Shell start IBus and Xwayland with the
+kbd53 extension disabled. It requires `ibus`, `ibus-daemon` and `Xwayland`.
+The regular `wayland` session runs with the extension and no X server. Both
+check the two XKB sources in native Wayland Chromium, including Caps Lock,
+double Shift, automatic correction, Tab, Shift+Tab and Enter.
+The IBus suite also checks GTK 4 in both selection directions. Its private
+GTK process uses AT-SPI for versions that return an empty reverse selection.
+`wayland-x11` runs Chromium through Xwayland with the extension enabled.
+Install `at-spi2-core` for the GTK desktop fixtures. Their accessibility bus
+starts inside the test session. The X11 suite uses GTK 3 with Python bindings
+and the Wayland suite uses GTK 4.
+
+The selection tests replace a word in the middle of a sentence using the
+keyboard, a double-click and a drag. They check the surrounding text, case,
+the number of injected keys, the active layout, cycling, undo and stale
+selections after a click or navigation. The GNOME test also verifies that
+another session client cannot request the selection. X11 uses a prefilled
+GTK field, checks that CLIPBOARD is intact and rejects stale PRIMARY, hidden
+and oversized selections. A separate GTK process stops responding during a
+read-only selection to test the AT-SPI timeout. Other tests change focus
+without typing, wait beyond the phrase timeout and switch documents inside
+one GTK text view.
 
 По умолчанию выбирается `.deb` для версии из Cargo.toml. В его сеансе файлы видны под `/usr`, включая системное расширение GNOME. Архив виден под `/opt/kbd53`, и расширение устанавливается в одноразовый профиль. Проверяются обновление пути автозапуска, переход на системную копию и отключение расширения. Можно выбрать любой из этих двух пакетов и для X11.
 

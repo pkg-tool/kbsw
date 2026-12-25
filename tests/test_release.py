@@ -18,7 +18,11 @@ class ReleaseTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.directory = Path(tmp.name)
+        self.directory = Path(tmp.name) / "dist"
+        self.directory.mkdir()
+        self.notes = Path(tmp.name) / "releases"
+        self.notes.mkdir()
+        self.enterContext(patch.object(publish, "NOTES_DIR", self.notes))
         self.names = {
             "kbd53_1.2.3_amd64.deb", "kbd53-1.2.3-source.tar.gz", "kbd53-1.2.3-linux-x86_64.tar.gz",
             "kbd53-1.2.3-macos-arm64.dmg", "kbd53-1.2.3-macos-arm64.zip",
@@ -31,6 +35,7 @@ class ReleaseTest(unittest.TestCase):
         self.release = None
         self.writes = []
         self.corrupt = False
+        self.edit_notes = False
         self.advance = False
         self.enterContext(patch.dict(os.environ, GH_TOKEN="test"))
         self.enterContext(patch.object(publish, "urlopen", self.request))
@@ -51,6 +56,8 @@ class ReleaseTest(unittest.TestCase):
             digest = "wrong" if self.corrupt else hashlib.sha256(req.data).hexdigest()
             result = dict(name=name, state="uploaded", digest="sha256:" + digest)
             self.release["assets"].append(result)
+            if self.edit_notes:
+                self.release["body"] = "Edited during upload\n" + publish.MARKER
             if self.advance:
                 self.head = "newer"
         else:
@@ -103,6 +110,32 @@ class ReleaseTest(unittest.TestCase):
         self.release = self.draft(draft=False, target_commitish="older")
         self.run_release()
         self.assertEqual(self.writes, [])
+
+    def test_publishes_only_the_matching_notes_and_all_download_links(self):
+        highlights = "## Selected text\n\n`ghbdtn` → `привет`"
+        (self.notes / "1.2.3.md").write_text(highlights + "\n", encoding="utf-8")
+        (self.notes / "1.2.2.md").write_text("Earlier release", encoding="utf-8")
+        self.run_release()
+        body = self.release["body"]
+        self.assertTrue(body.startswith(highlights + "\n\n## Downloads"))
+        self.assertNotIn("Earlier release", body)
+        self.assertIn("https://github.com/pkg-tool/kbsw/blob/v1.2.3/README.md", body)
+        for name in self.names | {"SHA256SUMS"}:
+            self.assertIn(f"](https://github.com/pkg-tool/kbsw/releases/download/v1.2.3/{name})", body)
+        self.assertFalse(self.release["draft"])
+
+    def test_missing_notes_still_publish_downloads(self):
+        (self.notes / "1.2.2.md").write_text("Earlier release", encoding="utf-8")
+        self.run_release()
+        self.assertTrue(self.release["body"].startswith("## Downloads"))
+        self.assertNotIn("Earlier release", self.release["body"])
+        self.assertFalse(self.release["draft"])
+
+    def test_changed_notes_prevent_publication(self):
+        self.edit_notes = True
+        with self.assertRaisesRegex(ValueError, "Release draft"):
+            self.run_release()
+        self.assertTrue(self.release["draft"])
 
     def test_resume_own_partial_draft(self):
         name = "kbd53-1.2.3-macos-arm64.dmg"

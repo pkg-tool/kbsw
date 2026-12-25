@@ -12,6 +12,34 @@ from urllib.request import Request, urlopen
 
 REPO = "pkg-tool/kbsw"
 MARKER = "<!-- kbsw automated release -->"
+NOTES_DIR = Path(__file__).resolve().parents[1] / "releases"
+
+
+def release_notes(version):
+    try:
+        highlights = (NOTES_DIR / f"{version}.md").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        highlights = ""
+
+    repo = f"https://github.com/{REPO}"
+    download = f"{repo}/releases/download/v{version}"
+    archive = f"{download}/kbd53-{version}"
+    downloads = f"""## Downloads
+
+| Platform | Installer or disk image | Archive |
+| --- | --- | --- |
+| Ubuntu 24.04+ (x86-64) | [Debian package]({download}/kbd53_{version}_amd64.deb) | [Portable tar.gz]({archive}-linux-x86_64.tar.gz) |
+| Mac with Apple Silicon (M series) | [Apple Silicon DMG]({archive}-macos-arm64.dmg) | [Apple Silicon ZIP]({archive}-macos-arm64.zip) |
+| Mac with Intel or Apple Silicon | [Universal DMG]({archive}-macos-universal.dmg) | [Universal ZIP]({archive}-macos-universal.zip) |
+
+[Installation guide]({repo}/blob/v{version}/README.md) · [Source archive]({archive}-source.tar.gz) · [SHA-256 checksums]({download}/SHA256SUMS)
+
+**Ubuntu** — Install with `sudo apt install ./kbd53_{version}_amd64.deb`. For first-time setup, run `kbd53 configure` as your regular user to set up keyboard access and enable the extension on GNOME. Then open kbd53 from the application menu.
+
+**macOS 12+ (experimental)** — Open the DMG and drag kbd53 to Applications. The app needs Input Monitoring and Accessibility permissions. It has an ad hoc signature and no Apple notarization. Gatekeeper may block it.
+
+{MARKER}"""
+    return f"{highlights}\n\n{downloads}" if highlights else downloads
 
 
 def api(endpoint, method="GET", *, upload=None, **fields):
@@ -108,19 +136,7 @@ def publish(directory, version, commit):
             raise ValueError(f"{tag} already points to a different commit")
 
     digests = packages(directory, version)
-    notes = f"""Choose the package for your computer.
-
-- **Mac with Apple Silicon (M series)** — open the `arm64.dmg` and drag kbd53 to Applications.
-- **Intel Mac** — use the `universal.dmg`. It also runs on Apple Silicon. Both builds have ZIP alternatives.
-- **Ubuntu 24.04+ x86-64** — install `kbd53_{version}_amd64.deb`. A portable Linux archive is also available.
-
-The experimental macOS 12+ app is ad hoc signed and has no Apple notarization. Gatekeeper may block it.
-The app needs Input Monitoring and Accessibility permissions for keyboard correction.
-
-See the [installation guide](https://github.com/{REPO}/blob/{tag}/README.md) for setup and permissions.
-`SHA256SUMS` covers the seven packages below.
-
-{MARKER}"""
+    notes = release_notes(version)
     fields = dict(tag_name=tag, target_commitish=commit, name=f"kbd53 {version}", body=notes)
     if release:
         if any(asset["name"] not in digests for asset in release["assets"]):
@@ -137,7 +153,8 @@ See the [installation guide](https://github.com/{REPO}/blob/{tag}/README.md) for
     draft = api(endpoint)
     check_draft(draft, tag)
     uploaded = {a["name"]: a.get("digest") for a in draft["assets"] if a["state"] == "uploaded"}
-    if (draft["target_commitish"] != commit or len(draft["assets"]) != len(digests)
+    if (draft["target_commitish"] != commit or draft["body"].splitlines() != notes.splitlines()
+            or len(draft["assets"]) != len(digests)
             or uploaded != {name: f"sha256:{digest}" for name, digest in digests.items()}):
         raise ValueError("Release draft or GitHub asset checksums do not match the tested build")
     if not current(commit):

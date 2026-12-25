@@ -1,4 +1,5 @@
-// The bridge exposes only layout and focus metadata. It never sees keystrokes.
+// The daemon can also request the current selection on a manual shortcut.
+// Neither surrounding text nor keystrokes are sent over the bus.
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
@@ -23,6 +24,15 @@ const iface = `<node>
     <method name="OnPanel">
       <arg type="b" direction="out" name="inside"/>
     </method>
+    <method name="Selection">
+      <arg type="t" direction="in" name="window"/>
+      <arg type="t" direction="in" name="startUs"/>
+      <arg type="t" direction="in" name="endUs"/>
+      <arg type="b" direction="in" name="pointer"/>
+      <arg type="b" direction="out" name="x11"/>
+      <arg type="t" direction="out" name="token"/>
+      <arg type="s" direction="out" name="text"/>
+    </method>
     <method name="Activate">
       <arg type="s" direction="in" name="source"/>
       <arg type="t" direction="in" name="window"/>
@@ -34,6 +44,16 @@ const iface = `<node>
 export default class Kbd53 extends Extension {
     enable() {
         this._manager = Keyboard.getInputSourceManager();
+        this._inputTime = 0;
+        this._inputChanged = Main.inputMethod.connect('surrounding-text-set', () => {
+            this._inputTime = GLib.get_monotonic_time();
+        });
+        this._primaryTime = 0;
+        this._selection = global.display.get_selection();
+        this._ownerChanged = this._selection.connect('owner-changed', (_selection, type, owner) => {
+            if (type === Meta.SelectionType.SELECTION_PRIMARY)
+                this._primaryTime = owner ? GLib.get_monotonic_time() : 0;
+        });
         // A trip to another window and back can leave the same window ID.
         // Give each focus interval its own token, even between key events.
         this._focusToken = GLib.get_monotonic_time();
@@ -98,7 +118,12 @@ export default class Kbd53 extends Extension {
         this._render('');
         const daemon = 'org.kbd53.Daemon';
         this._watch = Gio.bus_watch_name(Gio.BusType.SESSION, daemon, Gio.BusNameWatcherFlags.NONE,
-            () => this._refresh(), () => {
+            (_bus, _name, owner) => {
+                this._watchDaemon(owner);
+                this._refresh();
+            }, () => {
+                this._watchedOwner = null;
+                this._daemonOwner = null;
                 this._generation++;
                 if (this._button)
                     this._render('');
@@ -109,7 +134,12 @@ export default class Kbd53 extends Extension {
     }
 
     disable() {
+        Main.inputMethod.disconnect(this._inputChanged);
+        this._selection.disconnect(this._ownerChanged);
+        this._selection = null;
         global.display.disconnect(this._focusChanged);
+        this._watchedOwner = null;
+        this._daemonOwner = null;
         this._inputFocus = null;
         Gio.bus_unwatch_name(this._watch);
         Gio.DBus.session.signal_unsubscribe(this._subscription);
@@ -127,6 +157,26 @@ export default class Kbd53 extends Extension {
 
     _executable(name) {
         return GLib.build_filenamev([this._bin, name]);
+    }
+
+    _watchDaemon(owner) {
+        // A different session client can claim the name while kbd53 is
+        // stopped. Only the installed daemon may request a selection.
+        this._watchedOwner = owner;
+        this._daemonOwner = null;
+        Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
+            'org.freedesktop.DBus', 'GetConnectionUnixProcessID',
+            new GLib.Variant('(s)', [owner]), GLib.VariantType.new('(u)'),
+            Gio.DBusCallFlags.NONE, 1000, null, (bus, result) => {
+                try {
+                    const [pid] = bus.call_finish(result).deepUnpack();
+                    if (owner === this._watchedOwner &&
+                        GLib.file_read_link(`/proc/${pid}/exe`) === this._executable('kbd53d'))
+                        this._daemonOwner = owner;
+                } catch {
+                    // The owner may have disconnected during the lookup.
+                }
+            });
     }
 
     _open(name) {
@@ -309,6 +359,89 @@ export default class Kbd53 extends Extension {
             }
         }
         return [ready ? source.id : '', window ? this._focusToken : 0, app, allowed];
+    }
+
+    SelectionAsync([expectedWindow, startUs, endUs, pointer], invocation) {
+        const reject = () => invocation.return_dbus_error(
+            'org.gnome.Shell.Extensions.Kbd53.Unavailable', 'Selection unavailable');
+        const reply = (token, text, x11 = false) =>
+            invocation.return_value(new GLib.Variant('(bts)', [x11, token, text]));
+        if (!this._daemonOwner || invocation.get_sender() !== this._daemonOwner || this._paused)
+            return reject();
+        const [source, window, , allowed] = this.Context();
+        if (!allowed || !source || !window || window !== expectedWindow)
+            return reject();
+        const backend = global.stage.context?.get_backend() ?? Clutter.get_default_backend();
+        if (backend.get_default_seat().get_keymap().get_caps_lock_state())
+            return reject();
+        if (global.display.focus_window.get_client_type() === Meta.WindowClientType.X11)
+            return reply(0, '', true);
+        const input = Main.inputMethod;
+        if (!input.currentFocus)
+            return reply(0, '');
+        const recent = (stamp, start = startUs) =>
+            stamp && stamp >= start - 5000 && stamp <= endUs + 250000;
+        const fromInput = (primaryToken = 0) => {
+            // The input method can keep an earlier, shorter range when
+            // Select All extends a selection without changing its owner.
+            if (!recent(this._inputTime, pointer ? startUs : endUs))
+                return reply(primaryToken, '');
+            const [text, cursor, anchor] = input.getSurroundingText();
+            if (cursor === anchor)
+                return reply(primaryToken, '');
+            const start = Math.min(cursor, anchor);
+            const end = Math.max(cursor, anchor);
+            if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 ||
+                end - start > 256 || typeof text !== 'string')
+                return reject();
+            // Clutter offsets count Unicode code points, JS indexes UTF-16.
+            const chars = Array.from(text);
+            if (end > chars.length)
+                return reject();
+            return reply(2 * start, chars.slice(start, end).join(''));
+        };
+
+        // GTK can keep a previous nonempty IM range after Select All or
+        // double-click. Prefer the offer published by this gesture. Reverse
+        // selections in some GTK versions have an empty PRIMARY instead.
+        const stamp = this._primaryTime;
+        if (!recent(stamp))
+            return fromInput();
+        const type = Meta.SelectionType.SELECTION_PRIMARY;
+        const mime = this._selection.get_mimetypes(type)?.find(t =>
+            t.toLowerCase().replace(/\s/g, '') === 'text/plain;charset=utf-8' || t === 'UTF8_STRING');
+        if (!mime)
+            return fromInput();
+        const stream = Gio.MemoryOutputStream.new_resizable();
+        const cancel = new Gio.Cancellable();
+        const timeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            cancel.cancel();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._selection.transfer_async(type, mime, 1025, stream, cancel, (selection, res) => {
+            if (!cancel.is_cancelled())
+                GLib.Source.remove(timeout);
+            try {
+                if (!selection.transfer_finish(res) || !this._selection ||
+                    this._primaryTime !== stamp || invocation.get_sender() !== this._daemonOwner)
+                    return reject();
+                const [, current, , safe] = this.Context();
+                if (!safe || !input.currentFocus || current !== window || stream.get_data_size() > 1024)
+                    return reject();
+                stream.close(null);
+                // A fresh empty offer with no IM range permits the daemon
+                // to check GTK's active editable range via AT-SPI.
+                if (!stream.get_data_size())
+                    return fromInput(2 * stamp + 1);
+                const bytes = stream.steal_as_bytes().get_data();
+                const text = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
+                if (text.includes('\0') || Array.from(text).length > 256)
+                    return reject();
+                return reply(2 * stamp + 1, text);
+            } catch {
+                return reject();
+            }
+        });
     }
 
     Activate(id, expectedWindow) {

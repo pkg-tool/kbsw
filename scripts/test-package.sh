@@ -44,6 +44,9 @@ cmp bin/kbd53-ui/src/menu.m "$src/bin/kbd53-ui/src/menu.m"
 cmp crates/kbd53-macos/src/desktop.m "$src/crates/kbd53-macos/src/desktop.m"
 cmp "$src/Cargo.lock" Cargo.lock
 cmp "$src/.github/workflows/release.yml" .github/workflows/release.yml
+if [[ -f releases/$version.md ]]; then
+    cmp "$src/releases/$version.md" "releases/$version.md"
+fi
 for path in .git .claude .codex .agents .aws .ssh .env .omx KBDSwitcher.c target dist; do
     test ! -e "$src/$path"
 done

@@ -37,9 +37,10 @@ def start_daemon(*args):
 
 
 class Keyboard:
-    def __init__(self, keys, iterate=lambda: None):
+    def __init__(self, keys, iterate=lambda: None, interval=0.004):
         self.keys = keys
         self.iterate = iterate
+        self.interval = interval
         self.injected = 0
         self.keyboard = os.open("/dev/input/event0", os.O_RDWR | os.O_NONBLOCK)
         self.output = os.open("/dev/uinput", os.O_RDWR | os.O_NONBLOCK)
@@ -53,7 +54,7 @@ class Keyboard:
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             self.iterate()
-            timeout = min(0.004, max(0, until - time.monotonic()))
+            timeout = min(self.interval, max(0, until - time.monotonic()))
             if select.select([self.output], [], [], timeout)[0]:
                 data = os.read(self.output, 65536)
                 transitions = [(c, v) for _, _, kind, c, v in EVENT.iter_unpack(data) if kind == 1]

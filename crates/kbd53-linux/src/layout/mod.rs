@@ -1,9 +1,38 @@
 //! Select the native desktop integration at startup.
 
+mod atspi;
 pub mod gnome;
+pub(super) mod primary;
 mod x11;
 
-use kbd53_platform::{ActiveAppObserver, LayoutController, PlatformError};
+use kbd53_platform::{ActiveAppObserver, AppId, LayoutController, PlatformError};
+
+// Selecting terminal output does not make it an editable range. Typing
+// there can run shortcuts or append unrelated text at a shell prompt.
+fn terminal(app: &AppId) -> bool {
+    let name = app.0.rsplit('.').next().unwrap_or_default();
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "terminal"
+            | "console"
+            | "kgx"
+            | "ptyxis"
+            | "gnome-terminal"
+            | "gnome-terminal-server"
+            | "xfce4-terminal"
+            | "mate-terminal"
+            | "konsole"
+            | "xterm"
+            | "uxterm"
+            | "kitty"
+            | "alacritty"
+            | "wezterm"
+            | "ghostty"
+            | "tilix"
+            | "terminator"
+            | "urxvt"
+    )
+}
 
 pub struct Desktop {
     pub layout: Box<dyn LayoutController>,

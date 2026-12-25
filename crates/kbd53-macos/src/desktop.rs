@@ -4,11 +4,58 @@
 use std::ffi::CStr;
 
 use kbd53_core::{Layout, LayoutId, LayoutMap};
+use kbd53_platform::window::{Focus, Selection, MAX_SELECTION_CHARS};
+use kbd53_platform::PlatformError;
 
 use crate::keys::{is_typing_code, physical_code};
 
 #[cfg(target_os = "macos")]
 pub use native::connect;
+
+// AX indexes NSString in UTF-16 units. One Unicode scalar can occupy two.
+const MAX_SELECTION_UNITS: usize = 2 * MAX_SELECTION_CHARS;
+
+fn selection_error() -> PlatformError {
+    PlatformError::Unavailable("Не удалось подтвердить выделение в текущем поле".into())
+}
+
+// Keep the focus check ahead of the AX call. A protected field must never
+// be queried, even if the caller only wants to know whether a range exists.
+fn read_selection(
+    focus: &Focus,
+    read: impl FnOnce(u64, &mut [u16], &mut u64) -> isize,
+) -> Result<Option<Selection>, PlatformError> {
+    if focus.restricted || focus.token == 0 {
+        return Err(selection_error());
+    }
+    let mut buffer = [0; MAX_SELECTION_UNITS];
+    let mut location = 0;
+    let length = read(focus.token, &mut buffer, &mut location);
+    decode_selection(&buffer, length, location)
+}
+
+fn decode_selection(
+    buffer: &[u16; MAX_SELECTION_UNITS],
+    length: isize,
+    location: u64,
+) -> Result<Option<Selection>, PlatformError> {
+    if length == 0 {
+        return Ok(None);
+    }
+    let length = usize::try_from(length).map_err(|_| selection_error())?;
+    let units = buffer.get(..length).ok_or_else(selection_error)?;
+    let text = String::from_utf16(units).map_err(|_| selection_error())?;
+    if text.chars().count() > MAX_SELECTION_CHARS || text.chars().any(char::is_control) {
+        return Err(selection_error());
+    }
+    // Distinguish repeated text at different positions without truncating
+    // long document offsets. The observer separately checks field identity.
+    let token = location
+        .checked_mul(MAX_SELECTION_UNITS as u64 + 1)
+        .and_then(|base| base.checked_add(length as u64))
+        .ok_or_else(selection_error)?;
+    Ok(Some(Selection { text, token }))
+}
 
 // Matches SourceMap in desktop.m. Each key has a plain and shifted level.
 #[repr(C)]
@@ -79,12 +126,12 @@ mod native {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
 
-    use kbd53_platform::window::Focus;
+    use kbd53_platform::window::{Focus, Selection};
     use kbd53_platform::{
         ActiveAppObserver, AppId, InputInjector, LayoutController, PlatformError,
     };
 
-    use super::{string, Layout, LayoutId, SourceMap};
+    use super::{read_selection, string, Layout, LayoutId, SourceMap};
 
     unsafe extern "C" {
         fn kbd53_desktop_open(count: *mut usize) -> *mut c_void;
@@ -98,6 +145,13 @@ mod native {
             size: usize,
             source: *mut isize,
         ) -> u64;
+        fn kbd53_desktop_selection(
+            handle: *mut c_void,
+            expected: u64,
+            buffer: *mut u16,
+            capacity: usize,
+            location: *mut u64,
+        ) -> isize;
     }
 
     struct Desktop {
@@ -197,6 +251,24 @@ mod native {
             Ok((focus, source.map(|l| l.display_name.clone())))
         }
 
+        fn selection(
+            &mut self,
+            focus: &Focus,
+            _gesture: kbd53_platform::window::SelectionGesture,
+        ) -> Result<Option<Selection>, PlatformError> {
+            // SAFETY: The handle and writable outputs outlive the synchronous
+            // AX call. The capacity and returned length count UTF-16 units.
+            read_selection(focus, |token, buffer, location| unsafe {
+                kbd53_desktop_selection(
+                    self.desktop.handle.as_ptr(),
+                    token,
+                    buffer.as_mut_ptr(),
+                    buffer.len(),
+                    location,
+                )
+            })
+        }
+
         fn has_panel(&self) -> bool {
             true
         }
@@ -246,6 +318,72 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_only_the_verified_field_and_keep_its_range() {
+        let mut focus = Focus::default();
+        let forbidden = |_: u64, _: &mut [u16], _: &mut u64| -> isize {
+            panic!("must not query Accessibility")
+        };
+        assert!(read_selection(&focus, forbidden).is_err());
+        focus.token = 7;
+        focus.restricted = true;
+        assert!(read_selection(&focus, forbidden).is_err());
+        focus.restricted = false;
+        let selection = read_selection(&focus, |token, buffer, location| {
+            assert_eq!(token, 7);
+            assert_eq!(buffer.len(), MAX_SELECTION_UNITS);
+            *location = 4096;
+            buffer[0] = 'я' as u16;
+            1
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(selection.text, "я");
+        assert_eq!(selection.token, 4096 * (MAX_SELECTION_UNITS as u64 + 1) + 1);
+        assert!(read_selection(&focus, |_, _, _| -1).is_err());
+    }
+
+    #[test]
+    fn selection_identity_covers_the_exact_utf16_range() {
+        let mut buffer = [0; MAX_SELECTION_UNITS];
+        buffer[..3].copy_from_slice(&[0x0444, 0xd83d, 0xde00]);
+        let selected = decode_selection(&buffer, 3, 0).unwrap().unwrap();
+        assert_eq!(selected.text, "ф😀");
+        assert_ne!(
+            selected.token,
+            decode_selection(&buffer, 1, 0).unwrap().unwrap().token
+        );
+        assert_ne!(
+            selected.token,
+            decode_selection(&buffer, 3, 1).unwrap().unwrap().token
+        );
+        assert!(decode_selection(&buffer, 0, 0).unwrap().is_none());
+        assert!(decode_selection(&buffer, -1, 0).is_err());
+        assert!(decode_selection(&buffer, 2, 0).is_err()); // split surrogate
+        assert!(decode_selection(&buffer, 4, 0).is_err()); // embedded NUL
+        assert!(decode_selection(&buffer, 3, u64::MAX).is_err());
+        for control in [b'\n', b'\r', b'\t'] {
+            buffer[3] = u16::from(control);
+            assert!(decode_selection(&buffer, 4, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn selection_limit_counts_scalars_and_rejects_truncation() {
+        let mut buffer = [0; MAX_SELECTION_UNITS];
+        for pair in buffer.chunks_exact_mut(2) {
+            pair.copy_from_slice(&[0xd83d, 0xde00]);
+        }
+        let length = buffer.len() as isize;
+        let selected = decode_selection(&buffer, length, 0).unwrap().unwrap();
+        assert_eq!(selected.text.chars().count(), MAX_SELECTION_CHARS);
+        let next = decode_selection(&buffer, 2, 1).unwrap().unwrap();
+        assert_eq!(next.token - selected.token, 3);
+        assert!(decode_selection(&buffer, length + 1, 0).is_err());
+        buffer.fill(0x0444);
+        assert!(decode_selection(&buffer, MAX_SELECTION_CHARS as isize + 1, 0).is_err());
+    }
 
     #[test]
     fn ghbdtn_round_trip_preserves_quartz_keys_and_case() {

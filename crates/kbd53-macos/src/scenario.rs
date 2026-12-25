@@ -9,7 +9,7 @@ use kbd53_app::{ipc, run, Dependencies};
 use kbd53_config::{Config, Hotkey};
 use kbd53_core::{EventKind, Layout, LayoutId, LayoutMap, RawKeyEvent};
 use kbd53_platform::mock::{InjectorCall::*, MockInjector, MockLayoutController};
-use kbd53_platform::window::Focus;
+use kbd53_platform::window::{Focus, Selection, SelectionGesture};
 use kbd53_platform::{
     ActiveAppObserver, InputInjector, InputSource, LayoutController, PlatformError,
 };
@@ -35,6 +35,7 @@ struct Desktop {
     restricted: Arc<AtomicBool>,
     shortcut: Arc<AtomicU32>,
     composing: Arc<AtomicBool>,
+    selected: Arc<AtomicBool>,
 }
 
 impl ActiveAppObserver for Desktop {
@@ -47,6 +48,18 @@ impl ActiveAppObserver for Desktop {
 
     fn controls_changed(&mut self, key: Option<u32>) {
         self.shortcut.store(key.unwrap_or(0), SeqCst);
+    }
+
+    fn selection(
+        &mut self,
+        _: &Focus,
+        _: SelectionGesture,
+    ) -> Result<Option<Selection>, PlatformError> {
+        assert!(self.selected.load(SeqCst) && !self.restricted.load(SeqCst));
+        Ok(Some(Selection {
+            text: "Ghbdtn".into(),
+            token: 7,
+        }))
     }
 }
 
@@ -137,7 +150,9 @@ fn quartz_gestures_cycle_undo_and_respect_pause_and_secure_focus() {
             };
             for kind in [EventKind::Press, EventKind::Release] {
                 let phase = (modifier == 0).then_some(kind);
-                let flags = if kind == EventKind::Press {
+                let flags = if mac == 0x7b {
+                    0x20002 // Left arrow with Shift held
+                } else if kind == EventKind::Press {
                     modifier
                 } else {
                     0
@@ -223,6 +238,16 @@ fn quartz_gestures_cycle_undo_and_respect_pause_and_secure_focus() {
     assert_eq!(edits(), [Backspace(7), Text("ghbdtn ".into())]);
     tap(&[F15]);
     assert_eq!(edits(), [Backspace(7), Text("привет ".into())]);
+    // Replace a highlighted English word while the Russian source is
+    // already active. The original input history must never be erased.
+    desktop.selected.store(true, SeqCst);
+    tap(&[0x7b; 6]);
+    assert!(edits().is_empty());
+    tap(&[F15]);
+    assert_eq!(edits(), [Text("Привет".into())]);
+    desktop.selected.store(false, SeqCst);
+    tap(&[F15]);
+    assert_eq!(edits(), [Backspace(6), Text("Ghbdtn".into())]);
     assert_eq!(ipc::send(&socket, "QUIT").unwrap(), "OK bye");
     worker.join().unwrap();
     assert_eq!(desktop.shortcut.load(SeqCst), 0);

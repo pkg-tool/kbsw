@@ -17,7 +17,7 @@ use kbd53_core::detector::{Decision, Detector};
 use kbd53_core::layout::{KeyRoles, Layout, LayoutId};
 use kbd53_core::rules::Dictionaries;
 use kbd53_core::{EventKind, KeyEvent, ModState, RawKeyEvent, ReplacementUnit, Word};
-use kbd53_platform::window::Focus;
+use kbd53_platform::window::{Focus, SelectionGesture};
 use kbd53_platform::{
     ActiveAppObserver, InputInjector, InputSource, LayoutController, PlatformError,
 };
@@ -38,6 +38,7 @@ const TOGGLE_SETTLE: Duration = Duration::from_millis(34);
 const PAUSE: u32 = 119;
 const F12: u32 = 88;
 const CAPS_LOCK: u32 = 58;
+const KEY_A: u32 = 30;
 const MAX_SENTENCE: usize = 256;
 const EDIT_DEADLINE: Duration = Duration::from_millis(750);
 
@@ -150,6 +151,8 @@ fn run_loop(
         layout_known: true,
         layout_toggle_keys: deps.layout_toggle_keys,
         last_word: None,
+        pointer_down: None,
+        selection_gesture: None,
         caps_interrupted: false,
         sentence_units: Vec::new(),
         sentence_last_event: None,
@@ -286,6 +289,10 @@ struct OrchState {
     layout_known: bool,
     layout_toggle_keys: Vec<u32>,
     last_word: Option<LastWord>,
+    // Linux PRIMARY can outlive a highlight. Retain the gesture time, never
+    // the selected text, until a manual shortcut asks for the current range.
+    pointer_down: Option<Instant>,
+    selection_gesture: Option<SelectionGesture>,
     // An ordinary Caps Lock tap temporarily makes the old case unreliable.
     // A second tap with no intervening input restores it.
     caps_interrupted: bool,
@@ -330,6 +337,8 @@ impl OrchState {
     fn clear_history(&mut self) {
         self.clear_sentence();
         self.last_word = None;
+        self.pointer_down = None;
+        self.selection_gesture = None;
         self.caps_interrupted = false;
         self.shift = None;
         self.pending = None;
@@ -417,7 +426,10 @@ impl OrchState {
     // Focus can leave and return without a physical key (window manager,
     // app dialogs or session lock). Drop the word as soon as we notice.
     fn check_idle_focus(&mut self) {
-        if !self.has_history() || !self.held.is_empty() || self.pending.is_some() {
+        if (!self.has_history() && self.selection_gesture.is_none())
+            || !self.held.is_empty()
+            || self.pending.is_some()
+        {
             return;
         }
         match self.window.focus() {
@@ -560,6 +572,66 @@ impl OrchState {
         }
     }
 
+    fn arm_selection(
+        &mut self,
+        start: Instant,
+        end: Instant,
+        key: Option<u32>,
+    ) -> Result<(), PlatformError> {
+        // GTK can keep one PRIMARY owner for Shift+arrow and a following
+        // Select All. Reversing direction can collapse the range instead.
+        let previous = self
+            .selection_gesture
+            .filter(|previous| key == Some(KEY_A) || (key.is_some() && previous.key == key));
+        self.invalidate_context();
+        if !self.paused {
+            let focus = self.window.focus()?;
+            let changed = self.observe_focus(focus);
+            if !self.blocked() {
+                let start = previous.filter(|_| !changed).map_or(start, |g| g.start);
+                self.selection_gesture = Some(SelectionGesture { start, end, key });
+            }
+        }
+        Ok(())
+    }
+
+    fn on_pointer(&mut self, raw: RawKeyEvent) -> Result<(), PlatformError> {
+        self.pending = None;
+        if raw.kind == EventKind::Press {
+            if raw.raw_code == RawKeyEvent::TOUCHPAD {
+                self.held.insert(raw.raw_code);
+                // A tap may collapse an existing highlight. A physical
+                // button on the same pad can still arm a new range on up.
+                self.selection_gesture = None;
+            } else {
+                self.buffer.reset();
+                if self.has_history() && self.window.on_panel() {
+                    self.pointer_down = None;
+                    return Ok(());
+                }
+                self.invalidate_context();
+            }
+            self.pointer_down = Some(raw.timestamp);
+        } else {
+            self.held.remove(&raw.raw_code);
+            if let Some(start) = self.pointer_down.take() {
+                // Pressing a button can focus a different application.
+                // Bind to the field at the end of the drag.
+                if !self.has_history() || !self.window.on_panel() {
+                    self.arm_selection(start, raw.timestamp, None)?;
+                }
+            } else if raw.raw_code == RawKeyEvent::TOUCHPAD
+                && self.has_history()
+                && !self.window.on_panel()
+            {
+                // A key interrupted a touch. The release may still move
+                // the caret, but no longer identifies a selection gesture.
+                self.invalidate_context();
+            }
+        }
+        Ok(())
+    }
+
     fn on_key(&mut self, raw: RawKeyEvent) -> Result<(), PlatformError> {
         self.statistics.events_seen += 1;
         self.track_shift(&raw);
@@ -568,19 +640,8 @@ impl OrchState {
             self.invalidate_context();
             return Ok(());
         }
-        if raw.raw_code == RawKeyEvent::TOUCHPAD && raw.kind == EventKind::Press {
-            self.held.insert(raw.raw_code);
-            self.pending = None;
-            return Ok(());
-        }
         if matches!(raw.raw_code, RawKeyEvent::POINTER | RawKeyEvent::TOUCHPAD) {
-            self.held.remove(&raw.raw_code);
-            self.pending = None;
-            self.buffer.reset();
-            if !self.has_history() || !self.window.on_panel() {
-                self.invalidate_context();
-            }
-            return Ok(());
+            return self.on_pointer(raw);
         }
         if raw.kind == EventKind::Release {
             self.held.remove(&raw.raw_code);
@@ -595,6 +656,7 @@ impl OrchState {
             }
             return Ok(());
         }
+        self.pointer_down = None;
         if self.wait_release {
             self.held.insert(raw.raw_code);
             if let Some(pending) = &mut self.pending {
@@ -609,7 +671,7 @@ impl OrchState {
         let toggle = self.layout_toggle_keys.contains(&raw.raw_code);
         if bare && (toggle || raw.raw_code == CAPS_LOCK) {
             self.pending = None;
-            if self.has_history() {
+            if self.has_history() || self.selection_gesture.is_some() {
                 let focus = self.window.focus()?;
                 self.observe_focus(focus);
             }
@@ -620,13 +682,28 @@ impl OrchState {
                 // Linux reports the physical key with CAPS_LOCK. Quartz
                 // holds the key in `held` until the lock itself is off.
                 if raw.modifiers.contains(ModState::CAPS_LOCK) {
-                    self.caps_interrupted = !self.caps_interrupted && self.has_history();
+                    self.caps_interrupted = !self.caps_interrupted
+                        && (self.has_history() || self.selection_gesture.is_some());
                 }
             }
             return Ok(());
         }
         if self.caps_interrupted {
             self.clear_history();
+        }
+        // Shift with navigation (also Ctrl/Option + Shift) or Select All.
+        // Tab can select a new field. Ctrl+D may create multiple cursors.
+        if matches!(raw.raw_code, 102..=109) && raw.modifiers.contains(ModState::SHIFT) {
+            return self.arm_selection(raw.timestamp, raw.timestamp, Some(raw.raw_code));
+        }
+        if raw.raw_code == KEY_A && matches!(raw.modifiers, ModState::CTRL | ModState::META) {
+            return self.arm_selection(raw.timestamp, raw.timestamp, Some(raw.raw_code));
+        }
+        // Ctrl or Command can start Select All on an existing range. The
+        // next command key will either extend it or invalidate the context.
+        if matches!(raw.raw_code, 29 | 97 | 125 | 126) && self.selection_gesture.is_some() {
+            self.pending = None;
+            return Ok(());
         }
         if raw.modifiers.has_command() || raw.raw_code == CAPS_LOCK {
             self.invalidate_context();
@@ -641,6 +718,7 @@ impl OrchState {
             return Ok(());
         }
         if !hotkey {
+            self.selection_gesture = None;
             self.defer_auto_edit();
         }
         self.refresh_context()?;

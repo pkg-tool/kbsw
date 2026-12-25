@@ -135,8 +135,8 @@ NSInteger kbd53_desktop_current(void *handle) {
 }
 
 // Work on another application's accessibility tree can time out. Run these
-// IPC calls on the service thread, never the main queue or event tap. We only
-// inspect object identities and subroles. Never request text or selection.
+// IPC calls on the service thread, never the main queue or event tap.
+// Routine focus checks only inspect object identities and subroles.
 static bool isElement(id value) {
     return value && CFGetTypeID((__bridge CFTypeRef)value) == AXUIElementGetTypeID();
 }
@@ -252,6 +252,84 @@ uint64_t kbd53_desktop_focus(void *handle, char *bundle, size_t size, NSInteger 
         *index = desktop.observedSource;
     });
     return token;
+}
+
+static bool unavailableAttribute(AXError error) {
+    return error == kAXErrorAttributeUnsupported || error == kAXErrorNoValue ||
+           error == kAXErrorNotImplemented;
+}
+
+// Only an explicit manual correction may reach this path. Check the range
+// before requesting any text. A multi-cursor edit would affect other ranges.
+static NSInteger selectionRange(AXUIElementRef field, size_t capacity, CFRange *range) {
+    CFTypeRef value = NULL;
+    AXError error = AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute, &value);
+    bool valid = value && CFGetTypeID(value) == AXValueGetTypeID() &&
+        AXValueGetValue((AXValueRef)value, kAXValueTypeCFRange, range);
+    if (value) CFRelease(value);
+    if (unavailableAttribute(error)) return 0;
+    if (error != kAXErrorSuccess || !valid || range->location < 0 ||
+        range->length < 0 || (size_t)range->length > capacity ||
+        range->location > NSIntegerMax - range->length)
+        return -1;
+
+    CFIndex count = 0;
+    error = AXUIElementGetAttributeValueCount(field, kAXSelectedTextRangesAttribute, &count);
+    if (error == kAXErrorSuccess) {
+        if (count < 0 || count > 1 || (!count && range->length)) return -1;
+    } else if (!unavailableAttribute(error)) {
+        return -1;
+    }
+    return range->length;
+}
+
+// Return the UTF-16 length, zero for absent/unsupported selections, and a
+// negative value if falling back to the previous word could be destructive.
+NSInteger kbd53_desktop_selection(void *handle, uint64_t expected, UniChar *buffer,
+                                  size_t capacity, uint64_t *location) {
+    @autoreleasepool {
+        __block id focused = nil;
+        __block bool valid = false;
+        FocusAction confirm = ^(Kbd53Desktop *desktop, uint64_t current, NSString *app) {
+            (void)app;
+            valid = expected && current == expected && desktop.observedSource >= 0 &&
+                    currentIndex(desktop) == desktop.observedSource;
+            if (valid && desktop.pid != getpid()) focused = desktop.field;
+        };
+        withFocus(handle, confirm);
+        if (!valid) return -1;
+        if (!focused) return 0; // No remote AX query against our own UI.
+
+        AXUIElementRef field = (__bridge AXUIElementRef)focused;
+        CFRange range;
+        NSInteger length = selectionRange(field, capacity, &range);
+        if (length < 0) return -1;
+        CFTypeRef text = NULL;
+        if (length) {
+            // Read-only documents can still expose a movable selection. Ask
+            // about editability without fetching the contents of AXValue.
+            Boolean writable = false;
+            if (AXUIElementIsAttributeSettable(field, kAXValueAttribute, &writable) != kAXErrorSuccess ||
+                !writable)
+                return -1;
+            // Range metadata can take multiple IPC round trips. Check secure
+            // input and the focused object again before requesting any text.
+            withFocus(handle, confirm);
+            if (!valid) return -1;
+            AXError error = AXUIElementCopyAttributeValue(field, kAXSelectedTextAttribute, &text);
+            CFRange after;
+            valid = error == kAXErrorSuccess && text && CFGetTypeID(text) == CFStringGetTypeID() &&
+                    CFStringGetLength(text) == length &&
+                    selectionRange(field, capacity, &after) == length && after.location == range.location;
+        }
+        if (valid) withFocus(handle, confirm);
+        if (valid && length) {
+            *location = (uint64_t)range.location;
+            CFStringGetCharacters(text, CFRangeMake(0, length), buffer);
+        }
+        if (text) CFRelease(text);
+        return valid ? length : -1;
+    }
 }
 
 bool kbd53_desktop_select(void *handle, size_t index, uint64_t expected) {

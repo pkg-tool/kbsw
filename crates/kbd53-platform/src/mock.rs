@@ -70,16 +70,18 @@ impl MockInjector {
 }
 
 impl InputInjector for MockInjector {
-    fn replace(&mut self, count: u32, text: &str) -> Result<(), PlatformError> {
-        self.log
-            .lock()
-            .expect("mock log poisoned")
-            .push(InjectorCall::Backspace(count));
-
-        self.log
-            .lock()
-            .expect("mock log poisoned")
-            .push(InjectorCall::Text(text.to_string()));
+    fn replace(
+        &mut self,
+        count: u32,
+        text: &str,
+        check_input: &dyn Fn() -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError> {
+        check_input()?;
+        let mut log = self.log.lock().expect("mock log poisoned");
+        if count > 0 {
+            log.push(InjectorCall::Backspace(count));
+        }
+        log.push(InjectorCall::Text(text.to_string()));
         Ok(())
     }
 

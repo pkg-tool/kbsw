@@ -3,6 +3,7 @@
 import ctypes as C
 import os
 from pathlib import Path
+import signal
 import subprocess
 import time
 
@@ -21,6 +22,8 @@ if not __debug__ or not (
 ):
     raise SystemExit("Run via scripts/test-desktop.sh in its isolated X11 namespace")
 
+# Only this isolated editor uses the accessibility bridge.
+os.environ.pop("NO_AT_BRIDGE", None)
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkX11", "3.0")
@@ -79,6 +82,8 @@ x11.XSetClassHint.argtypes = [C.c_void_p, C.c_ulong, C.POINTER(ClassHint)]
 x11.XSetInputFocus.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_ulong]
 x11.XkbGetState.argtypes = [C.c_void_p, C.c_uint, C.c_void_p]
 xtest.XTestFakeKeyEvent.argtypes = [C.c_void_p, C.c_uint, C.c_int, C.c_ulong]
+xtest.XTestFakeMotionEvent.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_ulong]
+xtest.XTestFakeButtonEvent.argtypes = [C.c_void_p, C.c_uint, C.c_int, C.c_ulong]
 
 US, RU = 0, 1
 PAUSE, CAPS, F12 = 119, 58, 88
@@ -93,7 +98,9 @@ def iterate():
 class Editors:
     def __init__(self, display):
         self.display = display
-        self.keyboard = Keyboard(self.keys, iterate)
+        # This process is also the GTK client. Keep its accessibility bus
+        # responsive while the driver waits for the virtual keyboard.
+        self.keyboard = Keyboard(self.keys, iterate, interval=0.001)
         self.shortcuts = []
         Gtk.Settings.get_default().set_property("gtk-entry-select-on-focus", False)
         self.windows = [self.editor(i) for i in range(3)]
@@ -298,6 +305,7 @@ def exercise(ui):
     ui.expect("F12 corrects", "привет", RU)
     keyboard.shift_tap(F12)
     ui.expect("Shift+F12 undoes", "ghbdtn", US)
+    selected_word(ui)
     assert not ui.shortcuts, f"Application also received shortcuts {ui.shortcuts}"
     print("PASS X11 correction and undo keys stay out of the editor")
     cmd("pause")
@@ -311,6 +319,157 @@ def exercise(ui):
     assert keyboard.injected > 0
 
 
+def selected_word(ui):
+    """Only PRIMARY selected by the focused editor may be replaced."""
+    keyboard = ui.keyboard
+    _, entry, _ = ui.windows[ui.active]
+    clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    clipboard.set_text("unrelated clipboard", -1)
+    ui.clear()
+    cmd("cycle", "on")
+    # The daemon never saw the original text being typed.
+    original = "left ghbdtn right"
+    corrected = "left привет right"
+    entry.set_text(original)
+    entry.set_position(5)
+    keyboard.stroke(LEFT_SHIFT, 1)
+    keyboard.type_keys([106] * 6)  # Shift+Right
+    keyboard.stroke(LEFT_SHIFT, 0)
+    keyboard.pump(0.06)
+    assert entry.get_selection_bounds() == (5, 11)
+    before = keyboard.injected
+    keyboard.tap(F12)
+    ui.expect("F12 replaces only a previously selected word", corrected, RU)
+    assert keyboard.injected - before == 12  # Six presses and releases, no Backspace.
+    keyboard.tap(F12)
+    ui.expect("F12 cycles the replacement at the same caret", original, US)
+    keyboard.shift_tap(F12)
+    ui.expect("Shift+F12 undoes the cycle inside a line", corrected, RU)
+    assert clipboard.wait_for_text() == "unrelated clipboard"
+    print("PASS correcting PRIMARY leaves CLIPBOARD intact")
+    cmd("cycle", "off")
+
+    ui.clear()
+    entry.set_text(original)
+    keyboard.pump(0.05)
+    # Double-click the middle of the rendered line. The selected word
+    # predates any daemon input, and cycling is disabled for this test.
+    left, top = entry.get_window().get_origin()[-2:]
+    x, y = entry.get_layout_offsets()
+    width, height = entry.get_layout().get_pixel_size()
+    xtest.XTestFakeMotionEvent(ui.display, -1, left + x + width // 2, top + y + height // 2, 0)
+    for pressed in (1, 0, 1, 0):
+        xtest.XTestFakeButtonEvent(ui.display, 1, pressed, 0)
+        x11.XSync(ui.display, False)
+        keyboard.event(272, pressed)  # BTN_LEFT
+        keyboard.pump(0.025)
+    assert entry.get_selection_bounds() == (5, 11)
+    keyboard.tap(F12)
+    ui.expect("F12 corrects the double-clicked word with cycling off", corrected, RU)
+    keyboard.shift_tap(F12)
+    ui.expect("Shift+F12 restores the original selection text", original, US)
+    assert clipboard.wait_for_text() == "unrelated clipboard"
+
+    ui.clear()
+    entry.set_text("keep this")
+    entry.set_position(0)
+    primary = Gtk.Clipboard.get(Gdk.SELECTION_PRIMARY)
+    primary.set_text("ghbdtn", -1)
+    keyboard.pump(0.03)
+    keyboard.shift_tap(105)  # Shift+Left at the start cannot select anything.
+    assert not entry.get_selection_bounds() and primary.wait_for_text() == "ghbdtn"
+    before = keyboard.injected
+    keyboard.tap(F12)
+    ui.expect("an old PRIMARY in the same client is ignored", "keep this", US)
+    assert keyboard.injected == before
+    primary.clear()
+
+    for text, hidden in [("q" * 257, False), ("я" * 257, False), ("ghbdtn", True)]:
+        ui.clear()
+        entry.set_visibility(not hidden)
+        entry.set_text(text)
+        keyboard.stroke(29, 1)
+        keyboard.tap(30)  # Ctrl+A
+        keyboard.stroke(29, 0)
+        keyboard.pump(0.05)
+        assert entry.get_selection_bounds() == (0, len(text))
+        keyboard.tap(F12)
+        keyboard.pump(0.25)
+        assert entry.get_text() == text and ui.group() == US and keyboard.injected == before
+    entry.set_visibility(True)
+    ui.clear()
+    print("PASS oversized and masked selections are left alone")
+    entry.set_text("left руддщ right")
+    entry.set_position(10)
+    keyboard.stroke(LEFT_SHIFT, 1)
+    keyboard.type_keys([105] * 5)
+    keyboard.stroke(LEFT_SHIFT, 0)
+    keyboard.pump(0.06)
+    assert entry.get_selection_bounds() == (5, 10)
+    keyboard.tap(F12)
+    ui.expect("X11 reverse selection with target already active", "left hello right", US)
+    keyboard.shift_tap(F12)
+    ui.expect("X11 undo restores original text and keyboard", "left руддщ right", US)
+    ui.clear()
+    entry.set_text("ghbdtn")
+    entry.set_editable(False)
+    keyboard.stroke(29, 1)
+    keyboard.tap(30)
+    keyboard.stroke(29, 0)
+    keyboard.pump(0.06)
+    assert entry.get_selection_bounds() == (0, 6)
+    before = keyboard.injected
+    keyboard.tap(F12)
+    keyboard.pump(0.35)
+    ui.expect("read-only GTK selection stays intact", "ghbdtn", US)
+    assert keyboard.injected == before
+    stalled_background_editor(ui, entry)
+    entry.set_editable(True)
+    ui.clear()
+
+
+def stalled_background_editor(ui, entry):
+    """A later AT-SPI timeout must not make a read-only selection writable."""
+    keyboard = ui.keyboard
+    bus = dbus.SessionBus()
+    launcher = bus.get_object("org.a11y.Bus", "/org/a11y/bus", introspect=False)
+    address = launcher.GetAddress(dbus_interface="org.a11y.Bus")
+    access = dbus.bus.BusConnection(address)
+    registry = access.get_object("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root",
+                                 introspect=False)
+    daemon = access.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus", introspect=False)
+    helper = launch("background", ["python3", __file__], KBD_TEST_BACKGROUND="1")
+    try:
+        for _ in range(60):
+            keyboard.pump(0.05)
+            assert helper.poll() is None, "Background editor exited, see background.log"
+            apps = registry.GetChildren(dbus_interface="org.a11y.atspi.Accessible")
+            if any(daemon.GetConnectionUnixProcessID(name, dbus_interface="org.freedesktop.DBus")
+                   == helper.pid for name, _ in apps):
+                break
+        else:
+            raise TimeoutError("The background editor did not register with AT-SPI")
+        ui.focus(ui.active)
+        helper.send_signal(signal.SIGSTOP)
+        try:
+            keyboard.tap(102)  # Home, then create a fresh PRIMARY.
+            keyboard.stroke(29, 1)
+            keyboard.tap(30)
+            keyboard.stroke(29, 0)
+            keyboard.pump(0.06)
+            assert entry.get_selection_bounds() == (0, 6)
+            before = keyboard.injected
+            keyboard.tap(F12)
+            keyboard.pump(0.4)
+            ui.expect("stalled background GTK cannot bypass read-only", "ghbdtn", US)
+            assert keyboard.injected == before
+        finally:
+            helper.send_signal(signal.SIGCONT)
+    finally:
+        helper.terminate()
+        helper.wait(timeout=4)
+
+
 def three_layouts(ui):
     # A dict hit in Russian must not jump over German. The same bytes
     # in two adjacent layouts must not cause a delete/retype round trip.
@@ -319,6 +478,41 @@ def three_layouts(ui):
     cmd("auto", "off")
     cmd("hotkey", "F12")
     cmd("cycle", "on")
+    ui.clear()
+    _, entry, _ = ui.windows[ui.active]
+    entry.set_text("Ghbdtn")
+    keyboard.tap(CAPS)
+    keyboard.stroke(29, 1)
+    keyboard.tap(30)
+    keyboard.stroke(29, 0)
+    keyboard.pump(0.06)
+    assert entry.get_selection_bounds() == (0, 6)
+    before = keyboard.injected
+    keyboard.tap(F12)
+    ui.expect("actual Caps Lock cannot invert selection case", "Ghbdtn", US)
+    assert keyboard.injected == before
+    keyboard.tap(CAPS)
+    ui.clear()
+    entry.set_text("ghbdtn")
+    keyboard.stroke(29, 1)
+    keyboard.tap(30)
+    keyboard.stroke(29, 0)
+    keyboard.pump(0.06)
+    assert entry.get_selection_bounds() == (0, 6)
+    before = keyboard.injected
+    keyboard.tap(F12)
+    # Identical glyphs and an early group switch can precede the second
+    # selection check. Wait for the six actual keystrokes to arrive.
+    deadline = time.monotonic() + 0.8
+    while keyboard.injected == before and time.monotonic() < deadline:
+        keyboard.pump(0.02)
+    ui.expect("selected word first advances to German", "ghbdtn", 1)
+    assert keyboard.injected - before == 12
+    assert not entry.get_selection_bounds()
+    keyboard.tap(F12)
+    ui.expect("selected word then advances to Russian", "привет", 2)
+    keyboard.shift_tap(F12)
+    ui.expect("undo selected word returns to German", "ghbdtn", 1)
     ui.clear()
     keyboard.type_keys([21, CAPS, CAPS, F12])  # Plain Caps Lock, no XKB group binding.
     ui.expect("F12 after plain Caps Lock on and off", "z", 1)
@@ -488,4 +682,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if os.getenv("KBD_TEST_BACKGROUND"):
+        window = Gtk.Window(title="Background editor")
+        window.set_accept_focus(False)
+        window.add(Gtk.Entry())
+        window.show_all()
+        Gtk.main()
+    else:
+        main()

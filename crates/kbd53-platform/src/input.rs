@@ -23,7 +23,14 @@ pub trait InputInjector: Send {
     }
 
     /// Erase the previous characters and type the replacement, in that order.
-    fn replace(&mut self, count: u32, text: &str) -> Result<(), PlatformError>;
+    /// A zero count types directly over a verified selection without Backspace.
+    /// Check for new physical input before each batch of complete keystrokes.
+    fn replace(
+        &mut self,
+        count: u32,
+        text: &str,
+        check_input: &dyn Fn() -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError>;
 
     /// Press in order, then release in reverse. Only for desktop shortcuts.
     fn shortcut(&mut self, _keys: &[u16]) -> Result<(), PlatformError> {

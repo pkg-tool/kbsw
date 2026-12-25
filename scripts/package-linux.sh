@@ -109,7 +109,7 @@ archive -C "$stage" "$name" > "$stage/$name.tar.gz"
     cd "$root"
     shopt -s globstar nullglob
     files=(.cargo/mutants.toml .github/workflows/release.yml .gitignore
-           Cargo.toml Cargo.lock Makefile {README,TESTING,DESIGN,ROADMAP}.md LICENSE
+           Cargo.toml Cargo.lock Makefile {README,TESTING,DESIGN,ROADMAP}.md LICENSE releases/*.md
            bin/*/Cargo.toml bin/*/build.rs bin/*/src/**/*.{rs,m}
            crates/*/Cargo.toml crates/*/build.rs crates/*/{src,tests}/**/*.{rs,m}
            dicts/{en,ru,de}.txt examples/config.toml packaging/udev/*.rules
@@ -142,7 +142,7 @@ Architecture: amd64
 Maintainer: ${DEB_MAINTAINER:-pkg <pkg@example.com>}
 Homepage: https://github.com/pkg-tool/kbsw
 Depends: libc6 (>= $glibc), libgcc-s1, libxkbcommon0 (>= 0.5.0), libxkbcommon-x11-0, xkb-data, libdbus-1-3, libgl1, libegl1, libwayland-client0, libx11-6, libxi6, libxrandr2, libxcursor1
-Recommends: ibus, sudo, kmod, udev, python3, python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
+Recommends: ibus, at-spi2-core, sudo, kmod, udev, python3, python3-gi, gir1.2-gtk-3.0, gir1.2-ayatanaappindicator3-0.1
 Suggests: gnome-shell-extension-appindicator
 Description: Automatic keyboard layout correction for GNOME and X11
  Correct words and sentences typed in the wrong keyboard layout using

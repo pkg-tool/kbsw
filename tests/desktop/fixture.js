@@ -67,6 +67,7 @@ export default class Fixture extends Extension {
         const rect = window?.get_frame_rect();
         const focus = global.stage.get_key_focus();
         return JSON.stringify({title: window?.get_title(), wm: window?.get_wm_class(),
+            display: GLib.getenv('DISPLAY'), auth: GLib.getenv('XAUTHORITY'),
             layout: Keyboard.getInputSourceManager().currentSource?.id,
             x: rect?.x, y: rect?.y, overview: Main.overview.visible, modal: Main.modalCount,
             focus: focus?.constructor.name, stageOwnsFocus: focus === global.stage,

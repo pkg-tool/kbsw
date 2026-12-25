@@ -281,7 +281,7 @@ impl Settings {
             }
             ui.separator();
             ui.add_space(2.0);
-            ui.label(RichText::new("Исправить последнее слово").size(15.0));
+            ui.label(RichText::new("Исправить выделение или последнее слово").size(15.0));
             ui.add_space(1.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;

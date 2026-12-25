@@ -287,21 +287,27 @@ pub fn cycle_word_text(
     target: &Layout,
     dicts: &Dictionaries,
 ) -> String {
-    let visible = |u: &ReplacementUnit| u.original;
     if source == target.id {
-        return units.iter().map(visible).collect();
+        return units.iter().map(|unit| unit.original).collect();
     }
-    let end = units
-        .iter()
-        .position(|u| u.original.is_whitespace())
-        .unwrap_or(units.len());
-    let run = &units[..end];
-    let mut text = if let Some(plan) =
+    let mut text = String::with_capacity(units.len());
+    for run in units.chunk_by(|a, b| a.original.is_whitespace() == b.original.is_whitespace()) {
+        if run[0].original.is_whitespace() {
+            text.extend(run.iter().map(|u| u.original));
+        } else {
+            cycle_run(run, target, dicts, &mut text);
+        }
+    }
+    text
+}
+
+fn cycle_run(run: &[ReplacementUnit], target: &Layout, dicts: &Dictionaries, text: &mut String) {
+    let visible = |u: &ReplacementUnit| u.original;
+    if let Some(plan) =
         readings(run, target).find(|plan| dicts.contains(target.id, &plan.target_core))
     {
-        let mut text: String = run[..end - plan.backspaces].iter().map(visible).collect();
+        text.extend(run[..run.len() - plan.backspaces].iter().map(visible));
         text.push_str(&plan.text);
-        text
     } else {
         // An unknown name can begin with a key like б. Translate it and
         // all interior letters, keeping trailing punctuation as punctuation.
@@ -309,15 +315,12 @@ pub fn cycle_word_text(
             .iter()
             .rposition(|u| is_word_char(u.original))
             .map_or(0, |i| i + 1);
-        let mut text = replacement_text(&run[..letters], &target.map);
+        text.push_str(&replacement_text(&run[..letters], &target.map));
         text.extend(run[letters..].iter().map(|u| {
             let mapped = target.map.decode(u.raw_code, u.shift).unwrap_or(u.original);
             crate::buffer::separator_char(u.original, mapped)
         }));
-        text
-    };
-    text.extend(units[end..].iter().map(visible));
-    text
+    }
 }
 
 /// Render and score the same text. Replaying a trailing `.` blindly in
@@ -491,6 +494,7 @@ mod tests {
         dicts.insert(ru.id, ["люблю".into(), "лю".into()].into());
         for (input, expected) in [
             ("K.,k..  ", "Люблю.  "),
+            ("  Tess&  K.,k.. ", "  Еуыы.  Люблю. "),
             ("k.,k.. .", "люблю. ."),
             ("Tess&  ", "Еуыы.  "),
             ("test", "еуые"),

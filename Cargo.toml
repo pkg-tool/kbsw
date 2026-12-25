@@ -14,7 +14,7 @@ members = [
 default-members = ["bin/kbd53d", "bin/kbd53", "bin/kbd53-ui"]
 
 [workspace.package]
-version = "9.2.1"
+version = "9.3.0"
 edition = "2021"
 rust-version = "1.85"
 authors = ["pkg <pkg@example.com>"]

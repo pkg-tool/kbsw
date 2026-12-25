@@ -10,10 +10,12 @@ describes what ships today.
   Count repeats in memory. Save the exception locally only if the user accepts.
   Undoing a manual conversion should never trigger the prompt.
 
-- [ ] **Convert selected text.** Let users fix the layout or change the case of
-  a selection, even in text they typed earlier. For example, selecting `ghbdtn`
-  in an existing sentence should let them replace just that word with `привет`.
-  Preserve the clipboard and leave the text untouched if focus changes.
+- [x] **Correct the layout of a selection.** Select `ghbdtn` in an existing
+  sentence and use the configured shortcut to replace just that word with
+  `привет`. Preserve the clipboard and cancel the edit if focus changes.
+
+- [ ] **Change the case of a selection.** Offer a separate action that
+  changes capitalization while keeping the current keyboard layout.
 
 - [ ] **Let users manage correction rules.** Match exact words or prefixes.
   A rule can protect a project name from automatic correction or specify

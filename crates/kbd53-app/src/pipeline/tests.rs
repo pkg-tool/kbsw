@@ -1,3 +1,5 @@
+mod selection;
+
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -104,6 +106,8 @@ fn test_harness(
             layout_known: true,
             layout_toggle_keys: Vec::new(),
             last_word: None,
+            pointer_down: None,
+            selection_gesture: None,
             caps_interrupted: false,
             sentence_units: Vec::new(),
             sentence_last_event: None,
@@ -819,6 +823,7 @@ fn idle_check_skips_active_gestures_and_the_switchers_own_menu() {
     assert!(h.state.has_history());
     h.state.window = Box::new(Panel);
     h.type_keys(&[RawKeyEvent::POINTER]);
+    h.type_keys(&[RawKeyEvent::TOUCHPAD]);
     h.state.check_idle_focus();
     assert!(h.state.pending.is_none());
     assert!(h.state.has_history());
@@ -1026,8 +1031,13 @@ fn cycle_skips_unsupported_layouts_and_keeps_undo_when_none_are_usable() {
             }
         }
 
-        fn replace(&mut self, count: u32, text: &str) -> Result<(), PlatformError> {
-            self.1.replace(count, text)
+        fn replace(
+            &mut self,
+            count: u32,
+            text: &str,
+            check_input: &dyn Fn() -> Result<(), PlatformError>,
+        ) -> Result<(), PlatformError> {
+            self.1.replace(count, text, check_input)
         }
     }
 

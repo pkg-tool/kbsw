@@ -9,6 +9,7 @@ use kbd53_core::rules::{
     sentence_plan, short_prefix,
 };
 use kbd53_core::{LayoutId, ReplacementUnit, Word};
+use kbd53_platform::window::{Selection, MAX_SELECTION_CHARS};
 use kbd53_platform::PlatformError;
 
 use super::{find_layout, sync_layout_context, OrchState};
@@ -125,22 +126,60 @@ pub(super) fn switch(state: &mut OrchState, target: LayoutId) -> Result<(), Plat
     Ok(())
 }
 
-fn guarded_edit(
+pub(super) enum EditRange<'a> {
+    Previous(u32),
+    Selected(&'a Selection),
+}
+
+pub(super) fn guarded_edit(
     state: &mut OrchState,
     target: LayoutId,
-    count: u32,
+    range: EditRange<'_>,
     text: &str,
 ) -> Result<(), PlatformError> {
     let layout = find_layout(&state.layouts, target)?;
-    if text.is_empty() || count == 0 {
+    if text.is_empty() || matches!(range, EditRange::Previous(0)) {
         return Err(unavailable("empty correction"));
     }
     state.injector.validate_text(layout, text)?;
+    let original_layout = state.current_layout;
     switch(state, target)?;
     check_caret(state, Some(target))?;
 
+    let count = match range {
+        EditRange::Previous(count) => count,
+        EditRange::Selected(expected) => {
+            // A source switch can commit an IME or collapse a highlight.
+            // Recheck the range, its entire contents and the input queue.
+            let gesture = state
+                .selection_gesture
+                .ok_or_else(|| unavailable("selection lost"))?;
+            let current = state.window.selection(&state.focus, gesture);
+            if !matches!(&current, Ok(Some(selection)) if selection == expected) {
+                // A failed range check must not leave the keyboard switched
+                // when focus and physical input are still unchanged.
+                if original_layout != target {
+                    switch(state, original_layout)?;
+                }
+                return Err(current
+                    .err()
+                    .unwrap_or_else(|| unavailable("selection changed during correction")));
+            }
+            check_caret(state, Some(target))?;
+            0
+        }
+    };
     state.clear_history();
-    state.injector.replace(count, text)
+    // A long selection can span multiple writes. If a click or another
+    // key arrives, don't send the rest to a potentially different field.
+    let check_input = || {
+        if state.latest.load(Ordering::Acquire) != state.processed {
+            return Err(unavailable("input continued during correction"));
+        }
+        Ok(())
+    };
+    state.injector.replace(count, text, &check_input)?;
+    check_input()
 }
 
 fn restore_keyboard(state: &mut OrchState, layout: LayoutId) -> Result<(), PlatformError> {
@@ -165,7 +204,7 @@ fn write_change(
     }
     let count =
         u32::try_from(original.chars().count()).map_err(|_| unavailable("edit too large"))?;
-    guarded_edit(state, target, count, text)?;
+    guarded_edit(state, target, EditRange::Previous(count), text)?;
     state.statistics.corrections += 1;
     Ok(true)
 }
@@ -304,6 +343,38 @@ impl LastWord {
         })
     }
 
+    fn selected(state: &OrchState, text: &str) -> Option<Self> {
+        if text.chars().count() > MAX_SELECTION_CHARS
+            || text.chars().any(char::is_control)
+            || !text.chars().any(char::is_alphabetic)
+        {
+            return None;
+        }
+        // A selection may predate this process or use a different alphabet
+        // from the active keyboard. Require one source for the entire range.
+        let current = state
+            .layouts
+            .iter()
+            .find(|l| l.id == state.current_layout)?;
+        std::iter::once(current)
+            .chain(state.layouts.iter().filter(|l| l.id != current.id))
+            .find_map(|source| {
+                let keys = text
+                    .chars()
+                    .map(|ch| {
+                        let (code, shift) = source.map.encode(ch)?;
+                        Some(ReplacementUnit::new(code, shift, ch))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Self {
+                    keys,
+                    source: source.id,
+                    shown: source.id,
+                    visible: text.to_owned(),
+                })
+            })
+    }
+
     fn next(
         &self,
         state: &OrchState,
@@ -330,9 +401,16 @@ impl LastWord {
         Ok(None)
     }
 
-    fn advance(mut self, state: &mut OrchState, steps: usize) -> Result<String, PlatformError> {
+    fn advance(
+        mut self,
+        state: &mut OrchState,
+        steps: usize,
+        selection: Option<&Selection>,
+    ) -> Result<String, PlatformError> {
         let Some((mut target, mut text)) = self.next(state, self.shown)? else {
-            state.last_word = Some(self);
+            if selection.is_none() {
+                state.last_word = Some(self);
+            }
             return Ok("no compatible layout".into());
         };
         // Several complete shortcuts can already be in the input queue.
@@ -347,12 +425,23 @@ impl LastWord {
             prior = Some((target, text));
             (target, text) = next;
         }
-        let changed = write_change(state, target, &self.visible, &text)?;
+        let changed = if let Some(range) =
+            selection.filter(|_| state.cfg.general.cycle_word || text != self.visible)
+        {
+            // Even identical glyphs need to collapse the selection before
+            // a subsequent cycle can safely erase characters at the caret.
+            guarded_edit(state, target, EditRange::Selected(range), &text)?;
+            let changed = text != self.visible;
+            state.statistics.corrections += u64::from(changed);
+            changed
+        } else {
+            write_change(state, target, &self.visible, &text)?
+        };
         let (layout, original) = prior.unwrap_or((self.shown, self.visible));
         state.undo = Some(Undo::new(keyboard, layout, original, &text));
         self.shown = target;
         self.visible = text;
-        state.last_word = Some(self);
+        state.last_word = state.cfg.general.cycle_word.then_some(self);
         Ok(word_result(changed))
     }
 }
@@ -482,9 +571,21 @@ pub(super) fn apply_switch(state: &mut OrchState, edit: AutoEdit) -> Result<(), 
 
 pub(super) fn apply_word(state: &mut OrchState, steps: usize) -> Result<String, PlatformError> {
     check_caret(state, None)?;
+    if let Some(gesture) = state.selection_gesture {
+        let Some(selection) = state.window.selection(&state.focus, gesture)? else {
+            state.clear_history();
+            return Ok("nothing to convert".into());
+        };
+        check_caret(state, Some(state.current_layout))?;
+        let Some(word) = LastWord::selected(state, &selection.text) else {
+            state.clear_history();
+            return Ok("nothing to convert".into());
+        };
+        return word.advance(state, steps, Some(&selection));
+    }
     if state.cfg.general.cycle_word {
         return match state.last_word.take().or_else(|| LastWord::capture(state)) {
-            Some(cycle) => cycle.advance(state, steps),
+            Some(cycle) => cycle.advance(state, steps, None),
             None => Ok("nothing to convert".into()),
         };
     }
@@ -547,7 +648,12 @@ pub(super) fn undo(state: &mut OrchState) -> Result<String, PlatformError> {
         return Ok("nothing to undo".into());
     };
     if let Some(text) = edit.replacement {
-        guarded_edit(state, text.layout, text.corrected_len, &text.original)?;
+        guarded_edit(
+            state,
+            text.layout,
+            EditRange::Previous(text.corrected_len),
+            &text.original,
+        )?;
         restore_keyboard(state, edit.layout)?;
     } else {
         switch(state, edit.layout)?;

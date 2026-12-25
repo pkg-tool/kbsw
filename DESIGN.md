@@ -15,6 +15,16 @@ reader counts physical presses and clicks even while the desktop is busy.
   and cancels pending automatic work. It retains the word's physical keys,
   original layout, visible text and trailing separators. For example, two
   Caps Lock taps followed by the configured shortcut still fix `ghbdtn`.
+- **Selected text** takes priority when the user explicitly highlights a
+  range and invokes the word shortcut. A click, drag or selection key clears
+  the old history. Only the gesture times and focus are tracked until the
+  shortcut arrives. The service accepts a single line of up to 256 Unicode
+  characters with letters, all representable by one source layout. It tries
+  the current layout first, then the other configured sources in order.
+  The resulting physical keys advance to the next compatible layout even
+  with cycling disabled. A selection made automatically by Tab is ignored.
+  Ctrl+D has editor-specific meanings and can add multiple cursors, so it
+  invalidates the remembered range.
 - **Cycling** uses the original keys for each step, including when a letter
   becomes punctuation. Several queued gestures need a single rewrite.
   Undo returns to the preceding step and ends the cycle. A single-word undo
@@ -33,13 +43,19 @@ same layout can share one correction if the recorded strokes still match.
 
 Before erasing text, kbd53 checks the focus, held keys, input counter and
 whether the target layout can type the replacement. It waits for the
-desktop to confirm the layout and checks the context again. Linux uses
-uinput and macOS uses Quartz to send Backspace and the replacement.
+desktop to confirm the layout and checks the context again. For a selection,
+it also compares the range identity and text with a second reading, then
+types directly over the highlight with zero Backspaces. A stale selection
+cancels the command. Cycling and undo use the new caret after replacement.
+With cycling disabled, an identical result only switches the keyboard.
+Linux injects input through uinput and macOS uses Quartz. Both check for
+new physical input between batches of complete keystrokes. An interruption
+stops further typing and discards undo. The editor keeps any text already sent.
 
-The service does not read the field contents. An application can silently
-change text, move the caret within the same field or intercept input after
-the checks. The service cannot detect every such change. Diagnostic logs
-omit typed text and the undo history stays in memory.
+Automatic correction uses keystrokes alone. Manual selection requests return
+only the selected text. The service never copies or pastes through CLIPBOARD.
+An application can silently move the caret or intercept input after the
+checks. Diagnostic logs omit typed and selected text. Undo stays in memory.
 
 ## Desktop integration
 
@@ -52,11 +68,32 @@ omit typed text and the undo history stays in memory.
   shortcut and IBus. When available, the IBus context ID helps detect focus
   changes. Some clients reuse one ID for several fields. X11 uses XKB and
   the focused window ID. The service also samples focus while idle.
+- The GNOME extension checks the caller's unique D-Bus name and the
+  installed daemon executable. A fresh PRIMARY offer takes precedence
+  because GTK may leave an older range in the input method after Select All.
+  A recent cursor and anchor can also identify the range. Gesture times use
+  the same monotonic clock in the daemon and the Shell.
+- Without the extension, the Xwayland bridge provides PRIMARY. XFixes
+  reports ownership changes without reading text. The daemon ignores the
+  fallback IBus context used when no client has input focus.
+- Native X11 checks the owner's client ID against the focused window and
+  asks the owner for its acquisition time. The GNOME extension routes X11
+  clients through the same checks. All PRIMARY transfers reject stale
+  ownership and bound the UTF-8 response. PRIMARY can outlive a highlight,
+  and a shared bridge cannot identify individual editor fields.
+- On Linux a bounded check through an existing AT-SPI bus can confirm the
+  range in a focused editable GTK control, reject read-only or protected
+  fields and recover a backwards selection when GTK returns an empty offer.
+  An incomplete scan of a live accessibility registry cancels the command.
+  Where no such metadata exists, PRIMARY alone cannot prove editability.
+  Recognized terminal applications are excluded from selection edits.
 - macOS maps Quartz events to the same physical key positions. TIS and
   UCKeyTranslate supply layout data. Secure input, protected fields, IMEs,
   unsupported keys and typing with Caps Lock active interrupt tracking.
-  Accessibility identifies the focused window and field. AppKit and TIS run
-  on the main queue. Synthetic events carry a marker to avoid feedback.
+  Accessibility identifies the focused window and field and reads the
+  selected UTF-16 range on demand in external fields that report a writable
+  value. AppKit and TIS run on the main queue. Synthetic events carry a
+  marker to avoid feedback.
 
 ## Controls
 

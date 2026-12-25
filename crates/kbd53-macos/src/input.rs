@@ -102,6 +102,11 @@ impl Tap {
             | CGEventType::RightMouseDown
             | CGEventType::OtherMouseDown
             | CGEventType::ScrollWheel => (RawKeyEvent::press(RawKeyEvent::POINTER, now), false),
+            CGEventType::LeftMouseUp => {
+                let mut raw = RawKeyEvent::press(RawKeyEvent::POINTER, now);
+                raw.kind = EventKind::Release;
+                (raw, false)
+            }
             _ => return false,
         };
         if self.sender.try_send(raw).is_err() {
@@ -117,6 +122,7 @@ impl Tap {
             CGEventType::KeyUp,
             CGEventType::FlagsChanged,
             CGEventType::LeftMouseDown,
+            CGEventType::LeftMouseUp,
             CGEventType::RightMouseDown,
             CGEventType::OtherMouseDown,
             CGEventType::ScrollWheel,
@@ -310,6 +316,29 @@ fn key_pair(
     Ok(())
 }
 
+// Allocate the entire edit before posting. With an active selection the
+// first character replaces it directly, so count is zero.
+fn replacement_events(
+    source: &CGEventSource,
+    map: &LayoutMap,
+    count: u32,
+    text: &str,
+) -> Result<Vec<CFRetained<CGEvent>>, PlatformError> {
+    if text.is_empty() {
+        return Err(unavailable("empty correction"));
+    }
+    let mut events = Vec::new();
+    for _ in 0..count {
+        key_pair(&mut events, source, 0x33, false, None)?;
+    }
+    for ch in text.chars() {
+        let (code, shift) =
+            typing_key(map, ch).ok_or_else(|| unavailable("keyboard layout changed"))?;
+        key_pair(&mut events, source, code, shift, Some(ch))?;
+    }
+    Ok(events)
+}
+
 impl InputInjector for MacInjector {
     fn set_layout_context(&mut self, layouts: &[Layout], current: LayoutId) {
         self.map = layouts
@@ -327,27 +356,20 @@ impl InputInjector for MacInjector {
         Ok(())
     }
 
-    fn replace(&mut self, count: u32, text: &str) -> Result<(), PlatformError> {
+    fn replace(
+        &mut self,
+        count: u32,
+        text: &str,
+        check_input: &dyn Fn() -> Result<(), PlatformError>,
+    ) -> Result<(), PlatformError> {
         let map = self
             .map
             .as_ref()
             .ok_or_else(|| unavailable("no keyboard layout"))?;
-        if count == 0 || text.is_empty() {
-            return Err(unavailable("empty correction"));
-        }
         let source = CGEventSource::new(CGEventSourceStateID::Private)
             .ok_or_else(|| unavailable("cannot create Quartz keyboard source"))?;
         CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
-        // Resolve and allocate the entire edit before the first Backspace.
-        let mut events = Vec::new();
-        for _ in 0..count {
-            key_pair(&mut events, &source, 0x33, false, None)?;
-        }
-        for ch in text.chars() {
-            let (code, shift) =
-                typing_key(map, ch).ok_or_else(|| unavailable("keyboard layout changed"))?;
-            key_pair(&mut events, &source, code, shift, Some(ch))?;
-        }
+        let events = replacement_events(&source, map, count, text)?;
         check_access()?;
         let held = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
         if held.intersects(
@@ -365,6 +387,7 @@ impl InputInjector for MacInjector {
             if index != 0 {
                 thread::sleep(Duration::from_micros(500));
             }
+            check_input()?;
             for event in batch {
                 CGEvent::post(SESSION, Some(event));
             }
@@ -376,6 +399,29 @@ impl InputInjector for MacInjector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_is_replaced_by_typing_without_backspace() {
+        if objc2_core_graphics::CGSessionCopyCurrentDictionary().is_none() {
+            return;
+        }
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        let mut map = LayoutMap::new();
+        map.insert(34, 'п', 'П');
+        let codes = |count| {
+            replacement_events(&source, &map, count, "П")
+                .unwrap()
+                .iter()
+                .map(|event| {
+                    CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes(0), [0x05, 0x05]);
+        assert_eq!(codes(1), [0x33, 0x33, 0x05, 0x05]);
+        assert!(replacement_events(&source, &map, 0, "").is_err());
+        assert!(replacement_events(&source, &map, 0, "П?").is_err());
+    }
 
     // Exercise real Quartz event fields in memory, without installing a tap
     // or posting any events to the user's session.
