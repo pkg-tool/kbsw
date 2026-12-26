@@ -46,6 +46,48 @@ fn window(app: &str, token: u64) -> Window {
 }
 
 #[test]
+fn keyboard_changes_release_both_keys_and_never_restore_old_text() {
+    let mut h = typing();
+    let editor = window("editor", 42);
+    h.state.window = Box::new(editor.clone());
+    h.state.cfg.general.hotkey = Hotkey::F12;
+    h.state.cfg.general.case_hotkey = Hotkey::Pause;
+    let keys = Shortcuts {
+        word: Some(F12),
+        case: Some(PAUSE),
+    };
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[57]);
+    assert!(h.state.undo.is_some());
+    assert_eq!(h.state.shortcut_keys(), keys);
+    editor.controls.lock().unwrap().clear();
+
+    h.state.set_layouts_changed(true);
+    assert!(h.state.blocked());
+    assert!(!h.state.has_history());
+    assert_eq!(h.state.status_hint(keys), "layouts-changed");
+    h.state
+        .cancel_edit(PlatformError::Unavailable("display".into()));
+    assert!(h.state.layouts_changed);
+    h.state.set_layouts_changed(true);
+    assert_eq!(*editor.controls.lock().unwrap(), [Shortcuts::default()]);
+
+    h.state.check_layouts().unwrap();
+    assert!(!h.state.blocked());
+    assert_eq!(
+        *editor.controls.lock().unwrap(),
+        [Shortcuts::default(), keys]
+    );
+    assert_eq!(h.state.manual_actions(), (false, false));
+    h.state
+        .cancel_edit(PlatformError::Unavailable("display".into()));
+    assert!(!h.state.layouts_changed);
+    h.state
+        .cancel_edit(PlatformError::LayoutsChanged("external keyboard".into()));
+    assert!(h.state.layouts_changed);
+}
+
+#[test]
 fn rule_editor_keeps_literal_input_and_leaves_other_apps_alone() {
     for name in ["io.github.kbd53.ui", "KBD53-UI"] {
         let mut h = typing();

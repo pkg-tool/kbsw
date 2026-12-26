@@ -25,6 +25,7 @@ HINTS = {
         "excluded": "Исходная раскладка отключена для ручного исправления",
         "ambiguous": "Выберите исходную раскладку и выделите текст снова",
         "restricted": "Здесь исправления недоступны",
+        "layouts-changed": "Раскладки изменились. Перезапустите службу в настройках",
         "word-unavailable": "Смените клавишу исправления",
         "case-unavailable": "Выберите другую клавишу регистра",
         "case-layout": "Выберите раскладку выделенного текста",
@@ -37,6 +38,7 @@ HINTS = {
         "excluded": "Source layout is excluded from manual fixes",
         "ambiguous": "Choose the source layout and select the text again",
         "restricted": "Corrections are unavailable here",
+        "layouts-changed": "Layouts changed. Restart the service in Settings",
         "word-unavailable": "Choose another word shortcut",
         "case-unavailable": "Choose another case shortcut",
         "case-layout": "Choose the layout for the selected text",
@@ -176,6 +178,8 @@ def main():
         if paused:
             mode = tr("Пауза", "Paused")
             hint = None
+        elif hint == "layouts-changed":
+            mode = tr("Нужен перезапуск", "Restart needed")
         elif restricted:
             mode = tr("Ввод ограничен", "Restricted input")
             hint = "restricted"

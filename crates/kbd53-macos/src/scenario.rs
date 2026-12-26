@@ -143,7 +143,7 @@ impl LayoutController for Desktop {
     fn check_layouts(&self) -> Result<(), PlatformError> {
         self.checks.fetch_add(1, SeqCst);
         if self.stale.load(SeqCst) {
-            return Err(PlatformError::Unavailable("restart required".into()));
+            return Err(PlatformError::LayoutsChanged("restart required".into()));
         }
         Ok(())
     }
@@ -284,6 +284,7 @@ impl Session {
         #[cfg(not(target_os = "macos"))]
         let output = Box::new(injector.clone());
         let deps = Dependencies {
+            dictionary_dirs: Vec::new(),
             input: Box::new(Input(rx)),
             injector: output,
             layout: Box::new(desktop.clone()),
@@ -800,10 +801,14 @@ fn changed_sources_veto_edits_without_enumerating_on_typing_or_status() {
     s.desktop.stale.store(true, SeqCst);
     s.tap(&[0x38, 0x38]);
     assert!(s.desktop.checks.load(SeqCst) > initial);
+    let stale = s.command("STATUS");
+    assert!(stale.contains("hint=layouts-changed"));
+    assert!(stale.contains("shortcuts=false"));
     assert!(s.command("LAYOUTS").contains("restart required"));
     assert!(s.command("SWITCH 5").contains("restart required"));
     assert!(s.desktop.controller.switch_log.lock().unwrap().is_empty());
     s.desktop.stale.store(false, SeqCst);
+    assert!(s.command("STATUS").contains("hint=none"));
     assert_eq!(s.command("WORD"), "OK nothing to convert");
     assert_eq!(s.command("UNDO"), "OK nothing to undo");
     assert!(s.edits().is_empty());

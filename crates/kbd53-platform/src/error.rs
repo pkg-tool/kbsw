@@ -9,6 +9,10 @@ pub enum PlatformError {
     #[error("input queued before correction")]
     InputQueued,
 
+    /// The desktop no longer matches the ordered maps captured at startup.
+    #[error("{0}")]
+    LayoutsChanged(String),
+
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 

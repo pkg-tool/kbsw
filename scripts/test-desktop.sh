@@ -4,6 +4,12 @@ set -euo pipefail
 repo=$(cd -- "$(dirname "$0")/.." && pwd)
 source_dir="$repo/tests/desktop"
 session=${1:-wayland}
+# The full Wayland suite includes 14 paced Chromium phrases, GTK and
+# repeated service restarts. Individual actions keep their own deadlines.
+suite_timeout=110s
+if [[ "$session" == wayland ]]; then
+    suite_timeout=180s
+fi
 package=${KBD_TEST_PACKAGE:-}
 if [[ -z "$package" ]]; then
     version=$(awk -F '"' '/^version *=/ {print $2; exit}' "$repo/Cargo.toml")
@@ -95,7 +101,7 @@ mkfifo "$work/input/event0" "$work/virtual-output"
 printf 'E:ID_INPUT_KEYBOARD=1\nE:ID_INPUT_MOUSE=1\n' > "$work/udev-test"
 gcc -Wall -O2 -shared -fPIC "$source_dir/devices.c" -o "$work/devices.so"
 rc=0
-timeout -k 5s 110s bwrap --unshare-all --die-with-parent --new-session --clearenv \
+timeout -k 5s "$suite_timeout" bwrap --unshare-all --die-with-parent --new-session --clearenv \
     "${install_tree[@]}" --ro-bind /etc /etc --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
     --symlink usr/bin /bin --symlink usr/sbin /sbin --proc /proc --dev /dev \
     --dir /run --dir /var --dir /var/tmp --tmpfs /tmp --tmpfs /dev/shm \

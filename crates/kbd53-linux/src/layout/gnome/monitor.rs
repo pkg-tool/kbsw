@@ -78,8 +78,13 @@ impl Monitor {
         if unchanged {
             return Ok(());
         }
-        *guard = None;
-        Err(PlatformError::Unavailable(
+        // The extension reports the full applied list and options. A
+        // subsequent exact match is safe. A dconf signal or file change
+        // alone cannot establish what the compositor has applied.
+        if !matches!(guard.as_ref(), Some(Watch::Shell(..))) {
+            *guard = None;
+        }
+        Err(PlatformError::LayoutsChanged(
             "GNOME input sources or XKB options changed, restart kbd53d".into(),
         ))
     }

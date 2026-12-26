@@ -33,6 +33,17 @@ pub fn case_keys(macos: bool) -> &'static [Hotkey] {
     }
 }
 
+pub fn case_shortcut_hint(macos: bool) -> &'static str {
+    if macos {
+        tr("Выберите 2× правый Option", "Try 2× Right Option for case")
+    } else {
+        tr(
+            "Выберите другую клавишу регистра",
+            "Choose another case shortcut",
+        )
+    }
+}
+
 // Keep the service reply and the picker on the same list of valid choices.
 fn parse_key(name: &str, choices: &[Hotkey]) -> Option<Hotkey> {
     let name = match name {
@@ -77,6 +88,7 @@ pub struct Status {
     pub auto: bool,
     pub mode: AppMode,
     pub restricted: bool,
+    pub layouts_changed: bool,
     pub cycle: Option<bool>,
     pub hotkey: Hotkey,
     pub case_key: Option<Hotkey>,
@@ -97,6 +109,10 @@ impl Status {
     // STATUS contains a debug-quoted application identifier. Only decode the
     // fixed prefix and the final counters, never treat the identifier as flags.
     pub(super) fn parse(reply: &str) -> Option<Self> {
+        Self::parse_with_probe(reply, false)
+    }
+
+    fn parse_with_probe(reply: &str, layouts_failed: bool) -> Option<Self> {
         let (paused, rest) = reply.strip_prefix("OK paused=")?.split_once(" layout=")?;
         let (code, rest) = rest.split_once(" app=")?;
         let (_, flags) = rest.rsplit_once(" events=")?;
@@ -112,6 +128,9 @@ impl Status {
             .unwrap_or("");
         let paused: bool = paused.parse().ok()?;
         let hint = field("hint");
+        // Only services before 9.4 need the fallback. The current service
+        // distinguishes temporary desktop errors from a changed keyboard.
+        let layouts_changed = hint == Some("layouts-changed") || (hint.is_none() && layouts_failed);
         let mode = match field("mode") {
             Some("off") => AppMode::Off,
             Some("manual") => AppMode::Manual,
@@ -120,6 +139,7 @@ impl Status {
         // A paused or excluded app also reports blocked=true. Neither state
         // means that another application has claimed a configured shortcut.
         let restricted = !paused
+            && !layouts_changed
             && mode != AppMode::Off
             && (hint == Some("restricted")
                 || field("blocked") == Some("true")
@@ -137,6 +157,7 @@ impl Status {
             auto: field("auto")?.parse().ok()?,
             mode,
             restricted,
+            layouts_changed,
             word_available,
             case_available,
             cycle: field("cycle_word").and_then(|v| v.parse().ok()),
@@ -157,7 +178,7 @@ impl Status {
                 .and_then(|v| v.parse().ok())
                 .filter(|id| *id != 0),
             hint: match hint {
-                _ if paused => None,
+                _ if paused || layouts_changed => None,
                 _ if restricted => Some(tr(
                     "Здесь исправления недоступны",
                     "Corrections are unavailable here",
@@ -178,16 +199,7 @@ impl Status {
                     "Смените клавишу исправления",
                     "Choose another word shortcut",
                 )),
-                #[cfg(target_os = "macos")]
-                _ if !case_available => Some(tr(
-                    "Выберите 2× правый Option",
-                    "Try 2× Right Option for case",
-                )),
-                #[cfg(not(target_os = "macos"))]
-                _ if !case_available => Some(tr(
-                    "Выберите другую клавишу регистра",
-                    "Choose another case shortcut",
-                )),
+                _ if !case_available => Some(case_shortcut_hint(cfg!(target_os = "macos"))),
                 Some("app-off") => Some(tr(
                     "Здесь исправления отключены",
                     "Fixes are disabled in this app",
@@ -210,12 +222,14 @@ impl Status {
     }
 
     pub fn allows_fixes(&self) -> bool {
-        !self.paused && !self.restricted && self.mode != AppMode::Off
+        !self.paused && !self.layouts_changed && !self.restricted && self.mode != AppMode::Off
     }
 
     pub fn mode_title(&self) -> &'static str {
         if self.paused {
             tr("На паузе", "Paused")
+        } else if self.layouts_changed {
+            tr("Нужен перезапуск", "Restart needed")
         } else if self.restricted {
             tr("Ввод ограничен", "Restricted input")
         } else {
@@ -248,7 +262,6 @@ pub struct State {
     pub status: Option<Status>,
     pub saved: GeneralConfig,
     pub starting: bool,
-    pub layout_changed: bool,
     pub picking: bool,
     pub startup: Option<bool>,
     pub desktop: Desktop,
@@ -591,8 +604,10 @@ impl Worker {
         if matches!(action, Some(Action::Quit)) {
             return self.action(Action::Quit);
         }
-        let refresh =
-            matches!(action, Some(Action::Refresh | Action::Doctor)) || self.state.status.is_none();
+        let refresh = matches!(
+            action,
+            Some(Action::Refresh | Action::Doctor | Action::Restart)
+        ) || self.state.status.is_none();
         let result = action.map(|a| self.action(a)).unwrap_or(Ok(None));
         if self.editing {
             // Refresh the short-lived guard with the existing status poll.
@@ -601,21 +616,19 @@ impl Worker {
         }
         let picked = self.pick_app();
         self.state.picking = self.pick_until.is_some();
-        self.state.status = self.socket.as_deref().and_then(query_status);
-        if self.state.status.is_none() {
-            self.state.layout_changed = false;
-        } else if refresh {
-            // Only a daemon error signals a stale keymap. A busy service
-            // or a temporary IPC failure is no reason to suggest a restart.
-            if let Some(reply) = self
-                .socket
-                .as_deref()
-                .and_then(|socket| ipc::send(socket, "LAYOUTS").ok())
-            {
-                self.state.layout_changed = reply.starts_with("ERR ");
-            }
-        }
-        if let Some(s) = &self.state.status {
+        let recheck = refresh
+            || self
+                .state
+                .status
+                .as_ref()
+                .is_some_and(|s| s.layouts_changed);
+        self.state.status = self.socket.as_deref().and_then(|socket| {
+            // Ask the daemon to check its snapshot before reading the hint.
+            let failed = recheck
+                && ipc::send(socket, "LAYOUTS").is_ok_and(|reply| reply.starts_with("ERR "));
+            Status::parse_with_probe(&ipc::send(socket, "STATUS").ok()?, failed)
+        });
+        if let Some(s) = &mut self.state.status {
             self.state.starting = false;
             if let Some(language) = s.language.filter(|&v| v != self.state.saved.language) {
                 self.state.saved.language = language;
@@ -733,6 +746,48 @@ mod tests {
             Status::parse(&line.replace("hotkey=DoubleShift", "hotkey=DoubleRightOption"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_temporary_desktop_error_does_not_override_an_explicit_service_hint() {
+        let legacy =
+            "OK paused=false layout=None app=None events=12 auto=true corrections=1 hotkey=F12";
+        assert!(
+            Status::parse_with_probe(legacy, true)
+                .unwrap()
+                .layouts_changed
+        );
+        assert!(
+            !Status::parse_with_probe(legacy, false)
+                .unwrap()
+                .layouts_changed
+        );
+        for hint in ["none", "ambiguous", "layouts-changed"] {
+            for failed in [false, true] {
+                let status =
+                    Status::parse_with_probe(&format!("{legacy} hint={hint}"), failed).unwrap();
+                assert_eq!(status.layouts_changed, hint == "layouts-changed");
+                assert_eq!(status.hint.is_some(), hint == "ambiguous");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_layouts_request_a_restart_instead_of_a_field_or_shortcut_warning() {
+        let line = "OK paused=false layout=None app=None events=12 auto=true corrections=1 hotkey=F12 blocked=true shortcuts=false hint=layouts-changed";
+        let s = Status::parse(line).unwrap();
+        assert!(s.layouts_changed && !s.restricted && !s.allows_fixes());
+        assert_eq!(s.mode_title(), "Нужен перезапуск");
+        assert!(s.hint.is_none());
+        let paused = Status::parse(&line.replace("paused=false", "paused=true")).unwrap();
+        assert!(paused.layouts_changed && !paused.allows_fixes());
+        assert_eq!(paused.mode_title(), "На паузе");
+        let resumed = Status::parse(&line.replace(
+            "blocked=true shortcuts=false hint=layouts-changed",
+            "hint=none",
+        ))
+        .unwrap();
+        assert!(!resumed.layouts_changed && resumed.allows_fixes());
     }
 
     #[test]

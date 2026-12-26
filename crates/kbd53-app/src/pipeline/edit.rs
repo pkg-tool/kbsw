@@ -124,7 +124,7 @@ pub(super) fn confirm_layout(state: &mut OrchState, target: LayoutId) -> Result<
 /// injector together only when the desktop has actually changed groups.
 pub(super) fn switch(state: &mut OrchState, target: LayoutId) -> Result<(), PlatformError> {
     find_layout(&state.layouts, target)?;
-    state.layout_ctl.check_layouts()?;
+    state.check_layouts()?;
     check_caret(state, Some(state.current_layout))?;
     let request = target != state.current_layout;
     if !request && state.last_toggle.is_none() {
@@ -162,7 +162,7 @@ pub(super) fn guarded_edit(
     switch(state, target)?;
     // Platform map validation can involve several desktop calls. Recheck
     // the field and the selected range after these calls have completed.
-    state.layout_ctl.check_layouts()?;
+    state.check_layouts()?;
     let focus_events = state.focus_events.load(Ordering::Acquire);
     check_caret(state, Some(target))?;
 

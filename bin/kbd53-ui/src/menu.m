@@ -2,13 +2,15 @@
 // enqueue commands and never wait for the keyboard service on the main thread.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 
 typedef void (*Action)(int);
 
-@interface Kbd53Menu : NSObject
+@interface Kbd53Menu : NSObject <NSMenuDelegate>
 @property(weak) NSWindow *window;
 @property(strong) NSStatusItem *item;
 @property(strong) NSMenuItem *power;
+@property(strong) NSMenuItem *restart;
 @property(strong) NSMenuItem *automatic;
 @property(strong) NSMenuItem *shortcut;
 @property(strong) NSMenuItem *hint;
@@ -34,6 +36,14 @@ static NSString *const ShowSettings = @"io.github.kbd53.ui.showSettings";
 - (void)powerAction:(id)sender { self.dispatch(1); }
 - (void)autoAction:(id)sender { self.dispatch(2); }
 - (void)quit:(id)sender { self.dispatch(3); }
+- (void)sourcesChanged:(NSNotification *)notification { self.dispatch(4); }
+// A distributed notification can be missed while suspended. Opening the
+// menu requests the same asynchronous check even if the window stays hidden.
+- (void)menuWillOpen:(NSMenu *)sender { self.dispatch(4); }
+- (void)restartAction:(id)sender {
+    self.restart.enabled = NO;
+    self.dispatch(5);
+}
 - (NSMenuItem *)add:(NSString *)title action:(SEL)action {
     NSMenuItem *entry = [self.item.menu addItemWithTitle:title action:action keyEquivalent:@""];
     entry.target = self;
@@ -71,12 +81,16 @@ void kbd53_menu_install(void *nsView, Action dispatch, bool english) {
     if (!menu.item.button.image) menu.item.button.title = @"kbd53";
     menu.item.menu = [NSMenu new];
     menu.item.menu.autoenablesItems = NO;
+    menu.item.menu.delegate = menu;
     menu.shortcut = [menu add:(english ? @"Word fix" : @"Исправление слова") action:NULL];
     menu.shortcut.enabled = NO;
     menu.automatic = [menu add:(english ? @"Auto-correct" : @"Автоисправление") action:@selector(autoAction:)];
     menu.automatic.enabled = NO;
     menu.power = [menu add:(english ? @"Start" : @"Запустить") action:@selector(powerAction:)];
     menu.power.enabled = NO;
+    menu.restart = [menu add:@"" action:@selector(restartAction:)];
+    menu.restart.hidden = YES;
+    menu.restart.enabled = NO;
     menu.hint = [menu add:@"" action:NULL];
     menu.hint.enabled = NO;
     menu.hint.hidden = YES;
@@ -85,6 +99,8 @@ void kbd53_menu_install(void *nsView, Action dispatch, bool english) {
     menu.quitItem = [menu add:(english ? @"Quit kbd53" : @"Завершить kbd53") action:@selector(quit:)];
     [NSDistributedNotificationCenter.defaultCenter addObserver:menu selector:@selector(show:)
         name:ShowSettings object:nil];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:menu selector:@selector(sourcesChanged:)
+        name:(__bridge NSString *)kTISNotifyEnabledKeyboardInputSourcesChanged object:nil];
     [NSAppleEventManager.sharedAppleEventManager setEventHandler:menu
         andSelector:@selector(reopen:withReplyEvent:) forEventClass:kCoreEventClass
         andEventID:kAEReopenApplication];
@@ -101,7 +117,7 @@ void kbd53_quit(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
 }
 
-void kbd53_menu_update(bool running, bool paused, bool automatic, bool ready,
+void kbd53_menu_update(bool running, bool paused, bool automatic, bool ready, bool layoutsChanged,
                        const char *hint, const char *notice, bool hasOffer,
                        bool english, bool reveal) {
     @autoreleasepool {
@@ -120,6 +136,9 @@ void kbd53_menu_update(bool running, bool paused, bool automatic, bool ready,
                     : (english ? @"Pause" : @"Пауза"))
                 : (english ? @"Start" : @"Запустить");
             menu.power.enabled = running || ready;
+            menu.restart.title = english ? @"Restart service" : @"Перезапустить службу";
+            menu.restart.hidden = !layoutsChanged;
+            menu.restart.enabled = layoutsChanged && running && !paused && ready;
             menu.hint.title = note;
             menu.hint.hidden = !note.length;
             menu.settings.title = hasOffer
@@ -138,7 +157,8 @@ void kbd53_menu_update(bool running, bool paused, bool automatic, bool ready,
             menu.item.button.toolTip = hasOffer
                 ? (english ? @"kbd53 · suggestion in Rules" : @"kbd53 · есть предложение в «Правила»")
                 : @"kbd53";
-            menu.item.button.appearsDisabled = !running || paused;
+            if (layoutsChanged) menu.item.button.toolTip = title;
+            menu.item.button.appearsDisabled = !running || paused || layoutsChanged;
             if (reveal) [menu show:nil];
         });
     }

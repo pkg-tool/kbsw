@@ -320,7 +320,7 @@ mod native {
             if unsafe { kbd53_desktop_check_layouts(self.0.handle.as_ptr()) } {
                 Ok(())
             } else {
-                Err(PlatformError::Unavailable(
+                Err(PlatformError::LayoutsChanged(
                     tr(
                         "Изменились раскладки или тип клавиатуры macOS. Перезапустите службу kbd53.",
                         "macOS input sources or keyboard type changed. Restart the kbd53 service.",

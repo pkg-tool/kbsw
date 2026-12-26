@@ -368,8 +368,8 @@ impl LayoutController for Controller {
         // Group numbers can be reused after setxkbmap. An old index must
         // never authorize a replacement with an unrelated keyboard map.
         if self.display.rules()? != self.rules {
-            return Err(unavailable(
-                "keyboard configuration changed, restart kbd53d",
+            return Err(PlatformError::LayoutsChanged(
+                "keyboard configuration changed, restart kbd53d".into(),
             ));
         }
         Ok(())

@@ -747,7 +747,28 @@ static NSSet<NSString *> *enabledIDs(void) {
     return ids;
 }
 
-static bool checkTransitions(NSArray<NSString *> *route) {
+// Read the effective keyboard immediately after selection. No Quartz event
+// or supplied Unicode string participates in this translation.
+static bool checkCurrentY(Kbd53Desktop *desktop, NSString *target, NSString *expected) {
+    id effective = CFBridgingRelease(TISCopyCurrentKeyboardLayoutInputSource());
+    NSData *data = effective ? layoutData(effective) : nil;
+    UInt32 keyboard = LMGetKbdType();
+    const UCKeyboardLayout *layout = data.length >= sizeof(UCKeyboardLayout) ? data.bytes : NULL;
+    uint32_t plain = layout ? character(layout, kVK_ANSI_Y, 0, keyboard) : 0;
+    uint32_t shifted = layout ? character(layout, kVK_ANSI_Y, shiftKey >> 8, keyboard) : 0;
+    // The selected source ID is checked separately. Compare the effective
+    // map itself rather than guessing a keyboard variant from its name.
+    bool sameMap = data && [desktop.maps[target] isEqualToData:data];
+    if (sameMap && expected.length == 2 && plain == [expected characterAtIndex:0] &&
+        shifted == [expected characterAtIndex:1]) return true;
+    fprintf(stderr, "FAIL TIS target=%s effective=%s sameMap=%d keyboard=%u "
+                    "Y=U+%04X Shift+Y=U+%04X expected=%s\n",
+            target.UTF8String, sourceID(effective).UTF8String ?: "(none)", sameMap,
+            (unsigned)keyboard, (unsigned)plain, (unsigned)shifted, expected.UTF8String ?: "(none)");
+    return false;
+}
+
+static bool checkTransitions(NSArray<NSString *> *route, NSDictionary<NSString *, NSString *> *keyY) {
     NSMutableArray *order = [NSMutableArray array];
     NSDictionary *sources = enabledSources(order);
     Kbd53Desktop *desktop = makeDesktop(order, sources, LMGetKbdType());
@@ -759,16 +780,18 @@ static bool checkTransitions(NSArray<NSString *> *route) {
         NSString *target = route[i];
         NSUInteger index = [order indexOfObject:target];
         bool selected = selectSource(desktop, index);
+        bool translated = selected && checkCurrentY(desktop, target, keyY[target]);
         NSString *actual = sourceID(CFBridgingRelease(TISCopyCurrentKeyboardInputSource()));
         desktop.observedSource = currentIndex(desktop);
         bool stable = checkedSources(desktop) != nil;
-        if (!selected || !stable || ![target isEqualToString:actual] ||
+        if (!translated || !stable || ![target isEqualToString:actual] ||
             desktop.observedSource != (NSInteger)index) {
             fprintf(stderr, "FAIL TIS %s -> %s, selected=%d current=%s stable=%d\n",
                     from.UTF8String, target.UTF8String, selected, actual.UTF8String ?: "(none)", stable);
             return false;
         }
-        if (i) fprintf(stderr, "PASS TIS %s -> %s\n", from.UTF8String, target.UTF8String);
+        if (i) fprintf(stderr, "PASS TIS %s -> %s Y/Shift+Y=%s\n",
+                       from.UTF8String, target.UTF8String, keyY[target].UTF8String);
     }
     return true;
 }
@@ -797,7 +820,8 @@ static bool checkTemporaryLayouts(void) {
             }
             [added addObject:source];
         }
-        passed = checkTransitions(@[abc, de, ru, abc, ru, de, abc]);
+        passed = checkTransitions(@[abc, de, ru, abc, ru, de, abc],
+                                  @{abc: @"yY", de: @"zZ", ru: @"нН"});
     } @finally {
         OSStatus status = TISSelectInputSource((__bridge TISInputSourceRef)original);
         if (status != noErr) {

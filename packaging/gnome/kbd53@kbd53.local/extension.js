@@ -21,6 +21,7 @@ const HINTS = {
         ['word-unavailable', 'Клавиша исправления недоступна. Выберите другую в настройках'],
         ['case-unavailable', 'Клавиша регистра недоступна. Выберите другую в настройках'],
         ['restricted', 'Здесь исправления недоступны. Перейдите в обычное поле ввода'],
+        ['layouts-changed', 'Раскладки изменились. Перезапустите службу в настройках'],
         ['case-layout', 'Выберите раскладку выделенного текста'],
         ['app-off', 'В этом приложении исправления отключены'],
         ['app-manual', 'В этом приложении доступно только ручное исправление'],
@@ -33,6 +34,7 @@ const HINTS = {
         ['word-unavailable', 'Fix key unavailable. Choose another key in Settings'],
         ['case-unavailable', 'Case key unavailable. Choose another key in Settings'],
         ['restricted', 'Fixes unavailable here. Focus a regular text field'],
+        ['layouts-changed', 'Layouts changed. Restart the service in Settings'],
         ['case-layout', 'Choose the layout for the selected text'],
         ['app-off', 'Fixes are disabled in this app'],
         ['app-manual', 'Only manual fixes are allowed in this app'],
@@ -149,6 +151,8 @@ export default class Kbd53 extends Extension {
             if (key === 'sources' || key === 'xkb-options') {
                 this._restore = null;
                 this._focusToken++;
+                if (this._watchedOwner)
+                    this._command('layouts');
             } else if (key === 'per-window') {
                 this._restore = null;
                 if (this._watchedOwner)
@@ -449,6 +453,7 @@ export default class Kbd53 extends Extension {
 
     _command(...args) {
         const status = args[0] === 'status';
+        const probe = args[0] === 'layouts';
         const button = this._button;
         const generation = status && ++this._generation;
         try {
@@ -463,6 +468,12 @@ export default class Kbd53 extends Extension {
                         this._render(source.get_successful() ? out : '');
                         return;
                     }
+                    // This probe updates the status hint and shortcut grabs.
+                    // Keep the result in the menu without a desktop popup.
+                    if (probe) {
+                        this._refresh();
+                        return;
+                    }
                     if (!source.get_successful())
                         Main.notify('kbd53', err.trim() || this._t(
                             'Не удалось выполнить команду',
@@ -472,14 +483,14 @@ export default class Kbd53 extends Extension {
                             'У курсора уже нет доступного исправления.',
                             'Nothing to fix at the cursor.'));
                 } catch (e) {
-                    if (!status)
+                    if (!status && !probe)
                         Main.notify('kbd53', e.message);
                 }
                 if (!status)
                     this._refresh();
             });
         } catch (e) {
-            if (!status)
+            if (!status && !probe)
                 Main.notify('kbd53', e.message);
         }
     }
@@ -514,6 +525,7 @@ export default class Kbd53 extends Extension {
         const enabled = field('mode') !== 'off' && field('blocked') !== 'true';
         const autoHere = automatic && field('mode') !== 'manual';
         const mode = this._paused ? this._t('Пауза', 'Paused')
+            : field('hint') === 'layouts-changed' ? this._t('Нужен перезапуск', 'Restart needed')
             : !enabled ? this._t('Отключено', 'Disabled')
                 : autoHere ? this._t('Авто', 'Auto') : this._t('Вручную', 'Manual');
         const count = field('corrections');
@@ -564,7 +576,9 @@ export default class Kbd53 extends Extension {
             hint = null;
         if ((!hint || hint === 'none') && (wordBusy || caseBusy))
             hint = wordBusy ? 'word-unavailable' : 'case-unavailable';
-        const hintText = running ? (hints.get(hint) ?? '') : '';
+        const hintText = running && this._paused && hint === 'layouts-changed'
+            ? this._t('Раскладки изменились. Сначала снимите паузу.', 'Layouts changed. Resume before restarting.')
+            : running ? (hints.get(hint) ?? '') : '';
         this._hint.label.text = hintText;
         this._hint.visible = !!hintText;
         this._badge.visible = hasOffer;

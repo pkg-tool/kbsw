@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use kbd53_app::ipc;
 use kbd53_app::pipeline::{run, Dependencies};
 use kbd53_config::Config;
-use kbd53_core::{Layout, LayoutId, LayoutMap, RawKeyEvent};
+use kbd53_core::{Layout, LayoutId, LayoutMap};
 use kbd53_platform::mock::{
     InjectorCall, MockActiveAppObserver, MockInjector, MockInputSource, MockLayoutController,
 };
@@ -150,13 +150,9 @@ fn replay(
     cfg.validate().unwrap();
     let controller = MockLayoutController::new(vec![english(), second], initial);
     let injector = MockInjector::new();
-    let now = Instant::now();
-    let events = keys
-        .iter()
-        .map(|&code| RawKeyEvent::press(code, now))
-        .collect();
     let deps = Dependencies {
-        input: Box::new(MockInputSource::new(events)),
+        dictionary_dirs: Vec::new(),
+        input: Box::new(MockInputSource::new(keys)),
         injector: Box::new(injector.clone()),
         layout: Box::new(controller.clone()),
         window: Box::new(MockActiveAppObserver { next: None }),

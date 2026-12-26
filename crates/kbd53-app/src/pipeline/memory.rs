@@ -178,10 +178,10 @@ impl OrchState {
         };
         let mut matches = self.layouts.iter().filter(|l| l.display_name == *name);
         let Some(target) = matches.next() else { return };
-        if matches.next().is_some() || self.layout_ctl.check_layouts().is_err() {
+        let (target, name) = (target.id, name.clone());
+        if matches.next().is_some() || self.check_layouts().is_err() {
             return;
         }
-        let (target, name) = (target.id, name.clone());
         let Ok((focus, Some(expected))) = self.window.context() else {
             return;
         };

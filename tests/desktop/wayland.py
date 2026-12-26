@@ -437,17 +437,27 @@ def check_selection():
 
 def check_typing_speed():
     phrase = GHBDTN + [SPACE, 47, 48, 35, SPACE]
-    for hold, gap in [(6, 8), (11, 15), (16, 20), (20, 27), (26, 34), (32, 45), (50, 60)]:
+    # A shorter space than the previous letter can hide a rolling sequence.
+    # The next letter can also arrive sooner than the preceding key gap.
+    rhythms = [(h, g, h, g) for h, g in [
+        (6, 8), (11, 15), (16, 20), (20, 27), (26, 34), (32, 45), (50, 60), (90, 45),
+    ]]
+    rhythms += [
+        (50, 30, 6, 30), (50, 45, 6, 45), (50, 60, 50, 30),
+        (26, 37, 26, 75), (50, 120, 50, 22), (50, 150, 50, 150),
+    ]
+    for hold, gap, space_hold, space_gap in rhythms:
         clear()
         for key in phrase:
             keyboard.stroke(key, 1)
-            pump(hold / 1000)
+            pump((space_hold if key == SPACE else hold) / 1000)
             keyboard.stroke(key, 0)
-            pump(gap / 1000)
+            pump((space_gap if key == SPACE else gap) / 1000)
         wait(lambda: text() == "привет мир " and state()["layout"] == "ru+mac")
         pump(0.1)
         assert text() == "привет мир " and state()["layout"] == "ru+mac"
-        print(f"PASS Two-word phrase, key {hold} ms + gap {gap} ms", repr(text()), state()["layout"])
+        print(f"PASS Two-word phrase, key {hold}/{gap} ms, space {space_hold}/{space_gap} ms",
+              repr(text()), state()["layout"])
     return phrase
 
 
@@ -943,8 +953,10 @@ def check_layout_restart(frame):
         wait(lambda: text() == "", 5)
         probe.AddGerman()
         wait(lambda: len(ext.LayoutSettings()[0]) == 3, 3)
+        wait(lambda: "Сначала снимите паузу" in menu()["hint"])
         stale = subprocess.run(["kbd53", "layouts"], capture_output=True, text=True, timeout=4)
         assert stale.returncode == 1 and stale.stderr.startswith("ERR "), stale
+        assert "hint=layouts-changed" in cmd("status")
         probe.Focus(frame["id"])
         wait(lambda: state()["id"] == frame["id"])
     finally:
@@ -956,6 +968,8 @@ def check_layout_restart(frame):
     assert "paused=true" in cmd("status") and bus.get_name_owner(name) == owner
     click(power)
     wait(lambda: "paused=false" in cmd("status"))
+    wait(lambda: "Перезапустите службу" in menu()["hint"])
+    assert "Нужен перезапуск" in menu()["title"]
     pump(0.5)
     probe.Shot("restart-ready")
     assert bus.get_name_owner(name) == owner
@@ -964,6 +978,7 @@ def check_layout_restart(frame):
     assert cmd("layouts") == "OK 0=us,1=ru+mac,2=de"
     status = cmd("status")
     assert "hotkey=DoubleShift" in status and "auto=false" in status and "cycle_word=true" in status
+    assert "hint=layouts-changed" not in status
     switch_layout(2)
     assert ext.Context()[0] == "de"
     print("PASS Restart stays disabled on pause, preserves settings and activates the new layout")

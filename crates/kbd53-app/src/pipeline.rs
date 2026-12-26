@@ -67,6 +67,9 @@ enum OrchEvent {
 }
 
 pub struct Dependencies {
+    /// Ordered search paths for external dictionaries. Built-ins are always
+    /// available, including in an isolated session with no external files.
+    pub dictionary_dirs: Vec<PathBuf>,
     pub input: Box<dyn InputSource>,
     pub injector: Box<dyn InputInjector>,
     pub layout: Box<dyn LayoutController>,
@@ -146,13 +149,14 @@ fn run_loop(
     };
     find_layout(&layouts, current)?;
     deps.injector.set_layout_context(&layouts, current);
-    let (detector, dicts) = build_detector(&cfg, &layouts);
+    let (detector, dicts) = build_detector(&cfg, &layouts, &deps.dictionary_dirs);
     let buffer = build_buffer(&cfg, &layouts, current);
     let wait_release = deps.input.reports_releases();
     let (tx, rx) = bounded(256);
     let (ipc_tx, ipc_rx) = bounded(16);
     let listener = IpcListener::bind(&deps.socket_path)?;
     listener.spawn(ipc_tx)?;
+    let input_since = Instant::now();
     let input = spawn_input_thread(deps.input, tx, &latest)?;
     if fallback_indicator {
         start_indicator(deps.socket_path);
@@ -160,6 +164,7 @@ fn run_loop(
     let mut state = OrchState {
         paused: cfg.general.paused,
         memory: memory::AppLayouts::new(watching),
+        dictionary_dirs: deps.dictionary_dirs,
         cfg,
         layouts,
         focus,
@@ -175,6 +180,7 @@ fn run_loop(
         last_toggle: None,
         toggle_count: 0,
         layout_known: true,
+        layouts_changed: false,
         layout_toggle_keys: deps.layout_toggle_keys,
         last_word: None,
         pointer_down: None,
@@ -185,11 +191,13 @@ fn run_loop(
         caps_interrupted: false,
         sentence_units: Vec::new(),
         sentence_last_event: None,
+        last_release: None,
         dicts,
         latest,
         focus_events,
         processed: 0,
         held: HashSet::new(),
+        input_since,
         wait_release,
         modifier_tap: None,
         pending: None,
@@ -221,7 +229,7 @@ fn run_loop(
             recv(rx) -> msg => match msg {
                 Ok(OrchEvent::Key { raw, serial }) => {
                     state.processed = serial;
-                    if let Err(e) = state.on_key(raw) {
+                    if let Err(e) = state.receive_key(raw, Instant::now()) {
                         state.cancel_edit(e);
                     }
                 }
@@ -309,26 +317,49 @@ impl Pending {
         now.saturating_duration_since(self.when) > EDIT_DEADLINE
     }
 
-    fn schedule_after_release(&mut self, release: Instant) {
+    fn schedule_after_release(
+        &mut self,
+        release: Instant,
+        previous: Option<Instant>,
+        confirmation: Duration,
+    ) {
         let Action::Auto(_, cadence) = self.action else {
             return;
         };
-        // A rolling sequence can leave less than two display frames for a
-        // desktop round trip and replay. In that case wait one key interval.
-        // With well-separated presses, start as soon as the keys are up.
-        let held = release.saturating_duration_since(self.when);
-        let gap = cadence.saturating_sub(held);
-        let quiet = if gap < Duration::from_millis(40) {
-            cadence.clamp(Duration::from_millis(48), Duration::from_millis(100))
-        } else {
-            Duration::ZERO
-        };
+        // A short Space after a long letter can look like a pause. Check
+        // the real gap before Space as well as the estimated one after it.
+        let before = previous.map_or(cadence, |up| self.when.saturating_duration_since(up));
+        let after = cadence.saturating_sub(release.saturating_duration_since(self.when));
+        let quiet = auto_delay(before.min(after), confirmation);
         self.ready = Some(Instant::now() + quiet);
+    }
+}
+
+// Switching through a compositor shortcut costs another 30–65 ms on IBus.
+// Even after slow typing the next key can follow Space almost immediately.
+// Leave room for that key. For sustained typing wait for a break instead
+// of starting a switch near the expected next press.
+fn auto_delay(gap: Duration, confirmation: Duration) -> Duration {
+    if !confirmation.is_zero() {
+        let pause = Duration::from_millis(180);
+        return if gap < pause {
+            pause
+        } else {
+            Duration::from_millis(100)
+        };
+    }
+    // At typing speed a single key interval is a poor prediction of the
+    // next one. Keep rapid presses together even if the user slows down.
+    if gap < Duration::from_millis(40) {
+        Duration::from_millis(130)
+    } else {
+        Duration::ZERO
     }
 }
 
 struct OrchState {
     cfg: Config,
+    dictionary_dirs: Vec<PathBuf>,
     memory: memory::AppLayouts,
     layouts: Vec<Layout>,
     current_layout: LayoutId,
@@ -347,6 +378,7 @@ struct OrchState {
     // A system shortcut, click or focus change can change the layout
     // outside this process. A prediction needs a known starting group.
     layout_known: bool,
+    layouts_changed: bool,
     layout_toggle_keys: Vec<u32>,
     last_word: Option<LastWord>,
     // Linux PRIMARY can outlive a highlight. Retain the gesture time, never
@@ -361,6 +393,7 @@ struct OrchState {
     caps_interrupted: bool,
     sentence_units: Vec<ReplacementUnit>,
     sentence_last_event: Option<Instant>,
+    last_release: Option<Instant>,
     dicts: Dictionaries,
     // A physical key can arrive while a desktop call is in progress. Never
     // erase at the old caret once the reader has seen another press or click.
@@ -368,6 +401,7 @@ struct OrchState {
     focus_events: Arc<AtomicU64>,
     processed: u64,
     held: HashSet<u32>,
+    input_since: Instant,
     wait_release: bool,
     modifier_tap: Option<ModifierTap>,
     pending: Option<Pending>,
@@ -439,6 +473,9 @@ impl OrchState {
     }
 
     fn status_hint(&self, missing: Shortcuts) -> &'static str {
+        if self.layouts_changed {
+            return "layouts-changed";
+        }
         // Explain the user's latest action first. The binding warning
         // remains visible next to its key and returns when the hint expires.
         if let Some((_, hint)) = self.hint {
@@ -452,7 +489,30 @@ impl OrchState {
         }
     }
 
+    fn set_layouts_changed(&mut self, changed: bool) {
+        if self.layouts_changed != changed {
+            self.layouts_changed = changed;
+            self.invalidate_context();
+            self.memory.clear();
+            self.publish_controls();
+        }
+    }
+
+    fn check_layouts(&mut self) -> Result<(), PlatformError> {
+        let result = self.layout_ctl.check_layouts();
+        match result {
+            Ok(()) => self.set_layouts_changed(false),
+            Err(PlatformError::LayoutsChanged(_)) => self.set_layouts_changed(true),
+            // A temporary desktop error alone cannot confirm a new keyboard.
+            Err(_) => {}
+        }
+        result
+    }
+
     fn cancel_edit(&mut self, error: PlatformError) {
+        if matches!(error, PlatformError::LayoutsChanged(_)) {
+            self.set_layouts_changed(true);
+        }
         self.clear_history();
         if self.latest.load(Ordering::Acquire) != self.processed {
             self.buffer.discard_until_space();
@@ -481,6 +541,7 @@ impl OrchState {
         self.buffer.reset();
         self.sentence_units.clear();
         self.sentence_last_event = None;
+        self.last_release = None;
         self.overlap = None;
     }
 
@@ -789,23 +850,67 @@ impl OrchState {
         Ok(())
     }
 
-    fn on_key(&mut self, raw: RawKeyEvent) -> Result<(), PlatformError> {
+    // evdev and the Mac event tap may already hold input when dictionaries
+    // finish loading. Never assign those characters to the field we see now.
+    fn receive_key(&mut self, raw: RawKeyEvent, now: Instant) -> Result<(), PlatformError> {
         self.statistics.events_seen += 1;
-        self.track_modifier_tap(&raw);
         if raw.raw_code == 0 {
             self.held.clear();
             self.invalidate_context();
             return Ok(());
         }
+        if raw.timestamp < self.input_since
+            || now.saturating_duration_since(raw.timestamp) > EDIT_DEADLINE
+        {
+            self.discard_queued_key(&raw);
+            return Ok(());
+        }
+        self.on_key(raw)
+    }
+
+    fn discard_queued_key(&mut self, raw: &RawKeyEvent) {
+        let interrupted = self.buffer.is_discarding() || self.has_history();
+        self.invalidate_context();
+        // Even a discarded press must inhibit a rewrite until key-up.
+        // Pointer scrolls may have no corresponding release.
+        let fragment = if raw.kind == EventKind::Release {
+            self.held.remove(&raw.raw_code);
+            interrupted
+        } else {
+            if self.wait_release && raw.raw_code != RawKeyEvent::POINTER {
+                self.held.insert(raw.raw_code);
+            }
+            match raw.raw_code {
+                15 | 28 | 57 | 96 | 102..=109 | RawKeyEvent::POINTER | RawKeyEvent::TOUCHPAD => {
+                    false
+                }
+                29 | 42 | 54 | 56 | 97 | RIGHT_OPTION | 125 | 126 | CAPS_LOCK | PAUSE | F12 => {
+                    interrupted
+                }
+                _ => true,
+            }
+        };
+        if fragment {
+            self.buffer.discard_until_space();
+        }
+    }
+
+    fn on_key(&mut self, raw: RawKeyEvent) -> Result<(), PlatformError> {
+        self.track_modifier_tap(&raw);
         if matches!(raw.raw_code, RawKeyEvent::POINTER | RawKeyEvent::TOUCHPAD) {
             return self.on_pointer(raw);
         }
         if raw.kind == EventKind::Release {
             self.held.remove(&raw.raw_code);
+            let previous = self.last_release.replace(raw.timestamp);
             if self.held.is_empty() && raw.modifiers.is_empty() {
                 if let Some(pending) = &mut self.pending {
                     if matches!(pending.action, Action::Auto(..)) {
-                        pending.schedule_after_release(raw.timestamp);
+                        pending.schedule_after_release(
+                            raw.timestamp,
+                            previous,
+                            self.layout_ctl.confirmation_window(),
+                        );
                     } else if self.cfg.general.cycle_word
                         && matches!(pending.action, Action::Word(_))
                     {
@@ -1157,7 +1262,7 @@ impl OrchState {
             )
             .into());
         }
-        let (detector, dicts) = build_detector(&cfg, &self.layouts);
+        let (detector, dicts) = build_detector(&cfg, &self.layouts, &self.dictionary_dirs);
         self.hint = None;
         if self.cfg.apps != cfg.apps || self.cfg.general.paused != cfg.general.paused {
             self.memory.clear();
@@ -1168,7 +1273,7 @@ impl OrchState {
         {
             self.suggestions.clear();
         }
-        self.clear_history();
+        self.invalidate_context();
         self.buffer = build_buffer(&cfg, &self.layouts, self.current_layout);
         self.detector = detector;
         self.dicts = dicts;
@@ -1182,12 +1287,18 @@ impl OrchState {
         self.check_foreground();
         self.check_memory_support();
         self.publish_controls();
+        self.input_since = Instant::now();
         info!("configuration and dictionaries reloaded");
         Ok(())
     }
 
     fn handle_ipc(&mut self, req: IpcRequest) {
         self.expire(Instant::now());
+        // A restored keyboard list can be used again if it exactly matches
+        // this session. Never enumerate sources on every character.
+        if self.layouts_changed && !matches!(req.kind, IpcKind::Layouts | IpcKind::Quit) {
+            let _ = self.check_layouts();
+        }
         let update_controls = matches!(
             req.kind,
             IpcKind::Hotkey(_)
@@ -1200,8 +1311,11 @@ impl OrchState {
         );
         let reply = match req.kind {
             IpcKind::Status => {
-                let app = self.focus.app.as_ref().map(|app| &app.0);
                 let active = self.layout_ctl.current().ok();
+                if active.is_none() && !self.layouts_changed {
+                    let _ = self.check_layouts();
+                }
+                let app = self.focus.app.as_ref().map(|app| &app.0);
                 let layout = self
                     .layouts
                     .iter()
@@ -1320,7 +1434,7 @@ impl OrchState {
                 Ok(message) => IpcResponse::Ok(message),
                 Err(error) => IpcResponse::Err(error),
             },
-            IpcKind::Layouts => match self.layout_ctl.check_layouts() {
+            IpcKind::Layouts => match self.check_layouts() {
                 Ok(()) => IpcResponse::Ok(
                     self.layouts
                         .iter()
@@ -1416,12 +1530,8 @@ pub(crate) fn build_buffer(cfg: &Config, layouts: &[Layout], current: LayoutId) 
     )
 }
 
-fn build_detector(cfg: &Config, layouts: &[Layout]) -> (Detector, Dictionaries) {
-    let dicts = dictionary::build(
-        &cfg.rules.dictionaries,
-        layouts,
-        &dictionary::default_dirs(),
-    );
+fn build_detector(cfg: &Config, layouts: &[Layout], dirs: &[PathBuf]) -> (Detector, Dictionaries) {
+    let dicts = dictionary::build(&cfg.rules.dictionaries, layouts, dirs);
     (
         Detector::new(dicts.clone(), cfg.detection.min_word_len)
             .with_rules(crate::sources::word_rules(&cfg.rules, layouts)),

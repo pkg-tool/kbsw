@@ -1,4 +1,5 @@
 mod apps;
+mod backlog;
 mod layouts;
 #[path = "tests/memory.rs"]
 mod memory_tests;
@@ -86,6 +87,7 @@ fn test_harness(
     let buffer = build_buffer(&cfg, &layouts, current_layout);
     TestHarness {
         state: OrchState {
+            dictionary_dirs: Vec::new(),
             memory: memory::AppLayouts::default(),
             cfg,
             layouts,
@@ -96,6 +98,7 @@ fn test_harness(
             focus_events: Arc::new(AtomicU64::new(0)),
             processed: 0,
             held: HashSet::new(),
+            input_since: Instant::now(),
             wait_release: false,
             modifier_tap: None,
             pending: None,
@@ -113,6 +116,7 @@ fn test_harness(
             last_toggle: None,
             toggle_count: 0,
             layout_known: true,
+            layouts_changed: false,
             layout_toggle_keys: Vec::new(),
             last_word: None,
             pointer_down: None,
@@ -122,6 +126,7 @@ fn test_harness(
             caps_interrupted: false,
             sentence_units: Vec::new(),
             sentence_last_event: None,
+            last_release: None,
             dicts,
         },
         calls,
@@ -322,13 +327,17 @@ fn typing() -> TestHarness {
 
 impl TestHarness {
     fn key(&mut self, raw_code: u32, kind: EventKind, modifiers: ModState) {
+        let timestamp = Instant::now();
         self.state
-            .on_key(RawKeyEvent {
-                raw_code,
-                kind,
-                modifiers,
-                timestamp: Instant::now(),
-            })
+            .receive_key(
+                RawKeyEvent {
+                    raw_code,
+                    kind,
+                    modifiers,
+                    timestamp,
+                },
+                timestamp,
+            )
             .unwrap();
     }
 
@@ -1771,6 +1780,54 @@ fn click_navigation_and_lost_events_invalidate_a_manual_edit() {
         assert!(h.calls.lock().unwrap().is_empty(), "key {key}");
         assert!(h.switches.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn automatic_edits_allow_for_the_desktop_switch_and_actual_key_gap() {
+    let ms = Duration::from_millis;
+    let direct = ms(0);
+    let indirect = ms(17);
+    for (gap, confirmation, expected) in [
+        (8, direct, 130),
+        (39, direct, 130),
+        (40, direct, 0),
+        (8, indirect, 180),
+        (60, indirect, 180),
+        (150, indirect, 180),
+        (179, indirect, 180),
+        (180, indirect, 100),
+    ] {
+        assert_eq!(auto_delay(ms(gap), confirmation), ms(expected));
+    }
+}
+
+#[test]
+fn a_short_space_after_a_long_key_still_joins_the_next_word() {
+    let mut h = typing();
+    h.type_keys(&GHBDTN[..5]);
+    let start = Instant::now();
+    for (raw_code, kind, elapsed) in [
+        (GHBDTN[5], EventKind::Press, 0),
+        (GHBDTN[5], EventKind::Release, 110),
+        (57, EventKind::Press, 120),
+        (57, EventKind::Release, 130),
+    ] {
+        h.state
+            .on_key(RawKeyEvent {
+                raw_code,
+                kind,
+                timestamp: start + Duration::from_millis(elapsed),
+                modifiers: ModState::NONE,
+            })
+            .unwrap();
+    }
+    let ready = h.state.pending.as_ref().unwrap().ready.unwrap();
+    assert!(ready >= start + Duration::from_millis(130));
+    h.type_keys(&[47, 48, 35, 57]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(11), Text("привет мир ".into())]
+    );
 }
 
 #[test]

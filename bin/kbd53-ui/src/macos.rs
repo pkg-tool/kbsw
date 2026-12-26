@@ -22,6 +22,7 @@ unsafe extern "C" {
         paused: bool,
         auto: bool,
         ready: bool,
+        layouts_changed: bool,
         hint: *const c_char,
         notice: *const c_char,
         has_offer: bool,
@@ -46,6 +47,8 @@ extern "C" fn dispatch(number: i32) {
         1 => Action::Power,
         2 => Action::Auto,
         3 => Action::Quit,
+        4 => Action::Refresh,
+        5 => Action::Restart,
         _ => return,
     };
     if let Some(tx) = ACTIONS.get() {
@@ -81,9 +84,18 @@ pub fn quit() {
     unsafe { kbd53_quit() }
 }
 
-pub fn update_menu(state: &State, reveal: bool) {
+fn menu_text(state: &State) -> (String, &'static str) {
     let active = state.status.as_ref();
-    let english = is_english();
+    if let Some(s) = active.filter(|s| s.layouts_changed) {
+        return (
+            tr("Раскладки изменились", "Keyboard layouts changed").to_owned(),
+            if s.paused {
+                tr("Сначала снимите паузу.", "Resume before restarting.")
+            } else {
+                ""
+            },
+        );
+    }
     let hint = match active {
         None => tr("Служба остановлена", "Service stopped"),
         Some(s) if !s.allows_fixes() => s.mode_title(),
@@ -113,9 +125,15 @@ pub fn update_menu(state: &State, reveal: bool) {
         }
         _ => hint.to_owned(),
     };
-    let title = CString::new(hint).expect("constant menu strings");
+    (hint, active.and_then(|s| s.hint).unwrap_or_default())
+}
+
+pub fn update_menu(state: &State, reveal: bool) {
+    let active = state.status.as_ref();
+    let (title, notice) = menu_text(state);
+    let title = CString::new(title).expect("constant menu strings");
     let has_offer = active.is_some_and(|s| s.offer.is_some_and(|id| id > 0));
-    let notice = CString::new(active.and_then(|s| s.hint).unwrap_or_default()).unwrap_or_default();
+    let notice = CString::new(notice).unwrap_or_default();
     // SAFETY: The bridge copies both strings before asynchronously updating AppKit.
     unsafe {
         kbd53_menu_update(
@@ -123,10 +141,11 @@ pub fn update_menu(state: &State, reveal: bool) {
             active.is_some_and(|s| s.paused),
             active.is_some_and(|s| s.auto),
             !state.starting && state.desktop.ready(),
+            active.is_some_and(|s| s.layouts_changed),
             title.as_ptr(),
             notice.as_ptr(),
             has_offer,
-            english,
+            is_english(),
             reveal,
         );
     }
@@ -228,6 +247,7 @@ fn run(config_path: Option<PathBuf>, cfg: Config) -> Result<(), Box<dyn std::err
     let shortcut = Arc::new(AtomicU32::new(0));
     let (layout, window) = desktop::connect(Arc::clone(&shortcut))?;
     let deps = Dependencies {
+        dictionary_dirs: kbd53_app::dictionary::default_dirs(),
         layout,
         window,
         config_path,
@@ -270,4 +290,43 @@ pub fn doctor(config: Option<&Path>) -> Result<String, String> {
         "Мониторинг ввода — {listen}\nУниверсальный доступ — {accessibility}\nОтправка исправлений — {post}\n\nИсточники ввода\n{layouts}\n\nЕсли после обновления права не действуют, удалите старую запись в системных настройках, заново добавьте kbd53.app и перезапустите приложение через «Завершить kbd53».\nПереключением раскладки для каждого документа управляет macOS. Исправления приостанавливаются в известных защищённых полях, при Caps Lock и в режиме композиции.",
         "Input Monitoring — {listen}\nAccessibility — {accessibility}\nSending corrections — {post}\n\nInput sources\n{layouts}\n\nIf access stops working after an update, remove the old entry in System Settings and add kbd53.app again. Choose Quit kbd53, then reopen the app.\nmacOS manages per-document layout switching. Corrections pause in detected secure fields, during Caps Lock and while composing text."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::Status;
+
+    #[test]
+    fn changed_layouts_replace_both_shortcuts_and_stale_advice() {
+        let mut state = State {
+            status: Status::parse(
+                "OK paused=false layout=None app=None events=12 auto=true corrections=1 \
+                 hotkey=DoubleShift case_key=DoubleRightOption hint=ambiguous",
+            ),
+            ..State::default()
+        };
+        let (shortcuts, advice) = menu_text(&state);
+        assert!(shortcuts.contains("Shift") && shortcuts.contains("Option"));
+        assert!(!advice.is_empty());
+
+        state.status.as_mut().unwrap().layouts_changed = true;
+        let (title, notice) = menu_text(&state);
+        assert_eq!(
+            title,
+            tr("Раскладки изменились", "Keyboard layouts changed")
+        );
+        assert!(notice.is_empty());
+        state.status.as_mut().unwrap().paused = true;
+        assert_eq!(
+            menu_text(&state),
+            (
+                title,
+                tr("Сначала снимите паузу.", "Resume before restarting.")
+            )
+        );
+        state.status.as_mut().unwrap().paused = false;
+        state.status.as_mut().unwrap().layouts_changed = false;
+        assert_eq!(menu_text(&state), (shortcuts, advice));
+    }
 }

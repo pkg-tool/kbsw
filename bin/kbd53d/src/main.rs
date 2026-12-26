@@ -54,6 +54,7 @@ fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let desktop = connect_desktop(args.autostart)?;
     tracing::info!(method = desktop.method, "desktop integration");
     let deps = Dependencies {
+        dictionary_dirs: kbd53_app::dictionary::default_dirs(),
         input: Box::new(EvdevReader::open_all()?),
         injector: Box::new(UinputInjector::open()?),
         layout: desktop.layout,

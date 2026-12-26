@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kbd53_core::{Layout, LayoutId, RawKeyEvent};
 
@@ -12,17 +12,18 @@ use crate::input::{InputInjector, InputSource};
 use crate::layout::LayoutController;
 use crate::window::{ActiveAppObserver, AppId, Focus};
 
-/// Event source that reads from a pre-populated queue.
+/// A pre-populated queue of key presses. Typing starts when the service
+/// begins polling, after dictionary loading and IPC setup.
 #[derive(Default)]
 pub struct MockInputSource {
-    queue: VecDeque<RawKeyEvent>,
+    queue: VecDeque<u32>,
 }
 
 impl MockInputSource {
     #[must_use]
-    pub fn new(events: Vec<RawKeyEvent>) -> Self {
+    pub fn new(keys: &[u32]) -> Self {
         Self {
-            queue: events.into(),
+            queue: keys.iter().copied().collect(),
         }
     }
 }
@@ -33,7 +34,7 @@ impl InputSource for MockInputSource {
     }
     fn poll(&mut self, timeout: Duration) -> Result<Option<RawKeyEvent>, PlatformError> {
         match self.queue.pop_front() {
-            Some(ev) => Ok(Some(ev)),
+            Some(code) => Ok(Some(RawKeyEvent::press(code, Instant::now()))),
             None => {
                 std::thread::sleep(timeout);
                 Ok(None)

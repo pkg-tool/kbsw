@@ -71,7 +71,10 @@ impl OrchState {
     }
 
     pub(super) fn blocked(&self) -> bool {
-        self.paused || self.focus.restricted || self.app_mode() == AppMode::Off
+        self.paused
+            || self.layouts_changed
+            || self.focus.restricted
+            || self.app_mode() == AppMode::Off
     }
 
     pub(super) fn automatic(&self) -> bool {

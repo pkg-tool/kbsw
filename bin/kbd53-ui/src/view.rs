@@ -9,7 +9,7 @@ use kbd53_config::Hotkey;
 use kbd53_i18n::{tr, tr_format, Language};
 
 use super::{Action, Duration, Instant, Settings};
-use crate::control::{case_keys, Status, WORD_KEYS};
+use crate::control::{case_keys, case_shortcut_hint, Status, WORD_KEYS};
 use crate::editor::Page;
 
 const BLUE: Color32 = Color32::from_rgb(39, 93, 214);
@@ -138,18 +138,8 @@ fn undo_key(word: Hotkey) -> Option<String> {
 
 fn case_note(status: &Status, macos: bool) -> String {
     if !status.case_available {
-        return if macos {
-            tr(
-                "Эта клавиша занята. Для регистра выберите 2× правый Option.",
-                "This key is in use. Choose 2× Right Option to toggle case.",
-            )
-        } else {
-            tr(
-                "Эта клавиша недоступна. Выберите другую клавишу регистра.",
-                "This key is unavailable. Choose a different case shortcut.",
-            )
-        }
-        .into();
+        let next = case_shortcut_hint(macos);
+        return tr_format!("Эта клавиша занята. {next}.", "This key is in use. {next}.");
     }
     if let Some(undo) = undo_key(status.hotkey).filter(|_| status.word_available) {
         return tr_format!(
@@ -346,7 +336,12 @@ impl Settings {
             });
         });
         if self.loaded {
-            if self.state.layout_changed {
+            if self
+                .state
+                .status
+                .as_ref()
+                .is_some_and(|s| s.layouts_changed)
+            {
                 ui.add_space(6.0);
                 panel(ui, |ui| {
                     if row(
@@ -738,8 +733,12 @@ impl Settings {
                         "Connects on next start",
                     )
                 };
-                let reconnect =
-                    !connected && self.state.status.is_some() && !self.state.layout_changed;
+                let reconnect = !connected
+                    && self
+                        .state
+                        .status
+                        .as_ref()
+                        .is_some_and(|s| !s.layouts_changed);
                 if row(
                     ui,
                     tr("Расширение GNOME", "GNOME extension"),

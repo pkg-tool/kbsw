@@ -16,6 +16,7 @@ struct Desktop {
     recheck: Option<Focus>,
     support: LayoutMemory,
     stale: bool,
+    disconnected: bool,
     no_ids: bool,
     reply_without_switch: Option<bool>,
     attempts: Arc<Mutex<Vec<(u64, String, String)>>>,
@@ -58,8 +59,11 @@ impl LayoutController for Desktop {
     }
 
     fn check_layouts(&self) -> Result<(), PlatformError> {
+        if self.disconnected {
+            return Err(PlatformError::Unavailable("display".into()));
+        }
         if self.stale {
-            return Err(PlatformError::Unavailable("sources changed".into()));
+            return Err(PlatformError::LayoutsChanged("sources changed".into()));
         }
         Ok(())
     }
@@ -123,6 +127,7 @@ fn session() -> (TestHarness, Desktop) {
         recheck: None,
         support: LayoutMemory::Available,
         stale: false,
+        disconnected: false,
         no_ids: false,
         reply_without_switch: None,
         attempts: Default::default(),
@@ -335,6 +340,31 @@ fn skipped(prepare: impl FnOnce(&mut TestHarness, &mut Desktop)) {
 }
 
 #[test]
+fn failed_restores_only_prompt_for_a_restart_on_confirmed_source_changes() {
+    let (mut h, mut desktop) = returning();
+    desktop.disconnected = true;
+    desktop.activate(&mut h);
+    assert!(!h.state.layouts_changed);
+    assert!(desktop.attempts.lock().unwrap().is_empty());
+
+    let (mut h, mut desktop) = returning();
+    desktop.stale = true;
+    desktop.activate(&mut h);
+    assert!(h.state.layouts_changed);
+    assert!(desktop.attempts.lock().unwrap().is_empty());
+    desktop.disconnected = true;
+    desktop.install(&mut h);
+    assert!(h.state.check_layouts().is_err());
+    assert!(h.state.layouts_changed);
+    desktop.disconnected = false;
+    desktop.stale = false;
+    desktop.install(&mut h);
+    h.state.check_layouts().unwrap();
+    assert!(!h.state.layouts_changed);
+    assert!(desktop.attempts.lock().unwrap().is_empty());
+}
+
+#[test]
 fn private_unidentified_or_changed_contexts_cannot_restore() {
     skipped(|_, d| d.focus.restricted = true);
     skipped(|_, d| d.focus.app = None);
@@ -345,7 +375,6 @@ fn private_unidentified_or_changed_contexts_cannot_restore() {
     skipped(|_, d| d.no_ids = true);
     skipped(|h, _| *h.active.lock().unwrap() = US);
     skipped(|h, _| *h.active.lock().unwrap() = LayoutId(8));
-    skipped(|_, d| d.stale = true);
     skipped(|h, _| h.state.layouts[0].display_name = "different".into());
     skipped(|h, _| {
         let mut duplicate = h.state.layouts[0].clone();
