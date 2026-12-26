@@ -357,6 +357,10 @@ fn parse(s: &str) -> Result<IpcKind, IpcError> {
                 "F15" => Hotkey::Pause,
                 "F12" => Hotkey::F12,
                 "DOUBLESHIFT" | "DOUBLE-SHIFT" if command == "HOTKEY" => Hotkey::DoubleShift,
+                #[cfg(target_os = "macos")]
+                "DOUBLERIGHTOPTION" | "DOUBLE-RIGHT-OPTION" if command == "CASEKEY" => {
+                    Hotkey::DoubleRightOption
+                }
                 "OFF" => Hotkey::Off,
                 _ => return Err(IpcError::Malformed("invalid shortcut".into())),
             };
@@ -414,6 +418,14 @@ mod tests {
         assert_eq!(parse("case").unwrap(), IpcKind::Case);
         assert_eq!(parse("casekey F12").unwrap(), IpcKind::CaseKey(Hotkey::F12));
         assert!(parse("casekey DoubleShift").is_err());
+        for key in ["DoubleRightOption", "double-right-option"] {
+            assert!(parse(&format!("hotkey {key}")).is_err());
+            let result = parse(&format!("casekey {key}"));
+            #[cfg(target_os = "macos")]
+            assert_eq!(result.unwrap(), IpcKind::CaseKey(Hotkey::DoubleRightOption));
+            #[cfg(not(target_os = "macos"))]
+            assert!(result.is_err());
+        }
         assert_eq!(
             parse("review 5").unwrap(),
             IpcKind::Offer(OfferAction::Review, 5)

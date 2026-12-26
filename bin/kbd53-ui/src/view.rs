@@ -9,6 +9,7 @@ use kbd53_config::Hotkey;
 use kbd53_i18n::{tr, tr_format, Language};
 
 use super::{Action, Duration, Instant, Settings};
+use crate::control::{case_keys, Status, WORD_KEYS};
 use crate::editor::Page;
 
 const BLUE: Color32 = Color32::from_rgb(39, 93, 214);
@@ -99,29 +100,94 @@ fn toggle(ui: &mut Ui, title: &str, on: bool) -> bool {
 }
 
 fn button(ui: &mut Ui, label: &str, primary: bool) -> bool {
-    let mut button = Button::new(RichText::new(label).size(14.0))
-        .corner_radius(8)
-        .min_size(vec2(102.0, 34.0));
-    if primary {
-        button = Button::new(RichText::new(label).size(14.0).color(Color32::WHITE))
+    button_with_width(ui, label, primary, 102.0)
+}
+
+fn button_with_width(ui: &mut Ui, label: &str, primary: bool, width: f32) -> bool {
+    let text = RichText::new(label).size(14.0);
+    let button = if primary {
+        Button::new(text.color(Color32::WHITE))
             .fill(BLUE)
             .stroke(Stroke::NONE)
-            .corner_radius(8)
-            .min_size(vec2(102.0, 34.0));
-    }
-    ui.add(button)
+    } else {
+        Button::new(text)
+    };
+    ui.add(button.corner_radius(8).min_size(vec2(width, 34.0)))
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
 }
 
-fn key_name(key: Hotkey) -> &'static str {
+pub(super) fn key_name(key: Hotkey) -> &'static str {
     match key {
         Hotkey::Pause if cfg!(target_os = "macos") => "F15",
         Hotkey::Pause => "Pause",
         Hotkey::DoubleShift => tr("Двойной Shift", "Double Shift"),
+        Hotkey::DoubleRightOption => tr("2× правый Option", "2× Right Option"),
         Hotkey::F12 => "F12",
         Hotkey::Off => tr("Выкл.", "Off"),
     }
+}
+
+fn undo_key(word: Hotkey) -> Option<String> {
+    match word {
+        Hotkey::Off | Hotkey::DoubleRightOption => None,
+        Hotkey::DoubleShift => Some(tr("2× правый Shift", "2× Right Shift").to_owned()),
+        Hotkey::Pause | Hotkey::F12 => Some(format!("Shift+{}", key_name(word))),
+    }
+}
+
+fn case_note(status: &Status, macos: bool) -> String {
+    if !status.case_available {
+        return if macos {
+            tr(
+                "Эта клавиша занята. Для регистра выберите 2× правый Option.",
+                "This key is in use. Choose 2× Right Option to toggle case.",
+            )
+        } else {
+            tr(
+                "Эта клавиша недоступна. Выберите другую клавишу регистра.",
+                "This key is unavailable. Choose a different case shortcut.",
+            )
+        }
+        .into();
+    }
+    if let Some(undo) = undo_key(status.hotkey).filter(|_| status.word_available) {
+        return tr_format!(
+            "Отменить смену регистра — {undo}",
+            "Undo the case change with {undo}"
+        );
+    }
+    tr(
+        "Для отмены выберите доступную клавишу исправления слова.",
+        "Choose an available word shortcut to enable undo.",
+    )
+    .into()
+}
+
+fn case_buttons(
+    ui: &mut Ui,
+    current: Option<Hotkey>,
+    word: Hotkey,
+    available: bool,
+    macos: bool,
+) -> Option<Hotkey> {
+    let mut selected = None;
+    ui.horizontal(|ui| {
+        let width = if macos { 60.0 } else { 102.0 };
+        for &key in case_keys(macos) {
+            let enabled = key == Hotkey::Off || (available && key != word);
+            if ui
+                .add_enabled_ui(enabled, |ui| {
+                    button_with_width(ui, key_name(key), current == Some(key), width)
+                })
+                .inner
+                && current != Some(key)
+            {
+                selected = Some(key);
+            }
+        }
+    });
+    selected
 }
 
 impl Settings {
@@ -438,32 +504,23 @@ impl Settings {
                     "Start the new service version to choose a key.",
                 ));
             }
-            ui.horizontal(|ui| {
-                for key in [Hotkey::Pause, Hotkey::F12, Hotkey::Off] {
-                    let enabled = !self.busy && current.is_some() && (key == Hotkey::Off || (available && key != word));
-                    if ui.add_enabled_ui(enabled, |ui| {
-                        button(ui, key_name(key), current == Some(key))
-                    }).inner && current != Some(key) {
-                        self.send(Action::CaseKey(key));
-                    }
-                }
-            });
+            let choice = ui.add_enabled_ui(!self.busy && current.is_some(), |ui| {
+                case_buttons(ui, current, word, available, cfg!(target_os = "macos"))
+            }).inner;
+            if let Some(key) = choice {
+                self.send(Action::CaseKey(key));
+            }
             ui.add_space(6.0);
-            let note = match self.state.status.as_ref() {
-                Some(s) if !s.case_available => tr(
-                    "Эта клавиша недоступна. Выберите другую клавишу регистра.",
-                    "This key is unavailable. Choose a different case shortcut.",
-                ),
-                Some(s) if !s.word_available || word == Hotkey::Off => tr(
-                    "Для отмены выберите доступную клавишу исправления слова.",
-                    "Choose an available word shortcut to enable undo.",
-                ),
-                _ => tr(
-                    "Клавиша исправления слова занята. Отмена совпадает с отменой обычного исправления.",
-                    "The word-fix key is reserved. Undo uses the same shortcut.",
-                ),
-            };
-            ui.label(note);
+            if let Some(status) = self.state.status.as_ref() {
+                ui.label(case_note(status, cfg!(target_os = "macos")));
+            }
+            #[cfg(target_os = "macos")]
+            if current.is_some() {
+                ui.label(tr(
+                    "Если двойной Option запускает Диктовку, смените её сочетание или выберите другую клавишу.",
+                    "If pressing Option twice starts Dictation, change its shortcut or choose another key.",
+                ));
+            }
             ui.add_space(8.0);
             button(ui, tr("Закрыть", "Close"), false)
         });
@@ -497,16 +554,18 @@ impl Settings {
             ui.separator();
             ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr("Исправить слово или выделение", "Fix word or selection"))
-                        .size(15.0),
-                );
+                let label = if case_key == Some(Hotkey::DoubleRightOption) {
+                    tr("Слово или выделение", "Word or selection")
+                } else {
+                    tr("Исправить слово или выделение", "Fix word or selection")
+                };
+                ui.label(RichText::new(label).size(15.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let title = match case_key {
                         None | Some(Hotkey::Off) => tr("Регистр…", "Case…").to_owned(),
                         Some(key) => {
                             let name = key_name(key);
-                            if case_conflict {
+                            if case_conflict && key != Hotkey::DoubleRightOption {
                                 tr_format!("Регистр · {name} занят", "Case · {name} unavailable")
                             } else {
                                 tr_format!("Регистр · {name}", "Case · {name}")
@@ -525,7 +584,7 @@ impl Settings {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let unit = (ui.available_width() - 15.0) / 4.7;
-                for key in [Hotkey::Pause, Hotkey::F12, Hotkey::DoubleShift, Hotkey::Off] {
+                for key in WORD_KEYS {
                     let chosen = selected == key;
                     let width = if key == Hotkey::DoubleShift {
                         unit * 1.7
@@ -569,7 +628,9 @@ impl Settings {
                     "2× Left Shift to fix, 2× Right Shift to undo",
                 )
                 .into(),
-                Hotkey::Off => tr("Горячие клавиши отключены", "Shortcuts disabled").into(),
+                Hotkey::Off | Hotkey::DoubleRightOption => {
+                    tr("Клавиша исправления отключена", "Word shortcut disabled").into()
+                }
                 key => {
                     let name = key_name(key);
                     tr_format!(
@@ -842,7 +903,63 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::Status;
+
+    #[test]
+    fn case_note_only_suggests_option_for_an_unavailable_mac_case_key() {
+        let line = "OK paused=false layout=None app=None events=12 auto=true corrections=1 hotkey=DoubleShift case_key=F15 case_available=false";
+        let mut status = Status::parse(line).unwrap();
+        assert!(case_note(&status, true).contains("2× правый Option"));
+        status.case_key = Some(Hotkey::F12);
+        assert!(case_note(&status, true).contains("2× правый Option"));
+        assert!(!case_note(&status, false).contains("Option"));
+        status.case_key = Some(Hotkey::DoubleRightOption);
+        status.case_available = true;
+        assert!(case_note(&status, true).contains("2× правый Shift"));
+        status.hotkey = Hotkey::Pause;
+        assert!(!case_note(&status, true).contains("Option"));
+        status.word_available = false;
+        assert!(!case_note(&status, true).contains("Shift"));
+    }
+
+    #[test]
+    fn mac_case_buttons_fit_one_row_and_select_the_option_gesture() {
+        use egui::{pos2, Event, PointerButton, RawInput, Rect};
+
+        let ctx = egui::Context::default();
+        let width = 456. - 88.; // Minimum window width less the modal margins.
+        let draw = |events| {
+            let mut choice = None;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(width, 70.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        ui.spacing_mut().button_padding = vec2(12., 5.);
+                        let row = ui.scope(|ui| {
+                            case_buttons(ui, Some(Hotkey::Pause), Hotkey::DoubleShift, true, true)
+                        });
+                        choice = row.inner;
+                        let size = row.response.rect.size();
+                        assert!(size.x <= width && size.y <= 35., "button row {size:?}");
+                    });
+            });
+            choice
+        };
+        let pos = pos2(55., 17.);
+        let click = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        draw(vec![]);
+        draw(vec![Event::PointerMoved(pos), click(true)]);
+        assert_eq!(draw(vec![click(false)]), Some(Hotkey::DoubleRightOption));
+    }
 
     #[test]
     fn status_messages_leave_room_for_pause_at_minimum_window_width() {
@@ -858,6 +975,7 @@ mod tests {
                 "mode=global hint=case-layout",
                 "mode=global hint=word-unavailable",
                 "mode=global hint=case-unavailable",
+                "mode=global hint=case-unavailable case_key=F15",
                 "mode=off hint=app-off",
                 "mode=off hint=unknown-off",
                 "mode=manual hint=app-manual",

@@ -192,6 +192,35 @@ fn invalid_exact_selectors_and_conflicting_selection_shortcuts_are_rejected() {
 }
 
 #[test]
+fn right_option_is_a_mac_only_selection_shortcut() {
+    use kbd53_config::{set_case_hotkey, set_hotkey};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.toml");
+    let path = Some(file.as_path());
+    let key = Hotkey::DoubleRightOption;
+    assert_eq!(key.name(), "DoubleRightOption");
+    set_hotkey(path, Hotkey::DoubleShift).unwrap();
+    let original = fs::read_to_string(&file).unwrap();
+    assert!(set_hotkey(path, key).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    let saved = set_case_hotkey(path, key);
+    #[cfg(target_os = "macos")]
+    {
+        saved.unwrap();
+        let general = load(path).unwrap().general;
+        assert_eq!(general.hotkey, Hotkey::DoubleShift);
+        assert_eq!(general.case_hotkey, key);
+        set_case_hotkey(path, Hotkey::Off).unwrap();
+        assert!(!fs::read_to_string(&file).unwrap().contains("case_hotkey"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(saved.is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    }
+}
+
+#[test]
 fn manual_ids_are_distinct_exact_names_and_independent_of_pairs() {
     let mut layouts = LayoutsConfig::default();
     for invalid in [

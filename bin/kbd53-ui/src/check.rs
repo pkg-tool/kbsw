@@ -33,11 +33,12 @@ impl eframe::App for Check {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        const PAGES: [Option<Page>; 4] = [
+        const PAGES: [Option<Page>; 5] = [
             None,
             Some(Page::Layouts),
             Some(Page::Rules),
             Some(Page::Apps),
+            None,
         ];
         let Some(&language) = [Language::Russian, Language::English].get(self.step / PAGES.len())
         else {
@@ -48,6 +49,13 @@ impl eframe::App for Check {
         let page = PAGES[self.step % PAGES.len()];
         self.settings.state.saved.language = language;
         language.apply();
+        self.settings.case_dialog = self.step % PAGES.len() == PAGES.len() - 1;
+        self.settings.state.status = self.settings.case_dialog.then(|| {
+            let key = if cfg!(target_os = "macos") { "DoubleRightOption" } else { "F12" };
+            crate::control::Status::parse(&format!(
+                "OK paused=false layout=None app=None events=0 auto=true corrections=0 hotkey=DoubleShift case_key={key} panel=true",
+            )).expect("case shortcut status")
+        });
         system::update_menu(&self.settings.state, false);
         // This runs on the main thread. The TIS query is safe on macOS
         // even on a runner with one layout and no Accessibility permission.

@@ -2,6 +2,124 @@ use super::*;
 
 const GERMAN: LayoutId = LayoutId(8);
 
+fn option_selection() -> TestHarness {
+    let mut h = typing();
+    h.state.cfg.general.hotkey = Hotkey::DoubleShift;
+    h.state.cfg.general.case_hotkey = Hotkey::DoubleRightOption;
+    h.state.window = Box::new(Selected::new("Hello"));
+    highlight(&mut h);
+    h
+}
+
+#[test]
+fn right_option_waits_for_a_complete_pair_and_preserves_undo() {
+    let mut h = option_selection();
+    h.type_keys(&[100]);
+    h.key(100, EventKind::Press, ModState::ALT);
+    assert!(h.calls.lock().unwrap().is_empty());
+    h.key(100, EventKind::Release, ModState::NONE);
+    assert_eq!(*h.calls.lock().unwrap(), [Text("HELLO".into())]);
+    h.type_keys(&[100, 100, 54, 54]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Text("HELLO".into()), Backspace(5), Text("Hello".into())]
+    );
+    assert!(h.switches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn option_does_not_replace_a_recalled_word_or_merge_with_shift() {
+    let mut h = typing();
+    h.state.cfg.general.hotkey = Hotkey::DoubleShift;
+    h.state.cfg.general.case_hotkey = Hotkey::DoubleRightOption;
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[100, 100, 42, 100, 42]);
+    assert!(h.calls.lock().unwrap().is_empty());
+    h.type_keys(&[42]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(6), Text("привет".into())]
+    );
+}
+
+#[test]
+fn chords_repeats_a_different_side_and_stale_taps_cannot_change_case() {
+    for pair in [[56, 56], [56, 100], [100, 56]] {
+        let mut h = option_selection();
+        h.type_keys(&pair);
+        assert!(h.calls.lock().unwrap().is_empty());
+    }
+
+    for (down, up) in [
+        (ModState::NONE, ModState::NONE),
+        (ModState::ALT | ModState::SHIFT, ModState::NONE),
+        (ModState::ALT, ModState::ALT),
+    ] {
+        let mut h = option_selection();
+        h.type_keys(&[100]);
+        h.key(100, EventKind::Press, down);
+        h.key(100, EventKind::Release, up);
+        assert!(h.calls.lock().unwrap().is_empty());
+        assert!(h.state.pending.is_none());
+        assert!(h.state.modifier_tap.is_none());
+    }
+
+    let mut h = option_selection();
+    h.type_keys(&[100]);
+    h.key(100, EventKind::Press, ModState::ALT);
+    h.key(100, EventKind::Repeat, ModState::ALT);
+    h.key(100, EventKind::Release, ModState::NONE);
+    assert!(h.calls.lock().unwrap().is_empty());
+
+    for delays in [[0, 331, 340, 350], [0, 10, 341, 351], [0, 10, 20, 351]] {
+        let mut h = option_selection();
+        let start = Instant::now();
+        for (i, ms) in delays.into_iter().enumerate() {
+            let down = i % 2 == 0;
+            h.state
+                .on_key(RawKeyEvent {
+                    raw_code: 100,
+                    kind: if down {
+                        EventKind::Press
+                    } else {
+                        EventKind::Release
+                    },
+                    modifiers: if down { ModState::ALT } else { ModState::NONE },
+                    timestamp: start + Duration::from_millis(ms),
+                })
+                .unwrap();
+        }
+        assert!(h.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn option_is_opt_in_and_never_resurrects_a_selection() {
+    let mut h = option_selection();
+    h.state.cfg.general.case_hotkey = Hotkey::Off;
+    h.type_keys(&[100, 100]);
+    assert!(h.calls.lock().unwrap().is_empty());
+
+    let mut h = option_selection();
+    h.type_keys(&[100]);
+    h.key(100, EventKind::Press, ModState::ALT);
+    h.key(14, EventKind::Press, ModState::ALT);
+    h.key(14, EventKind::Release, ModState::ALT);
+    h.key(100, EventKind::Release, ModState::NONE);
+    h.type_keys(&[100, 100]);
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert!(h.state.selection_gesture.is_none());
+
+    let mut h = option_selection();
+    h.type_keys(&[100]);
+    h.state.observe_focus(Focus {
+        token: 5,
+        ..Focus::default()
+    });
+    h.type_keys(&[100, 100]);
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
 #[test]
 fn case_follows_the_highlight_and_undo_counts_result_scalars() {
     for (initial, changed, layout) in [

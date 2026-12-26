@@ -75,6 +75,8 @@ jobs:
       - name: Run native tests
         env:
           KBD53_REQUIRE_QUARTZ: '1'
+          # Only temporary hosted runners may exercise real TIS source changes.
+          KBD53_CI_LAYOUTS: '1'
         run: cargo test --locked --workspace --exclude kbd53-linux --features kbd53-macos/native-check
       - name: Build, mount and verify both disk images
         run: |

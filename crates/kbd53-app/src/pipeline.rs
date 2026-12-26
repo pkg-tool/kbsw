@@ -44,6 +44,7 @@ const CYCLE_QUIET: Duration = Duration::from_millis(40);
 const PAUSE: u32 = 119;
 const F12: u32 = 88;
 const CAPS_LOCK: u32 = 58;
+const RIGHT_OPTION: u32 = 100;
 const KEY_A: u32 = 30;
 const MAX_SENTENCE: usize = 256;
 const EDIT_DEADLINE: Duration = Duration::from_millis(750);
@@ -190,7 +191,7 @@ fn run_loop(
         processed: 0,
         held: HashSet::new(),
         wait_release,
-        shift: None,
+        modifier_tap: None,
         pending: None,
         overlap: None,
         undo: None,
@@ -278,7 +279,7 @@ enum Action {
     Undo { queued_words: usize },
 }
 
-struct ShiftTap {
+struct ModifierTap {
     code: u32,
     when: Instant,
     released: bool,
@@ -368,7 +369,7 @@ struct OrchState {
     processed: u64,
     held: HashSet<u32>,
     wait_release: bool,
-    shift: Option<ShiftTap>,
+    modifier_tap: Option<ModifierTap>,
     pending: Option<Pending>,
     // The correction interrupted by the next key and where it ended in sentence_units.
     overlap: Option<(usize, edit::AutoEdit)>,
@@ -406,7 +407,7 @@ impl OrchState {
         match key {
             Hotkey::Pause => Some(PAUSE),
             Hotkey::F12 => Some(F12),
-            Hotkey::DoubleShift | Hotkey::Off => None,
+            Hotkey::DoubleShift | Hotkey::DoubleRightOption | Hotkey::Off => None,
         }
     }
 
@@ -465,7 +466,7 @@ impl OrchState {
         self.pointer_down = None;
         self.selection_gesture = None;
         self.caps_interrupted = false;
-        self.shift = None;
+        self.modifier_tap = None;
         self.pending = None;
         self.undo = None;
     }
@@ -673,15 +674,24 @@ impl OrchState {
         self.pending = Some(Pending::new(action, when));
     }
 
-    // A chord or a long hold is never a tap. Left and right Shift
-    // are intentionally separate so undo is available on small keyboards.
-    fn track_shift(&mut self, raw: &RawKeyEvent) {
-        let prior = self.shift.take();
-        if self.cfg.general.hotkey != Hotkey::DoubleShift
-            || !matches!(raw.raw_code, 42 | 54)
-            || self.blocked()
-            || raw.modifiers.has_command()
-        {
+    fn case_modifier(&self, raw: &RawKeyEvent) -> bool {
+        raw.raw_code == RIGHT_OPTION
+            && self.cfg.general.case_hotkey == Hotkey::DoubleRightOption
+            && match raw.kind {
+                EventKind::Press => raw.modifiers == ModState::ALT,
+                EventKind::Release => raw.modifiers.is_empty(),
+                EventKind::Repeat => false,
+            }
+    }
+
+    // Sharing a single pending tap means a different modifier cancels the
+    // gesture. Never reserve or consume a modifier on the desktop.
+    fn track_modifier_tap(&mut self, raw: &RawKeyEvent) {
+        let prior = self.modifier_tap.take();
+        let shift = matches!(raw.raw_code, 42 | 54)
+            && self.cfg.general.hotkey == Hotkey::DoubleShift
+            && !raw.modifiers.has_command();
+        if !(shift || self.case_modifier(raw)) || self.blocked() {
             return;
         }
         let prior = prior.filter(|p| {
@@ -690,7 +700,7 @@ impl OrchState {
         });
         match raw.kind {
             EventKind::Press if self.held.is_empty() => {
-                self.shift = Some(ShiftTap {
+                self.modifier_tap = Some(ModifierTap {
                     code: raw.raw_code,
                     when: raw.timestamp,
                     released: false,
@@ -699,18 +709,20 @@ impl OrchState {
             }
             EventKind::Release => {
                 // A tap starts only with no other key held. Any intervening
-                // key already took the pending Shift at the top of this method.
+                // key already took the pending tap at the top of this method.
                 let Some(tap) = prior.filter(|p| !p.released) else {
                     return;
                 };
-                if tap.second {
-                    self.queue_shortcut(tap.code == 54, raw.timestamp);
-                } else {
-                    self.shift = Some(ShiftTap {
+                if !tap.second {
+                    self.modifier_tap = Some(ModifierTap {
                         released: true,
                         when: raw.timestamp,
                         ..tap
                     });
+                } else if shift {
+                    self.queue_shortcut(tap.code == 54, raw.timestamp);
+                } else if self.selection_gesture.is_some() {
+                    self.pending = Some(Pending::new(Action::Case, raw.timestamp));
                 }
             }
             _ => {}
@@ -779,7 +791,7 @@ impl OrchState {
 
     fn on_key(&mut self, raw: RawKeyEvent) -> Result<(), PlatformError> {
         self.statistics.events_seen += 1;
-        self.track_shift(&raw);
+        self.track_modifier_tap(&raw);
         if raw.raw_code == 0 {
             self.held.clear();
             self.invalidate_context();
@@ -856,6 +868,11 @@ impl OrchState {
         // next command key will either extend it or invalidate the context.
         if matches!(raw.raw_code, 29 | 97 | 125 | 126) && self.selection_gesture.is_some() {
             self.pending = None;
+            return Ok(());
+        }
+        // A bare right Option may be the first half of the case shortcut.
+        // A following command key will still invalidate the selection.
+        if self.case_modifier(&raw) {
             return Ok(());
         }
         if raw.modifiers.has_command() || raw.raw_code == CAPS_LOCK {
@@ -1030,10 +1047,10 @@ impl OrchState {
         let result = match pending.action {
             Action::Word(steps) => {
                 // A first Shift tap from the next gesture may already be up.
-                let shift = self.shift.take();
+                let tap = self.modifier_tap.take();
                 let keyboard = self.current_layout;
                 let result = edit::apply_word_from(self, steps, pending.original_keyboard);
-                self.shift = shift;
+                self.modifier_tap = tap;
                 if self.cfg.general.cycle_word && matches!(result, Err(PlatformError::InputQueued))
                 {
                     // The input loop will combine another shortcut, or

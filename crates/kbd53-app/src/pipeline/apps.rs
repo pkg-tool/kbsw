@@ -86,10 +86,16 @@ impl OrchState {
             return false;
         }
         let previous = (self.blocked(), self.app_hint());
+        // A click can give a field focus before button-up. Keep only the
+        // physical press time, never an old selection or edit. The release
+        // will bind a new gesture to the field that actually received it.
+        let press = self.pointer_down;
         self.invalidate_context();
         self.focus = focus;
         if self.blocked() {
             self.hint = None;
+        } else if !previous.0 {
+            self.pointer_down = press;
         }
         if previous != (self.blocked(), self.app_hint()) {
             self.publish_controls();

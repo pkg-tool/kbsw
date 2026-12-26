@@ -291,6 +291,44 @@ fn a_drag_binds_to_the_new_field_on_release_and_uses_its_full_interval() {
 }
 
 #[test]
+fn a_focus_notification_during_a_click_keeps_only_the_physical_press() {
+    for code in [RawKeyEvent::POINTER, RawKeyEvent::TOUCHPAD] {
+        let mut h = typing();
+        h.type_keys(&GHBDTN);
+        let start = Instant::now() - Duration::from_millis(50);
+        h.state.on_key(RawKeyEvent::press(code, start)).unwrap();
+        let mut field = Selected::new("hello");
+        field.focus.token = 7;
+        h.state.window = Box::new(field);
+        h.state.on_activation(Instant::now(), 0);
+        assert_eq!(h.state.focus.token, 7);
+        assert!(!h.state.has_history());
+        assert!(h.state.selection_gesture.is_none());
+        h.key(code, EventKind::Release, ModState::NONE);
+        assert_eq!(h.state.selection_gesture.unwrap().start, start);
+        h.type_keys(&[PAUSE]);
+        assert_eq!(*h.calls.lock().unwrap(), [Text("руддщ".into())]);
+    }
+}
+
+#[test]
+fn a_click_crossing_a_restricted_field_cannot_authorize_a_selection_read() {
+    for starts_blocked in [false, true] {
+        let mut h = typing();
+        h.state.focus.restricted = starts_blocked;
+        h.key(RawKeyEvent::POINTER, EventKind::Press, ModState::NONE);
+        h.state.observe_focus(Focus {
+            token: 7,
+            restricted: !starts_blocked,
+            ..Focus::default()
+        });
+        h.state.observe_focus(Focus::default());
+        h.key(RawKeyEvent::POINTER, EventKind::Release, ModState::NONE);
+        assert!(h.state.selection_gesture.is_none());
+    }
+}
+
+#[test]
 fn interrupted_touch_cannot_replay_text_at_a_different_caret() {
     let mut h = typing();
     h.key(RawKeyEvent::TOUCHPAD, EventKind::Press, ModState::NONE);

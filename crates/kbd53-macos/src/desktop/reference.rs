@@ -1,5 +1,5 @@
-//! Read-only audit for the native test binary. Never open an event tap or
-//! enable, select or reorder sources in the running session.
+//! Read-only by default. Only an opted-in GitHub-hosted Mac temporarily
+//! switches layouts, restoring its original sources before returning.
 use std::ffi::{c_char, CString};
 
 use super::{preferred_languages, source_info, Layout, LayoutId, SourceMap};
@@ -9,6 +9,7 @@ unsafe extern "C" {
     fn kbd53_reference_map(name: *const c_char, keyboard: u32, map: *mut SourceMap) -> bool;
     fn kbd53_check_secure_fields() -> bool;
     fn kbd53_check_symbolic_shortcuts() -> bool;
+    fn kbd53_check_tis_switches() -> bool;
 }
 
 fn reference(keyboard: u32, index: u32, name: &str, language: &str) -> Layout {
@@ -91,5 +92,8 @@ pub fn check_native_layouts() -> [Layout; 3] {
         .iter()
         .map(|l| &l.display_name)
         .eq(after.layouts.iter().map(|l| &l.display_name)));
+    // SAFETY: synchronous main-thread test. The native bridge guards its
+    // own CI-only opt-in and restores the runner's sources in @finally.
+    assert!(unsafe { kbd53_check_tis_switches() }, "TIS layout switches");
     layouts
 }

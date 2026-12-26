@@ -18,6 +18,30 @@ use kbd53_platform::AutoLaunch;
 use crate::editor::{Editor, Event, Page, Save};
 use crate::system::{self, Desktop, Service};
 
+pub const WORD_KEYS: [Hotkey; 4] = [Hotkey::Pause, Hotkey::F12, Hotkey::DoubleShift, Hotkey::Off];
+
+pub fn case_keys(macos: bool) -> &'static [Hotkey] {
+    if macos {
+        &[
+            Hotkey::DoubleRightOption,
+            Hotkey::Pause,
+            Hotkey::F12,
+            Hotkey::Off,
+        ]
+    } else {
+        &[Hotkey::Pause, Hotkey::F12, Hotkey::Off]
+    }
+}
+
+// Keep the service reply and the picker on the same list of valid choices.
+fn parse_key(name: &str, choices: &[Hotkey]) -> Option<Hotkey> {
+    let name = match name {
+        "Pause" | "F15" => Hotkey::Pause.name(),
+        other => other,
+    };
+    choices.iter().copied().find(|key| key.name() == name)
+}
+
 pub enum Action {
     Refresh,
     Status,
@@ -105,6 +129,8 @@ impl Status {
             field("word_available").map_or(hint != Some("word-unavailable"), |v| v != "false");
         let case_available =
             field("case_available").map_or(hint != Some("case-unavailable"), |v| v != "false");
+        let case_key =
+            field("case_key").and_then(|key| parse_key(key, case_keys(cfg!(target_os = "macos"))));
         Some(Self {
             language: field("language").and_then(Language::from_code),
             paused,
@@ -114,21 +140,10 @@ impl Status {
             word_available,
             case_available,
             cycle: field("cycle_word").and_then(|v| v.parse().ok()),
-            hotkey: match field("hotkey")? {
-                "DoubleShift" => Hotkey::DoubleShift,
-                "F12" => Hotkey::F12,
-                "Pause" | "F15" => Hotkey::Pause,
-                "off" => Hotkey::Off,
-                _ => return None,
-            },
+            hotkey: parse_key(field("hotkey")?, &WORD_KEYS)?,
             corrections: field("corrections")?.parse().ok()?,
             can_undo: field("can_undo") == Some("true"),
-            case_key: match field("case_key") {
-                Some("F12") => Some(Hotkey::F12),
-                Some("Pause" | "F15") => Some(Hotkey::Pause),
-                Some("off") => Some(Hotkey::Off),
-                _ => None,
-            },
+            case_key,
             code: code.to_owned(),
             panel: field("panel") == Some("true"),
             app_ids: field("app_ids").and_then(|v| v.parse().ok()),
@@ -163,6 +178,12 @@ impl Status {
                     "Смените клавишу исправления",
                     "Choose another word shortcut",
                 )),
+                #[cfg(target_os = "macos")]
+                _ if !case_available => Some(tr(
+                    "Выберите 2× правый Option",
+                    "Try 2× Right Option for case",
+                )),
+                #[cfg(not(target_os = "macos"))]
                 _ if !case_available => Some(tr(
                     "Выберите другую клавишу регистра",
                     "Choose another case shortcut",
@@ -686,8 +707,32 @@ mod tests {
         )
         .unwrap();
         assert!(s.offer.is_none());
-        assert_eq!(s.hint, Some("Выберите другую клавишу регистра"));
+        if cfg!(target_os = "macos") {
+            assert_eq!(s.hint, Some("Выберите 2× правый Option"));
+        } else {
+            assert_eq!(s.hint, Some("Выберите другую клавишу регистра"));
+        }
         assert!(!s.case_available && s.word_available);
+    }
+
+    #[test]
+    fn double_right_option_is_only_a_mac_case_shortcut() {
+        let gesture = Hotkey::DoubleRightOption;
+        assert_eq!(gesture.name(), "DoubleRightOption");
+        assert_eq!(parse_key(gesture.name(), case_keys(true)), Some(gesture));
+        assert_eq!(parse_key(gesture.name(), case_keys(false)), None);
+        assert_eq!(parse_key("DoubleShift", case_keys(true)), None);
+        let line = "OK paused=false layout=None app=None events=7 auto=true corrections=1 hotkey=DoubleShift case_key=DoubleRightOption";
+        let status = Status::parse(line).unwrap();
+        assert_eq!(status.hotkey, Hotkey::DoubleShift);
+        assert_eq!(
+            status.case_key,
+            cfg!(target_os = "macos").then_some(gesture)
+        );
+        assert!(
+            Status::parse(&line.replace("hotkey=DoubleShift", "hotkey=DoubleRightOption"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -738,7 +783,7 @@ mod tests {
         assert_eq!(s.hint, Some("Смените клавишу исправления"));
         let case = parse("word_available=true case_available=false");
         assert!(case.word_available && !case.case_available);
-        assert_eq!(case.hint, Some("Выберите другую клавишу регистра"));
+        assert!(case.hint.unwrap().contains("Выберите"));
         let selection = parse("hint=ambiguous word_available=true case_available=false");
         assert_eq!(selection.hint, Some("Укажите раскладку и выделите снова"));
         assert!(!selection.case_available);

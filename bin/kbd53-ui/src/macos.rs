@@ -98,15 +98,17 @@ pub fn update_menu(state: &State, reveal: bool) {
             ),
             Hotkey::F12 => tr("F12 · отмена Shift+F12", "F12 · undo Shift+F12"),
             Hotkey::Pause => tr("F15 · отмена Shift+F15", "F15 · undo Shift+F15"),
-            Hotkey::Off => tr("Клавиша исправления отключена", "Word shortcut disabled"),
+            Hotkey::Off | Hotkey::DoubleRightOption => {
+                tr("Клавиша исправления отключена", "Word shortcut disabled")
+            }
         },
     };
     let hint = match active
         .filter(|s| s.allows_fixes() && s.case_available)
         .and_then(|s| s.case_key)
     {
-        Some(key @ (Hotkey::Pause | Hotkey::F12)) => {
-            let name = key.name();
+        Some(key @ (Hotkey::Pause | Hotkey::F12 | Hotkey::DoubleRightOption)) => {
+            let name = crate::view::key_name(key);
             tr_format!("{hint} · регистр {name}", "{hint} · case {name}")
         }
         _ => hint.to_owned(),

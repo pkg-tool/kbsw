@@ -49,7 +49,8 @@ enum Cmd {
     Word,
     #[command(about = tr("Сменить регистр выделения без переключения раскладки.", "Change the case of the selection without switching layouts."))]
     Case,
-    #[command(about = tr("Клавиша смены регистра выделения — F12, Pause (F15 на Mac) или off.", "Set the case shortcut to F12, Pause (F15 on Mac) or off."))]
+    #[cfg_attr(target_os = "macos", command(about = tr("Клавиша смены регистра выделения — DoubleRightOption, F12, F15 или off.", "Set the case shortcut to DoubleRightOption, F12, F15 or off.")))]
+    #[cfg_attr(not(target_os = "macos"), command(about = tr("Клавиша смены регистра выделения — F12, Pause или off.", "Set the case shortcut to F12, Pause or off.")))]
     CaseKey { key: String },
     #[command(about = tr("Перевести набранную фразу в подходящую раскладку.", "Correct a recently typed phrase."))]
     Convert,

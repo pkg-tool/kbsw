@@ -63,6 +63,8 @@ pub enum Hotkey {
     F12,
     #[serde(alias = "doubleshift", alias = "double-shift")]
     DoubleShift,
+    #[serde(alias = "doublerightoption", alias = "double-right-option")]
+    DoubleRightOption,
     #[serde(rename = "off", alias = "Off")]
     Off,
 }
@@ -84,6 +86,7 @@ impl Hotkey {
             }
             Self::F12 => "F12",
             Self::DoubleShift => "DoubleShift",
+            Self::DoubleRightOption => "DoubleRightOption",
             Self::Off => "off",
         }
     }
@@ -99,7 +102,7 @@ pub struct GeneralConfig {
     pub paused: bool,
     pub auto: bool,
     pub hotkey: Hotkey,
-    /// An independent, unmodified selection-only command.
+    /// An independent selection-only command.
     #[serde(skip_serializing_if = "Hotkey::is_off")]
     pub case_hotkey: Hotkey,
     /// Repeat the previous-word command in system layout order.
@@ -108,8 +111,16 @@ pub struct GeneralConfig {
 
 impl GeneralConfig {
     pub fn validate_keys(&self) -> Result<(), String> {
+        if self.hotkey == Hotkey::DoubleRightOption {
+            return Err(
+                "DoubleRightOption is available only for general.case_hotkey on Mac".into(),
+            );
+        }
         if self.case_hotkey == Hotkey::DoubleShift {
-            return Err("general.case_hotkey accepts F12, Pause (F15 on Mac) or off".into());
+            return Err("DoubleShift is reserved for general.hotkey".into());
+        }
+        if !cfg!(target_os = "macos") && self.case_hotkey == Hotkey::DoubleRightOption {
+            return Err("DoubleRightOption requires macOS".into());
         }
         if self.case_hotkey != Hotkey::Off && self.hotkey == self.case_hotkey {
             return Err("general.hotkey and general.case_hotkey must use different keys".into());

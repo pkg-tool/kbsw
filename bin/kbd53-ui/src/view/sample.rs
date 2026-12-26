@@ -3,7 +3,7 @@ use eframe::egui::{self, Align, Layout, Margin, RichText, Ui};
 use kbd53_config::{AppMode, Hotkey};
 use kbd53_i18n::{tr, tr_format};
 
-use super::{accent, key_name, secondary};
+use super::{accent, key_name, secondary, undo_key};
 use crate::control::Status;
 
 fn inactive_hint(status: Option<&Status>, focused: bool) -> Option<&'static str> {
@@ -45,10 +45,10 @@ fn hint(status: &Status) -> String {
         .into();
     }
     let name = match status.hotkey {
-        Hotkey::Off if status.mode == AppMode::Manual => {
+        Hotkey::Off | Hotkey::DoubleRightOption if status.mode == AppMode::Manual => {
             return tr("Выберите клавишу исправления", "Choose a word shortcut").into()
         }
-        Hotkey::Off => {
+        Hotkey::Off | Hotkey::DoubleRightOption => {
             return tr(
                 "Включите автоисправление или выберите клавишу",
                 "Enable auto-correct or choose a key",
@@ -68,11 +68,7 @@ fn undo_hint(status: &Status) -> Option<String> {
     if !status.can_undo || !status.allows_fixes() || !status.word_available {
         return None;
     }
-    let undo = match status.hotkey {
-        Hotkey::Off => return None,
-        Hotkey::DoubleShift => tr("2× правый Shift", "2× Right Shift").to_owned(),
-        key => format!("Shift+{}", key_name(key)),
-    };
+    let undo = undo_key(status.hotkey)?;
     Some(tr_format!("Отменить — {undo}", "Undo — {undo}"))
 }
 

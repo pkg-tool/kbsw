@@ -25,6 +25,8 @@ const Y: u16 = 0x10;
 const Z: u16 = 0x06;
 const F12: u16 = 0x6f;
 const F15: u16 = 0x71;
+const LEFT_OPTION: u16 = 0x3a;
+const RIGHT_OPTION: u16 = 0x3d;
 
 fn layout(id: u32, name: &str, language: &str, letters: &str) -> Layout {
     let keys = WORD.iter().copied().chain([Y, Z]);
@@ -225,6 +227,28 @@ impl Session {
         Self::start_with(layouts, composing, tempfile::tempdir().unwrap(), cfg)
     }
 
+    fn option_case() -> Self {
+        let mut cfg = Config::default();
+        cfg.general.hotkey = Hotkey::DoubleShift;
+        // Only macOS exposes this setting. On Linux supply the same config
+        // directly so the Quartz decoding and service path are still tested.
+        if !cfg!(target_os = "macos") {
+            cfg.general.case_hotkey = Hotkey::DoubleRightOption;
+        }
+        let s = Self::start_with(
+            vec![abc(), russian(1)],
+            false,
+            tempfile::tempdir().unwrap(),
+            cfg,
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            s.command("CASEKEY DoubleRightOption"),
+            "OK case_key=DoubleRightOption"
+        );
+        s
+    }
+
     fn start_with(
         layouts: Vec<Layout>,
         composing: bool,
@@ -366,6 +390,8 @@ impl Session {
             let modifier = match mac {
                 0x38 => 0x20002,
                 0x3c => 0x20004,
+                LEFT_OPTION => 0x80020,
+                RIGHT_OPTION => 0x80040,
                 0x39 => 0x10000, // One lock-on / lock-off pair, both flagsChanged.
                 _ => 0,
             };
@@ -1032,6 +1058,76 @@ fn case_shortcut_needs_a_fresh_selection_and_word_undo_keeps_the_apple_source() 
     assert!(s.edits().is_empty());
     assert!(s.desktop.controller.switch_log.lock().unwrap().is_empty());
     assert_eq!(s.desktop.current().unwrap(), LayoutId(0));
+    s.stop();
+}
+
+#[test]
+fn right_option_changes_only_selected_text_and_right_shift_undoes_it() {
+    let mut s = Session::option_case();
+    assert_eq!(s.shortcuts(), Shortcuts::default());
+    let status = s.command("STATUS");
+    assert!(status.contains("case_key=DoubleRightOption"), "{status}");
+    assert!(status.contains("case_available=true"), "{status}");
+
+    s.tap(WORD);
+    s.tap(&[RIGHT_OPTION; 2]);
+    assert!(s.edits().is_empty());
+    s.select(Some("Ghbdtn"));
+    s.tap(&[RIGHT_OPTION; 2]);
+    assert_eq!(s.edits(), [Text("GHBDTN".into())]);
+    s.select(None);
+    s.tap(&[0x3c; 2]);
+    assert_eq!(s.edits(), [Backspace(6), Text("Ghbdtn".into())]);
+    assert!(s.desktop.controller.switch_log.lock().unwrap().is_empty());
+
+    assert_eq!(s.command("CASEKEY OFF"), "OK case_key=off");
+    s.select(Some("Ghbdtn"));
+    s.tap(&[RIGHT_OPTION; 2]);
+    assert!(s.edits().is_empty());
+    s.stop();
+}
+
+#[test]
+fn option_chords_and_focus_changes_interrupt_the_case_gesture() {
+    let mut s = Session::option_case();
+    s.select(Some("Ghbdtn"));
+    s.tap(&[LEFT_OPTION; 2]);
+    assert!(s.edits().is_empty());
+
+    // Shift alone preserves the highlight but interrupts the Option pair.
+    s.select(Some("Ghbdtn"));
+    s.tap(&[RIGHT_OPTION, 0x38, RIGHT_OPTION]);
+    assert!(s.edits().is_empty());
+
+    // Both sides overlap. Releasing left leaves right down.
+    s.select(Some("Ghbdtn"));
+    for (mac, flags) in [
+        (RIGHT_OPTION, 0x80040),
+        (LEFT_OPTION, 0x80060),
+        (LEFT_OPTION, 0x80040),
+        (RIGHT_OPTION, 0),
+    ] {
+        s.send(mac, None, flags, false);
+    }
+    s.tap(&[RIGHT_OPTION]);
+    assert!(s.edits().is_empty());
+
+    // Option+G is ordinary application input, never a first tap.
+    s.select(Some("Ghbdtn"));
+    s.send(RIGHT_OPTION, None, 0x80040, false);
+    for phase in [EventKind::Press, EventKind::Release] {
+        s.send(WORD[0], Some(phase), 0x80040, false);
+    }
+    s.send(RIGHT_OPTION, None, 0, false);
+    s.tap(&[RIGHT_OPTION]);
+    assert!(s.edits().is_empty());
+
+    s.select(Some("Ghbdtn"));
+    s.tap(&[RIGHT_OPTION]);
+    assert!(s.edits().is_empty());
+    s.desktop.foreground.lock().unwrap().focus.token += 1;
+    s.tap(&[RIGHT_OPTION]);
+    assert!(s.edits().is_empty());
     s.stop();
 }
 

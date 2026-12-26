@@ -432,19 +432,22 @@ bool kbd53_check_symbolic_shortcuts(void) {
     }
 }
 
-// The main-thread test reads installed Apple layouts without enabling them
-// or selecting a different source in the active user session.
+static id installedLayout(NSString *name) {
+    NSDictionary *filter = @{
+        (__bridge id)kTISPropertyInputSourceID: name,
+        (__bridge id)kTISPropertyInputSourceType: (__bridge id)kTISTypeKeyboardLayout,
+    };
+    NSArray *matches = CFBridgingRelease(TISCreateInputSourceList(
+        (__bridge CFDictionaryRef)filter, true));
+    return matches.firstObject;
+}
+
+// Map inspection never enables or selects a source.
 bool kbd53_reference_map(const char *identifier, UInt32 keyboard, SourceMap *map) {
     if (!NSThread.isMainThread) return false;
     @autoreleasepool {
         NSString *name = [NSString stringWithUTF8String:identifier];
-        NSDictionary *filter = @{
-            (__bridge id)kTISPropertyInputSourceID: name,
-            (__bridge id)kTISPropertyInputSourceType: (__bridge id)kTISTypeKeyboardLayout,
-        };
-        NSArray *matches = CFBridgingRelease(TISCreateInputSourceList(
-            (__bridge CFDictionaryRef)filter, true));
-        id item = matches.firstObject;
+        id item = installedLayout(name);
         if (!item || !layoutData(item)) return false;
         Kbd53Desktop *desktop = makeDesktop(@[name], @{name: item}, keyboard);
         return kbd53_desktop_map((__bridge void *)desktop, 0, map);
@@ -706,16 +709,134 @@ NSInteger kbd53_desktop_selection(void *handle, uint64_t expected, UniChar *buff
     }
 }
 
+static bool selectSource(Kbd53Desktop *desktop, size_t index) {
+    if (index >= desktop.identifiers.count || desktop.observedSource < 0) return false;
+    id item = checkedSources(desktop)[desktop.identifiers[index]];
+    return item && currentIndex(desktop) == desktop.observedSource &&
+        TISSelectInputSource((__bridge TISInputSourceRef)item) == noErr;
+}
+
 bool kbd53_desktop_select(void *handle, size_t index, uint64_t expected) {
     __block bool selected = false;
     withFocus(handle, ^(Kbd53Desktop *desktop, uint64_t current, NSString *app) {
         (void)app;
-        if (!expected || current != expected || index >= desktop.identifiers.count ||
-            desktop.observedSource < 0)
-            return;
-        id item = checkedSources(desktop)[desktop.identifiers[index]];
-        if (item && currentIndex(desktop) == desktop.observedSource)
-            selected = TISSelectInputSource((__bridge TISInputSourceRef)item) == noErr;
+        if (expected && current == expected)
+            selected = selectSource(desktop, index);
     });
     return selected;
 }
+
+#ifdef KBD53_NATIVE_CHECK
+static NSString *sourceID(id source) {
+    if (!source) return nil;
+    return (__bridge NSString *)TISGetInputSourceProperty(
+        (__bridge TISInputSourceRef)source, kTISPropertyInputSourceID);
+}
+
+// Include input methods and palettes when checking restoration. The app's
+// enabledSources() deliberately filters them out of the editable layouts.
+static NSSet<NSString *> *enabledIDs(void) {
+    NSArray *sources = CFBridgingRelease(TISCreateInputSourceList(NULL, false));
+    if (!sources) return nil;
+    NSMutableSet *ids = [NSMutableSet set];
+    for (id source in sources) {
+        NSString *name = sourceID(source);
+        if (!name.length) return nil;
+        [ids addObject:name];
+    }
+    return ids;
+}
+
+static bool checkTransitions(NSArray<NSString *> *route) {
+    NSMutableArray *order = [NSMutableArray array];
+    NSDictionary *sources = enabledSources(order);
+    Kbd53Desktop *desktop = makeDesktop(order, sources, LMGetKbdType());
+    desktop.observedSource = currentIndex(desktop);
+    // The first selection establishes the starting point. Each subsequent
+    // step must use the same snapshot, even if TIS reorders its list.
+    for (NSUInteger i = 0; i < route.count; ++i) {
+        NSString *from = i ? route[i - 1] : @"initial";
+        NSString *target = route[i];
+        NSUInteger index = [order indexOfObject:target];
+        bool selected = selectSource(desktop, index);
+        NSString *actual = sourceID(CFBridgingRelease(TISCopyCurrentKeyboardInputSource()));
+        desktop.observedSource = currentIndex(desktop);
+        bool stable = checkedSources(desktop) != nil;
+        if (!selected || !stable || ![target isEqualToString:actual] ||
+            desktop.observedSource != (NSInteger)index) {
+            fprintf(stderr, "FAIL TIS %s -> %s, selected=%d current=%s stable=%d\n",
+                    from.UTF8String, target.UTF8String, selected, actual.UTF8String ?: "(none)", stable);
+            return false;
+        }
+        if (i) fprintf(stderr, "PASS TIS %s -> %s\n", from.UTF8String, target.UTF8String);
+    }
+    return true;
+}
+
+static bool checkTemporaryLayouts(void) {
+    id original = CFBridgingRelease(TISCopyCurrentKeyboardInputSource());
+    NSString *initial = sourceID(original);
+    NSSet *before = enabledIDs();
+    if (!initial.length || ![before containsObject:initial]) {
+        fprintf(stderr, "FAIL TIS cannot snapshot current and enabled sources\n");
+        return false;
+    }
+    NSString *abc = @"com.apple.keylayout.ABC";
+    NSString *de = @"com.apple.keylayout.German";
+    NSString *ru = @"com.apple.keylayout.Russian";
+    NSMutableArray *added = [NSMutableArray arrayWithCapacity:3];
+    bool passed = false;
+    @try {
+        for (NSString *name in @[abc, de, ru]) {
+            if ([before containsObject:name]) continue;
+            id source = installedLayout(name);
+            OSStatus status = source ? TISEnableInputSource((__bridge TISInputSourceRef)source) : paramErr;
+            if (status != noErr) {
+                fprintf(stderr, "FAIL TIS enable %s, status=%d\n", name.UTF8String, (int)status);
+                return false;
+            }
+            [added addObject:source];
+        }
+        passed = checkTransitions(@[abc, de, ru, abc, ru, de, abc]);
+    } @finally {
+        OSStatus status = TISSelectInputSource((__bridge TISInputSourceRef)original);
+        if (status != noErr) {
+            fprintf(stderr, "FAIL TIS restore %s, status=%d\n", initial.UTF8String, (int)status);
+            passed = false;
+        }
+        for (id source in added.reverseObjectEnumerator) {
+            status = TISDisableInputSource((__bridge TISInputSourceRef)source);
+            if (status != noErr) {
+                fprintf(stderr, "FAIL TIS disable %s, status=%d\n", sourceID(source).UTF8String, (int)status);
+                passed = false;
+            }
+        }
+        NSString *current = sourceID(CFBridgingRelease(TISCopyCurrentKeyboardInputSource()));
+        if (![initial isEqualToString:current] || ![before isEqualToSet:enabledIDs()]) {
+            fprintf(stderr, "FAIL TIS current or enabled sources differ after cleanup\n");
+            passed = false;
+        } else {
+            fprintf(stderr, "PASS TIS restored original current and enabled sources\n");
+        }
+    }
+    return passed;
+}
+
+bool kbd53_check_tis_switches(void) {
+    @autoreleasepool {
+        @try {
+            NSDictionary *env = NSProcessInfo.processInfo.environment;
+            if (![env[@"KBD53_CI_LAYOUTS"] isEqualToString:@"1"]) return true;
+            if (!NSThread.isMainThread || ![env[@"GITHUB_ACTIONS"] isEqualToString:@"true"] ||
+                ![env[@"RUNNER_ENVIRONMENT"] isEqualToString:@"github-hosted"]) {
+                fprintf(stderr, "FAIL TIS layout test requires a GitHub-hosted runner and main thread\n");
+                return false;
+            }
+            return checkTemporaryLayouts();
+        } @catch (NSException *exception) {
+            fprintf(stderr, "FAIL TIS layout test raised %s\n", exception.name.UTF8String);
+            return false;
+        }
+    }
+}
+#endif

@@ -244,6 +244,36 @@ fn overlapping_shifts_and_locked_text_use_the_quartz_flags_changed_path() {
 }
 
 #[test]
+fn option_flags_changed_preserve_both_sides_and_pass_shortcuts_through() {
+    use EventKind::{Press, Release};
+    if !window_server() {
+        return;
+    }
+    let q = Quartz {
+        source: source(),
+        tap: Tap::new(Arc::new(AtomicU32::new(88)), 1),
+    };
+    let option = CGEventFlags::MaskAlternate.bits();
+    // Right Option up keeps ALT set until the other side is released.
+    // Even a reserved F12 belongs to the foreground app during the chord.
+    for (mac, phase, flags, code, kind) in [
+        (0x3d, None, option | 0x40, 100, Press),
+        (0x3a, None, option | 0x60, 56, Press),
+        (0x3d, None, option | 0x20, 100, Release),
+        (0x6f, Some(Press), option | 0x20, 88, Press),
+        (0x6f, Some(Release), option | 0x20, 88, Release),
+        (0x3a, None, 0, 56, Release),
+        (0x3d, None, option, 100, Press),
+        (0x3d, None, 0, 100, Release),
+    ] {
+        assert!(!q.send(mac, phase, flags));
+        let raw = q.tap.backlog.try_recv().unwrap();
+        assert_eq!((raw.raw_code, raw.kind), (code, kind));
+        assert_eq!(raw.modifiers.contains(ModState::ALT), flags != 0);
+    }
+}
+
+#[test]
 fn macbook_fn_and_repeats_keep_the_original_reservation_until_key_up() {
     if !window_server() {
         return;

@@ -97,7 +97,7 @@ fn test_harness(
             processed: 0,
             held: HashSet::new(),
             wait_release: false,
-            shift: None,
+            modifier_tap: None,
             pending: None,
             overlap: None,
             undo: None,
@@ -336,6 +336,7 @@ impl TestHarness {
         for &code in codes {
             let modifiers = match code {
                 42 | 54 => ModState::SHIFT,
+                56 | RIGHT_OPTION => ModState::ALT,
                 CAPS => ModState::CAPS_LOCK,
                 _ => ModState::NONE,
             };
@@ -1728,16 +1729,16 @@ fn mismatched_shift_sides_and_pressed_chords_never_queue_correction_or_undo() {
 
     // The tap can start while Ctrl was already down on a different
     // keyboard. The flags on Shift are the only evidence of the chord.
-    h.state.track_shift(&RawKeyEvent {
+    h.state.track_modifier_tap(&RawKeyEvent {
         raw_code: 54,
         kind: EventKind::Press,
         modifiers: ModState::SHIFT | ModState::CTRL,
         timestamp: Instant::now(),
     });
-    assert!(h.state.shift.is_none());
+    assert!(h.state.modifier_tap.is_none());
     h.key(30, EventKind::Press, ModState::NONE);
     h.key(42, EventKind::Press, ModState::SHIFT);
-    assert!(h.state.shift.is_none());
+    assert!(h.state.modifier_tap.is_none());
     h.key(42, EventKind::Release, ModState::NONE);
     h.key(30, EventKind::Release, ModState::NONE);
     h.type_keys(&[42]);

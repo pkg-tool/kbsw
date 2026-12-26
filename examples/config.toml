@@ -18,6 +18,7 @@ log_level = "info"
 ## Other choices include "F12" and "off". The Mac equivalent of Pause is "F15".
 # hotkey = "DoubleShift"
 ## Selection case defaults to "off". Use a separate F12 or Pause (F15 on Mac).
+## On Mac, "DoubleRightOption" also works if that gesture is free.
 ## Undo either action with Shift plus the word key or double right Shift.
 # case_hotkey = "F12"
 
