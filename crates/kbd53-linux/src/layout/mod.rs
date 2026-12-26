@@ -8,6 +8,10 @@ mod x11;
 
 use kbd53_platform::{ActiveAppObserver, AppId, LayoutController, PlatformError};
 
+// On X11 and on older GNOME Wayland sessions an IBus commit can
+// overtake a direct key, including Backspace and Space.
+const COMMIT_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
 // Selecting terminal output does not make it an editable range. Typing
 // there can run shortcuts or append unrelated text at a shell prompt.
 fn terminal(app: &AppId) -> bool {

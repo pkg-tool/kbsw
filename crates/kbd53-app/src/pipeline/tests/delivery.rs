@@ -253,7 +253,7 @@ fn asynchronous_commit_cannot_follow_focus_or_input_into_another_field() {
 }
 
 #[test]
-fn x11_budget_checks_the_forward_change_and_its_undo_before_switching() {
+fn asynchronous_delivery_checks_the_forward_change_and_its_undo_before_switching() {
     for (text, undo_text) in [
         ("м ".repeat(16), "v ".repeat(16)),
         ("v ".repeat(16), "м ".repeat(16)),

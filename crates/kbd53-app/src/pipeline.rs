@@ -998,7 +998,6 @@ impl OrchState {
             return Ok(());
         }
         if !hotkey && !case {
-            self.selection_gesture = None;
             self.defer_auto_edit();
         }
         self.refresh_context()?;
@@ -1022,7 +1021,15 @@ impl OrchState {
             self.queue_shortcut(raw.modifiers.contains(ModState::SHIFT), raw.timestamp);
         } else {
             self.undo = None;
+            let selection = self.selection_gesture.take();
             if raw.raw_code == 14 && raw.kind == EventKind::Press && raw.modifiers.is_empty() {
+                // Removing Select All starts a new field. A partial selection
+                // or an ordinary deletion can leave an unknown word prefix.
+                // refresh_context has already dropped gestures from other fields.
+                if selection.is_some_and(|gesture| gesture.key == Some(KEY_A)) {
+                    self.clear_history();
+                    return Ok(());
+                }
                 if self.buffer.backspace(raw.timestamp) {
                     self.sentence_units.pop();
                     self.sentence_last_event = Some(raw.timestamp);

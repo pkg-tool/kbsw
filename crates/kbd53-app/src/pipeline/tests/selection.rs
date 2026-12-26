@@ -409,6 +409,63 @@ fn select_all_can_extend_the_same_primary_owner_but_other_commands_cancel_it() {
 }
 
 #[test]
+fn erasing_select_all_starts_a_fresh_word_with_no_old_undo() {
+    for (code, modifier) in [(29, ModState::CTRL), (125, ModState::META)] {
+        let mut h = typing();
+        h.type_keys(&[35, 18, 38, 38, 24]);
+        h.key(code, EventKind::Press, modifier);
+        h.key(KEY_A, EventKind::Press, modifier);
+        h.key(KEY_A, EventKind::Release, modifier);
+        h.key(code, EventKind::Release, ModState::NONE);
+        h.type_keys(&[14]);
+        assert_eq!(h.state.manual_actions(), (false, false));
+        assert!(h.state.selection_gesture.is_none());
+        assert!(h.calls.lock().unwrap().is_empty());
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[57]);
+        h.state.finish_pending().unwrap();
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [Backspace(7), Text("привет ".into())]
+        );
+    }
+}
+
+#[test]
+fn changing_fields_between_select_all_and_backspace_invalidates_the_gesture() {
+    let mut h = typing();
+    h.key(KEY_A, EventKind::Press, ModState::CTRL);
+    h.key(KEY_A, EventKind::Release, ModState::NONE);
+    assert!(h.state.selection_gesture.is_some());
+    h.state.window = Box::new(MockActiveAppObserver {
+        next: Some(kbd53_platform::AppId("another.editor".into())),
+    });
+    h.type_keys(&[14]);
+    assert!(h.state.selection_gesture.is_none());
+    assert!(h.state.buffer.is_discarding());
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[57]);
+    h.state.finish_pending().unwrap();
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn deleting_part_of_a_word_cannot_turn_its_suffix_into_an_automatic_edit() {
+    for gesture in [Some(105), None] {
+        let mut h = typing();
+        if let Some(code) = gesture {
+            h.key(code, EventKind::Press, ModState::SHIFT);
+            h.key(code, EventKind::Release, ModState::NONE);
+        }
+        h.type_keys(&[14]);
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[57]);
+        h.state.finish_pending().unwrap();
+        assert!(h.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn keyboard_range_extends_in_one_direction_and_restarts_after_reversal() {
     let mut h = typing();
     let first = Instant::now() - Duration::from_secs(2);

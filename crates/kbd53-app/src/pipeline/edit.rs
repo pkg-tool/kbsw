@@ -147,7 +147,7 @@ pub(super) enum EditRange<'a> {
     Selected(&'a Selection),
 }
 
-// On X11 a Unicode commit can overtake a direct key such as Backspace
+// An asynchronous Unicode commit can overtake a direct key such as Backspace
 // or Space. Count the same transitions that delivery will actually split.
 fn unicode_starts(text: &str, mut direct: bool) -> impl Iterator<Item = usize> + '_ {
     text.char_indices().filter_map(move |(index, ch)| {
@@ -194,7 +194,7 @@ pub(super) fn guarded_edit(
             state.clear_history();
             return Err(PlatformError::Unsupported(state.hint(
                 "shorter-selection",
-                "select less text to replace it safely on X11",
+                "select less text to replace it safely",
             )));
         }
     }

@@ -515,6 +515,23 @@ impl Session {
 }
 
 #[test]
+fn command_a_then_delete_allows_the_first_retyped_word_and_its_undo() {
+    let mut s = Session::app_profiles();
+    s.activate(Some("com.example.writer"), "global");
+    s.tap(WORD);
+    let left_command = (1 << 20) | 0x08;
+    s.send(0x37, None, left_command, false);
+    s.send(0x00, Some(EventKind::Press), left_command, false);
+    s.send(0x00, Some(EventKind::Release), left_command, false);
+    s.send(0x37, None, 0, false);
+    s.tap(&[0x33]);
+    assert!(s.edits().is_empty());
+    assert_eq!(s.command("UNDO"), "OK nothing to undo");
+    s.undo_automatic_word();
+    s.stop();
+}
+
+#[test]
 fn app_focus_updates_both_shortcuts_before_typing_and_keeps_the_global_switch() {
     let mut s = Session::app_profiles();
     assert_eq!(s.shortcuts(), Shortcuts::default()); // No bundle ID yet.

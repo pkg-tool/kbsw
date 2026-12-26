@@ -191,10 +191,7 @@ impl Status {
                     "Укажите раскладку и выделите снова",
                     "Pick a layout and select text again",
                 )),
-                Some("shorter-selection") => Some(tr(
-                    "Выделите меньше текста для X11",
-                    "Select less text on X11",
-                )),
+                Some("shorter-selection") => Some(tr("Выделите меньше текста", "Select less text")),
                 Some("case-layout") => Some(tr(
                     "Выберите раскладку выделения",
                     "Choose the layout for the selected text",

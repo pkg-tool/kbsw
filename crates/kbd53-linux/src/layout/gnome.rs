@@ -220,6 +220,7 @@ fn unavailable(e: dbus::Error) -> PlatformError {
 
 struct Window {
     control: Control,
+    legacy_ibus: bool,
     focus_watch: Option<Watch>,
     session: Option<Session>,
     primary: Option<xwayland::Primary>,
@@ -291,13 +292,19 @@ impl Window {
 
 impl ActiveAppObserver for Window {
     fn commit_delay(&self) -> Result<Duration, PlatformError> {
+        // Shell 46 with IBus can reorder input even in a native GTK
+        // Wayland entry. Reuse the startup probe, never query the Shell
+        // version while typing.
+        if self.legacy_ibus {
+            return Ok(super::COMMIT_DELAY);
+        }
         let Control::Shell(shell) = &self.control else {
             let client = self.primary.as_ref().and_then(|b| b.client_focused().ok());
             // While reconnecting, an unknown X focus does not rule out
             // an asynchronous client on the local display.
             let x11 = client.unwrap_or_else(|| super::x11::local_display().is_ok());
             return Ok(if x11 {
-                super::x11::COMMIT_DELAY
+                super::COMMIT_DELAY
             } else {
                 Duration::ZERO
             });
@@ -458,11 +465,11 @@ fn anonymous_focus(token: u64) -> Focus {
 
 fn client_delay(reply: Result<(bool,), dbus::Error>) -> Result<Duration, PlatformError> {
     match reply {
-        Ok((true,)) => Ok(super::x11::COMMIT_DELAY),
+        Ok((true,)) => Ok(super::COMMIT_DELAY),
         Ok((false,)) => Ok(Duration::ZERO),
         // Until the next login Shell can still run an older companion.
         Err(e) if e.name() == Some("org.freedesktop.DBus.Error.UnknownMethod") => {
-            Ok(super::x11::COMMIT_DELAY)
+            Ok(super::COMMIT_DELAY)
         }
         Err(e) => Err(unavailable(e)),
     }
@@ -515,10 +522,11 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
     validate_sources(sources.len(), layouts.len(), shell.is_some())?;
     let toggle_keys = toggle_keycodes_from_options(&options);
     let session = Session::open();
+    let legacy_ibus = !ibus_follows_xkb();
     let (control, method) = if let Some(bridge) = shell {
         (Control::Shell(bridge), "GNOME Shell")
     } else {
-        if !ibus_follows_xkb() {
+        if legacy_ibus {
             return Err(PlatformError::Unavailable(tr(
                 "Не удалось подтвердить, что эта версия GNOME передаёт активную раскладку в IBus. Включите расширение командой kbd53 extension и перезапустите службу.",
                 "Cannot verify that this version of GNOME reports the active keyboard to IBus. Run kbd53 extension and restart the service.",
@@ -542,6 +550,7 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
     Ok(Desktop {
         window: Box::new(Window {
             control: control.clone(),
+            legacy_ibus,
             focus_watch: None,
             session,
             primary: None,

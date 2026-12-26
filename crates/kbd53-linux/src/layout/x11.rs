@@ -22,10 +22,6 @@ use x11rb::x11_utils::TryParse;
 use super::{language_for_xkb_layout, toggle_keycode, watch::Watch, Desktop};
 use crate::{keymap, window::Session};
 
-// GTK's asynchronous IBus bridge on X11 can deliver a Unicode commit
-// before the last Backspace or space. Let the client drain direct keys.
-pub(super) const COMMIT_DELAY: Duration = Duration::from_millis(50);
-
 // Xorg and Xwayland allocate each client a distinct resource-ID prefix.
 // This also identifies helper windows that have no WM_CLASS.
 pub(super) fn same_client(window: Window, owner: Window, resource_mask: u32) -> bool {
@@ -297,7 +293,7 @@ impl Display {
 
 impl ActiveAppObserver for Observer {
     fn commit_delay(&self) -> Result<Duration, PlatformError> {
-        Ok(COMMIT_DELAY)
+        Ok(super::COMMIT_DELAY)
     }
 
     fn watch_focus(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
