@@ -306,7 +306,7 @@ impl ActiveAppObserver for Observer {
         focus: &Focus,
         gesture: SelectionGesture,
     ) -> Result<Option<Selection>, PlatformError> {
-        if focus.restricted || focus.app.as_ref().is_none_or(super::terminal) {
+        if focus.restricted || focus.app.as_ref().is_none_or(AppId::is_terminal) {
             return Ok(None);
         }
         if self.focus()? != *focus {

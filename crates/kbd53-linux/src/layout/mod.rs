@@ -6,38 +6,11 @@ pub(super) mod primary;
 mod watch;
 mod x11;
 
-use kbd53_platform::{ActiveAppObserver, AppId, LayoutController, PlatformError};
+use kbd53_platform::{ActiveAppObserver, LayoutController, PlatformError};
 
 // On X11 and on older GNOME Wayland sessions an IBus commit can
 // overtake a direct key, including Backspace and Space.
 const COMMIT_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
-
-// Selecting terminal output does not make it an editable range. Typing
-// there can run shortcuts or append unrelated text at a shell prompt.
-fn terminal(app: &AppId) -> bool {
-    let name = app.0.rsplit('.').next().unwrap_or_default();
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "terminal"
-            | "console"
-            | "kgx"
-            | "ptyxis"
-            | "gnome-terminal"
-            | "gnome-terminal-server"
-            | "xfce4-terminal"
-            | "mate-terminal"
-            | "konsole"
-            | "xterm"
-            | "uxterm"
-            | "kitty"
-            | "alacritty"
-            | "wezterm"
-            | "ghostty"
-            | "tilix"
-            | "terminator"
-            | "urxvt"
-    )
-}
 
 pub struct Desktop {
     pub layout: Box<dyn LayoutController>,

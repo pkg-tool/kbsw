@@ -2,10 +2,42 @@
 
 use std::time::{Duration, Instant};
 
+use kbd53_core::ModState;
+
 use crate::error::PlatformError;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AppId(pub String);
+
+impl AppId {
+    // Selecting terminal output does not make it an editable range. Typing
+    // there can run shortcuts or append unrelated text at a shell prompt.
+    pub fn is_terminal(&self) -> bool {
+        let name = self.0.rsplit('.').next().unwrap_or_default();
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "terminal"
+                | "console"
+                | "kgx"
+                | "ptyxis"
+                | "gnome-terminal"
+                | "gnome-terminal-server"
+                | "xfce4-terminal"
+                | "mate-terminal"
+                | "konsole"
+                | "xterm"
+                | "uxterm"
+                | "kitty"
+                | "iterm2"
+                | "alacritty"
+                | "wezterm"
+                | "ghostty"
+                | "tilix"
+                | "terminator"
+                | "urxvt"
+        )
+    }
+}
 
 /// The token distinguishes independent windows of the same application.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +78,12 @@ pub struct Shortcuts {
 }
 
 pub trait ActiveAppObserver: Send {
+    /// Only the desktop's Select All chord may start a fresh field after
+    /// Backspace. Control+A on macOS moves the caret instead.
+    fn select_all_modifier(&self) -> ModState {
+        ModState::CTRL
+    }
+
     /// False when the desktop only reports a caret token, without an app ID.
     fn identifies_apps(&self) -> bool {
         true

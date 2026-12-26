@@ -3,12 +3,14 @@
 
 use std::ffi::CStr;
 
-use kbd53_core::{Layout, LayoutId, LayoutMap};
+use kbd53_core::{Layout, LayoutId, LayoutMap, ModState};
 use kbd53_i18n::tr;
 use kbd53_platform::window::{Focus, Selection, MAX_SELECTION_CHARS};
 use kbd53_platform::PlatformError;
 
 use crate::keys::{is_typing_code, physical_code};
+
+pub(crate) const SELECT_ALL_MODIFIER: ModState = ModState::META;
 
 #[cfg(target_os = "macos")]
 pub use native::{connect, preferred_languages, source_info};
@@ -405,6 +407,10 @@ mod native {
     }
 
     impl ActiveAppObserver for Observer {
+        fn select_all_modifier(&self) -> kbd53_core::ModState {
+            super::SELECT_ALL_MODIFIER
+        }
+
         fn watch_focus(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
             self.watch = None;
             let wake = Arc::new(Wake(notify));

@@ -542,9 +542,12 @@ On GNOME 46 with IBus, repeat the check in a native GTK 4 entry with
 `GTK_IM_MODULE=wayland` and no X server. Clear it with Ctrl+A and
 Backspace, type `ghbdtn` and press Space. The field must contain
 `привет `, including its trailing space. Verify that undo brings back
-only `ghbdtn `. The Mac scenario uses Command+A and Delete. With a
-partial selection or a field change, an unknown prefix must still block
-automatic replacement.
+only `ghbdtn `. The Mac scenario uses Command+A and Delete. Repeat with
+Super+A on Linux or Control+A on Mac. Neither signals Select All. After
+these commands, a partial selection or a field change, an unknown prefix
+must still block automatic replacement.
+Check that recognized terminal windows never trigger a selection read
+and that ordinary manual word correction still works at the next word.
 
 Each run has its own home, D-Bus, display, input devices and session lock state.
 [The device adapter](tests/desktop/devices.c) handles evdev and uinput requests

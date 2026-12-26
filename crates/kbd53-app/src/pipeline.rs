@@ -806,7 +806,9 @@ impl OrchState {
         if !self.paused {
             let focus = self.window.focus()?;
             let changed = self.observe_focus(focus);
-            if !self.blocked() {
+            // In a terminal Ctrl+A may move to the beginning of a command.
+            // A subsequent Backspace cannot prove that the line is empty.
+            if !self.blocked() && !self.focus.app.as_ref().is_some_and(|app| app.is_terminal()) {
                 let start = previous.filter(|_| !changed).map_or(start, |g| g.start);
                 self.selection_gesture = Some(SelectionGesture { start, end, key });
             }
@@ -969,7 +971,7 @@ impl OrchState {
         if matches!(raw.raw_code, 102..=109) && raw.modifiers.contains(ModState::SHIFT) {
             return self.arm_selection(raw.timestamp, raw.timestamp, Some(raw.raw_code));
         }
-        if raw.raw_code == KEY_A && matches!(raw.modifiers, ModState::CTRL | ModState::META) {
+        if raw.raw_code == KEY_A && raw.modifiers == self.window.select_all_modifier() {
             return self.arm_selection(raw.timestamp, raw.timestamp, Some(raw.raw_code));
         }
         // Ctrl or Command can start Select All on an existing range. The

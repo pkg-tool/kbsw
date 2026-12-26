@@ -6,6 +6,7 @@ use kbd53_platform::window::{Selection, MAX_SELECTION_CHARS};
 
 struct Selected {
     reads: std::collections::VecDeque<Option<Selection>>,
+    select_all: ModState,
     focus: Focus,
     interrupt: Option<Arc<AtomicU64>>,
     move_on_read: Option<usize>,
@@ -22,6 +23,7 @@ impl Selected {
     fn new(text: &str) -> Self {
         Self {
             reads: [Some(range(text, 5)), Some(range(text, 5))].into(),
+            select_all: ModState::CTRL,
             focus: Focus::default(),
             interrupt: None,
             move_on_read: None,
@@ -30,6 +32,10 @@ impl Selected {
 }
 
 impl ActiveAppObserver for Selected {
+    fn select_all_modifier(&self) -> ModState {
+        self.select_all
+    }
+
     fn focus(&mut self) -> Result<Focus, PlatformError> {
         Ok(self.focus.clone())
     }
@@ -395,6 +401,10 @@ fn navigation_in_another_field_starts_a_new_selection_even_in_the_same_direction
 fn select_all_can_extend_the_same_primary_owner_but_other_commands_cancel_it() {
     for (code, modifier) in [(29, ModState::CTRL), (125, ModState::META)] {
         let mut h = typing();
+        h.state.window = Box::new(Selected {
+            select_all: modifier,
+            ..Selected::new("ghbdtn")
+        });
         highlight(&mut h);
         let start = h.state.selection_gesture.unwrap().start;
         h.key(code, EventKind::Press, modifier);
@@ -412,6 +422,10 @@ fn select_all_can_extend_the_same_primary_owner_but_other_commands_cancel_it() {
 fn erasing_select_all_starts_a_fresh_word_with_no_old_undo() {
     for (code, modifier) in [(29, ModState::CTRL), (125, ModState::META)] {
         let mut h = typing();
+        h.state.window = Box::new(Selected {
+            select_all: modifier,
+            ..Selected::new("ghbdtn")
+        });
         h.type_keys(&[35, 18, 38, 38, 24]);
         h.key(code, EventKind::Press, modifier);
         h.key(KEY_A, EventKind::Press, modifier);
@@ -427,6 +441,57 @@ fn erasing_select_all_starts_a_fresh_word_with_no_old_undo() {
         assert_eq!(
             *h.calls.lock().unwrap(),
             [Backspace(7), Text("привет ".into())]
+        );
+    }
+}
+
+#[test]
+fn super_a_is_not_select_all_on_linux() {
+    let mut h = typing();
+    highlight(&mut h);
+    h.key(125, EventKind::Press, ModState::META);
+    h.key(KEY_A, EventKind::Press, ModState::META);
+    h.key(KEY_A, EventKind::Release, ModState::META);
+    h.key(125, EventKind::Release, ModState::NONE);
+    assert!(h.state.selection_gesture.is_none());
+    h.type_keys(&[14]);
+    assert!(h.state.buffer.is_discarding());
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[57]);
+    h.state.finish_pending().unwrap();
+    assert!(h.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn terminal_output_is_not_an_editable_selection_and_ctrl_a_can_move_the_caret() {
+    for app in [
+        "org.gnome.Terminal",
+        "kitty",
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+    ] {
+        let mut h = typing();
+        let mut window = Selected::new("ghbdtn");
+        window.focus.app = Some(kbd53_platform::AppId(app.into()));
+        window.reads.clear(); // A selection request would panic.
+        h.state.window = Box::new(window);
+        highlight(&mut h);
+        h.type_keys(&[PAUSE]);
+        h.key(KEY_A, EventKind::Press, ModState::CTRL);
+        h.key(KEY_A, EventKind::Release, ModState::NONE);
+        assert!(h.state.selection_gesture.is_none());
+        h.type_keys(&[14]);
+        assert!(h.state.buffer.is_discarding());
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[57]);
+        h.state.finish_pending().unwrap();
+        assert!(h.calls.lock().unwrap().is_empty());
+        // The guard covers the possible fragment, not the next complete word.
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[PAUSE]);
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [Backspace(6), Text("привет".into())]
         );
     }
 }

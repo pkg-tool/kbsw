@@ -16,7 +16,10 @@ A separate reader counts physical presses and clicks while the desktop is busy.
   beginning of a word is missing after deletion or buffer overflow, tracking
   resumes at the next boundary. Trimming a long phrase preserves whole words.
   After Select All and Backspace in the same field, tracking resumes at
-  the first new letter. A change of focus invalidates Select All.
+  the first new letter. The desktop defines Select All as Ctrl+A on Linux
+  and Command+A on macOS. A change of focus invalidates the gesture.
+  In a recognized terminal, Ctrl+A can move the caret within a command.
+  The service ignores selection gestures there.
 - App rules use the GTK application ID or window class on Linux and the
   bundle ID on macOS. **Global** follows the automatic setting.
   **Manual only** allows explicit commands and undo. **Off** releases

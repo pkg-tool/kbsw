@@ -177,6 +177,11 @@ and falls back to English if neither appears.
   focus changes clear the old context. Going back never restores a word.
   Autocomplete, a caret moved by the editor or a silent field change
   can go undetected. If the caret has moved, select the word to fix it.
+- To start over in a text field, press Ctrl+A then Backspace on Linux,
+  or Command+A then Delete on Mac. The first new word can be corrected
+  immediately. In a terminal or editor with different shortcuts, choose
+  **Manual only** or **Disabled** in **Apps** if your desktop can
+  identify the app. Otherwise, pause kbd53 while using that editor.
 - Use the GNOME menu to correct or undo at the caret. For global system
   shortcuts, bind `kbd53 word`, `kbd53 case`, `kbd53 convert` (recent phrase)
   or `kbd53 undo`. Keep the editor focused. Opening a terminal to issue a

@@ -429,7 +429,10 @@ impl ActiveAppObserver for Window {
         focus: &Focus,
         gesture: SelectionGesture,
     ) -> Result<Option<Selection>, PlatformError> {
-        if focus.restricted || focus.token == 0 || focus.app.as_ref().is_some_and(super::terminal) {
+        if focus.restricted
+            || focus.token == 0
+            || focus.app.as_ref().is_some_and(AppId::is_terminal)
+        {
             return Ok(None);
         }
         match &self.control {

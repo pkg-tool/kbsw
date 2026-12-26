@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use kbd53_app::{ipc, run, Dependencies};
 use kbd53_config::{Config, Hotkey, Rule};
-use kbd53_core::{EventKind, Layout, LayoutId, RawKeyEvent};
+use kbd53_core::{EventKind, Layout, LayoutId, ModState, RawKeyEvent};
 use kbd53_platform::mock::{InjectorCall::*, MockInjector, MockLayoutController};
 use kbd53_platform::window::{AppId, Focus, Selection, SelectionGesture, Shortcuts};
 use kbd53_platform::{
@@ -89,6 +89,10 @@ struct Desktop {
 }
 
 impl ActiveAppObserver for Desktop {
+    fn select_all_modifier(&self) -> ModState {
+        crate::desktop::SELECT_ALL_MODIFIER
+    }
+
     fn watch_focus(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
         self.foreground.lock().unwrap().notify = Some(notify);
         true
@@ -512,6 +516,24 @@ impl Session {
         assert!(!self.socket.exists());
         self.dir
     }
+}
+
+#[test]
+fn control_a_then_delete_may_join_lines_and_must_not_rewrite_a_suffix() {
+    let mut s = Session::app_profiles();
+    s.activate(Some("com.example.writer"), "global");
+    s.tap(WORD);
+    // Control+A moves to the start of a line in AppKit. Unlike Command+A,
+    // it does not select the document for replacement.
+    let left_control = (1 << 18) | 0x01;
+    s.send(0x3b, None, left_control, false);
+    s.send(0x00, Some(EventKind::Press), left_control, false);
+    s.send(0x00, Some(EventKind::Release), left_control, false);
+    s.send(0x3b, None, 0, false);
+    s.tap(&[0x33]);
+    s.unchanged_word();
+    s.undo_automatic_word();
+    s.stop();
 }
 
 #[test]
