@@ -15,10 +15,11 @@ pub enum Page {
     Apps,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Discard {
     Back,
     Reload,
+    Close,
 }
 
 pub enum Save {
@@ -234,6 +235,20 @@ impl Editor {
             || self.cfg.apps != self.original_apps
     }
 
+    pub fn dirty(&self) -> bool {
+        self.changed() || self.has_rule_draft()
+    }
+
+    // Intercept window close while edits or a rule draft are unsaved.
+    pub fn confirm_close(&mut self) -> bool {
+        if self.dirty() {
+            self.discard = Some(Discard::Close);
+            false
+        } else {
+            true
+        }
+    }
+
     pub fn save(&self) -> Box<Save> {
         Box::new(match self.page {
             Page::Layouts => Save::Layouts(self.original_layouts.clone(), self.cfg.layouts.clone()),
@@ -363,5 +378,28 @@ mod tests {
         assert_eq!(candidate.entries, [Rule::keep("ghbdtn".into())]);
         assert!(editor.cfg.rules.entries.is_empty());
         assert_eq!(editor.rule.pattern, "ghbdtn");
+    }
+
+    #[test]
+    fn close_requests_confirmation_only_when_dirty() {
+        let mut editor = test_editor(Config::default());
+        assert!(editor.confirm_close());
+        assert_eq!(editor.discard, None);
+
+        editor.rule = Rule::keep("ghbdtn".into());
+        assert!(!editor.confirm_close());
+        assert_eq!(editor.discard, Some(Discard::Close));
+        assert_eq!(editor.rule.pattern, "ghbdtn");
+
+        editor.invalidate();
+        assert_eq!(editor.discard, None);
+        assert_eq!(editor.rule.pattern, "ghbdtn");
+
+        editor.rule = Rule::keep(String::new());
+        assert!(editor.confirm_close());
+
+        editor.cfg.rules.suggest_exceptions = !editor.cfg.rules.suggest_exceptions;
+        assert!(!editor.confirm_close());
+        assert_eq!(editor.discard, Some(Discard::Close));
     }
 }

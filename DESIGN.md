@@ -100,8 +100,11 @@ silently move the caret or intercept events after the checks.
   defers edits until IBus is ready, for up to ten seconds if it is installed.
   Subsequent changes to the set of sources invalidate pending edits.
 - GNOME Wayland without the extension requires exactly two XKB sources.
-  It uses a system shortcut with IBus readback. Clients can reuse one context
-  across fields. App IDs and reliable protected-field detection are unavailable.
+  It uses a system shortcut with IBus readback. An IBus context can span
+  several fields. A ContentType notification from the IBus owner advances
+  the focus token even if the context ID stays the same. The notification
+  can invalidate stale edits but cannot prove which field has focus.
+  App IDs and reliable protected-field detection are unavailable.
   XFixes tracks PRIMARY ownership through Xwayland without fetching text.
 - GNOME on X11 also prefers the extension when available. The native X11
   backend switches XKB groups directly. For X11 and extension-backed

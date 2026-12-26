@@ -40,6 +40,7 @@ impl Settings {
             return;
         };
         let mut back = false;
+        let mut close = false;
         let mut action = None;
         let pending = self.state.status.as_ref().and_then(|s| s.offer);
         let picking = self.state.picking;
@@ -50,13 +51,17 @@ impl Settings {
             .as_ref()
             .map(|s| s.memory)
             .unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let x11 = self.state.desktop.x11;
+        #[cfg(not(target_os = "linux"))]
+        let x11 = false;
         ui.add_enabled_ui(!self.busy, |ui| {
             let (title, salt) = match editor.page {
                 Page::Layouts => (tr("Раскладки", "Layouts"), "layouts"),
                 Page::Rules => (tr("Правила", "Rules"), "rules"),
                 Page::Apps => (tr("Приложения", "Apps"), "apps"),
             };
-            let dirty = editor.changed() || editor.has_rule_draft();
+            let dirty = editor.dirty();
             ui.horizontal(|ui| {
                 if link(ui, tr("Назад", "Back")) {
                     if dirty {
@@ -87,7 +92,7 @@ impl Settings {
             });
             if let Some(pending_discard) = editor.discard {
                 let (prompt, confirm) = match pending_discard {
-                    Discard::Back => (
+                    Discard::Back | Discard::Close => (
                         tr(
                             "Отменить несохранённые изменения?",
                             "Discard unsaved changes?",
@@ -109,6 +114,7 @@ impl Settings {
                         match pending_discard {
                             Discard::Back => back = true,
                             Discard::Reload => action = Some(Action::Open(editor.page)),
+                            Discard::Close => close = true,
                         }
                     }
                     if link(ui, tr("Остаться", "Stay")) {
@@ -126,7 +132,7 @@ impl Settings {
                 .show(ui, |ui| {
                     match editor.page {
                         Page::Layouts => editor.layouts_page(ui),
-                        Page::Apps => editor.apps_page(ui, ids, memory, picking, &mut action),
+                        Page::Apps => editor.apps_page(ui, ids, memory, picking, x11, &mut action),
                         Page::Rules => {
                             if let Some(id) = pending {
                                 editor.offer(ui, id, &mut action, dirty);
@@ -138,7 +144,18 @@ impl Settings {
                     ui.add_space(12.0);
                 });
         });
-        if back {
+        if close {
+            #[cfg(target_os = "macos")]
+            self.hide();
+            #[cfg(target_os = "linux")]
+            {
+                self.editor = None;
+                if picking {
+                    self.send(Action::Pick(false));
+                }
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if back {
             self.editor = None;
             if picking {
                 self.send(Action::Pick(false));

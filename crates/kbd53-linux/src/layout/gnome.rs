@@ -1,6 +1,7 @@
 //! GNOME owns the active XKB group. IBus observes it, but setting an IBus
 //! engine alone does not change Mutter's keyboard map on Wayland.
 
+mod field;
 mod monitor;
 mod xwayland;
 
@@ -29,7 +30,7 @@ const BRIDGE: &str = "org.gnome.Shell.Extensions.Kbd53";
 const IBUS: &str = "org.freedesktop.IBus";
 // ibus-daemon allocates its fallback context before any client connects.
 // It can own the global engine while a read-only document has focus.
-const IBUS_FALLBACK_CONTEXT: u64 = 1;
+const IBUS_FALLBACK_CONTEXT: u32 = 1;
 const TIMEOUT: Duration = Duration::from_millis(150);
 const BRIDGE_HELP: &str = "enable the kbd53 GNOME extension and restart kbd53d";
 
@@ -148,7 +149,9 @@ impl Shell {
             // Xwayland clients bypass Shell's Wayland input method.
             if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
                 if self.xwayland_ibus.get().is_none() {
-                    if let Ok(ibus) = connect_ibus() {
+                    if let Ok(ibus) = ibus_address()
+                        .and_then(|addr| SyncConnection::new_address(&addr).map_err(unavailable))
+                    {
                         let _ = self.xwayland_ibus.set(ibus);
                     }
                 }
@@ -204,14 +207,20 @@ fn subscribe_focus(notify: Box<dyn Fn() + Send + Sync>) -> Option<Watch> {
         "type='signal',sender='{SHELL}',interface='{BRIDGE}',path='{PATH}',member='FocusChanged'"
     ))
     .ok()?;
+    listen(bus, move |message| {
+        if focus_signal(&message) {
+            notify();
+        }
+    })
+}
+
+fn listen(bus: Connection, received: impl Fn(dbus::Message) + Send + 'static) -> Option<Watch> {
     Watch::start(bus.channel().watch().fd, move || {
         if bus.channel().read_write(Some(Duration::ZERO)).is_err() {
             return false;
         }
         while let Some(message) = bus.channel().pop_message() {
-            if focus_signal(&message) {
-                notify();
-            }
+            received(message);
         }
         true
     })
@@ -233,10 +242,10 @@ impl ActiveAppObserver for Window {
     }
 
     fn watch_focus(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
-        if !self.identifies_apps() {
-            return false;
-        }
-        self.focus_watch = subscribe_focus(notify);
+        self.focus_watch = match &self.control {
+            Control::Shell(_) => subscribe_focus(notify),
+            Control::Shortcut { ibus, .. } => ibus.watch(notify),
+        };
         self.focus_watch.is_some()
     }
 
@@ -315,7 +324,7 @@ impl ActiveAppObserver for Window {
         }
         match &self.control {
             Control::Shell(shell) => shell.selection(focus.token, gesture),
-            Control::Shortcut { .. } if focus.token == IBUS_FALLBACK_CONTEXT => Ok(None),
+            Control::Shortcut { .. } if field::fallback(focus.token) => Ok(None),
             Control::Shortcut { .. } => match &mut self.primary {
                 Some(primary) => primary.selection(gesture),
                 None => Ok(None),
@@ -337,13 +346,17 @@ impl ActiveAppObserver for Window {
         }
         match &self.control {
             Control::Shell(shell) => shell.context().map(|(source, focus)| (focus, Some(source))),
-            Control::Shortcut { ibus, .. } => Ok((
-                Focus {
-                    token: ibus_context(ibus),
-                    ..Focus::default()
-                },
-                None,
-            )),
+            Control::Shortcut { ibus, .. } => {
+                let token = ibus.token();
+                Ok((
+                    Focus {
+                        token,
+                        restricted: token == 0,
+                        ..Focus::default()
+                    },
+                    None,
+                ))
+            }
         }
     }
 }
@@ -352,7 +365,7 @@ impl ActiveAppObserver for Window {
 enum Control {
     Shell(Arc<Shell>),
     Shortcut {
-        ibus: Arc<SyncConnection>,
+        ibus: Arc<field::InputContext>,
         keys: Vec<u16>,
     },
 }
@@ -393,7 +406,7 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
                 "no supported GNOME switching shortcut; {BRIDGE_HELP}"
             ))
         })?;
-        let ibus = Arc::new(connect_ibus()?);
+        let ibus = Arc::new(field::InputContext::connect()?);
         (Control::Shortcut { ibus, keys }, "GNOME shortcut + IBus")
     };
     monitor.check()?;
@@ -492,7 +505,7 @@ impl LayoutController for GnomeLayoutController {
     fn current(&self) -> Result<LayoutId, PlatformError> {
         let code = match &self.control {
             Control::Shell(shell) => shell.context()?.0,
-            Control::Shortcut { ibus, .. } => ibus_source(ibus)?,
+            Control::Shortcut { ibus, .. } => ibus_source(&ibus.bus)?,
         };
         self.layouts
             .iter()
@@ -518,7 +531,7 @@ impl LayoutController for GnomeLayoutController {
         match &self.control {
             Control::Shell(shell) => shell.activate(&target.display_name, window),
             Control::Shortcut { keys, ibus } => {
-                if ibus_context(ibus) != window {
+                if window == 0 || ibus.token() != window {
                     return Err(PlatformError::Unavailable("input context changed".into()));
                 }
                 if self.current()? == id {
@@ -544,7 +557,7 @@ fn can_restore(layouts: &[Layout], expected: &str, target: &str) -> bool {
         })
 }
 
-fn connect_ibus() -> Result<SyncConnection, PlatformError> {
+fn ibus_address() -> Result<String, PlatformError> {
     let address = Command::new("ibus")
         .arg("address")
         .output()
@@ -555,22 +568,16 @@ fn connect_ibus() -> Result<SyncConnection, PlatformError> {
             "no local IBus connection; {BRIDGE_HELP}"
         )));
     }
-    SyncConnection::new_address(addr.trim()).map_err(unavailable)
+    Ok(addr.trim().to_owned())
 }
 
 // An IBus client can reuse one context for several fields. Its identity
 // supplements key and pointer resets when the Shell bridge isn't available.
-fn ibus_context(bus: &SyncConnection) -> u64 {
+fn ibus_context(bus: &SyncConnection) -> u32 {
     let path: Result<dbus::Path<'static>, _> = bus
         .with_proxy(IBUS, "/org/freedesktop/IBus", TIMEOUT)
         .get(IBUS, "CurrentInputContext");
-    path.ok()
-        .and_then(|path| {
-            path.strip_prefix("/org/freedesktop/IBus/InputContext_")?
-                .parse()
-                .ok()
-        })
-        .unwrap_or_default()
+    path.ok().as_deref().and_then(field::id).unwrap_or_default()
 }
 
 fn ibus_source(bus: &SyncConnection) -> Result<String, PlatformError> {

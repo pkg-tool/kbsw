@@ -587,6 +587,48 @@ def wait_for_ibus():
     raise AssertionError(("IBus never confirmed the initial US keyboard", state()))
 
 
+def check_ibus_programmatic_focus():
+    # Move focus inside one window without Tab, a click or an app switch.
+    # IBus reports the change of input purpose even if the context ID stays put.
+    import gi
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import GLib, Gtk
+
+    cmd("cycle", "on")
+    window = Gtk.Window()
+    fields = Gtk.Box()
+    entry, private = Gtk.Entry(), Gtk.PasswordEntry()
+    fields.append(entry)
+    fields.append(private)
+    window.set_child(fields)
+    previous = keyboard.iterate
+    keyboard.iterate = lambda: GLib.MainContext.default().iteration(False)
+    try:
+        window.present()
+        entry.grab_focus()
+        wait(lambda: window.is_active() and state()["purpose"] == 0, 5)
+        if state()["layout"] != "us":
+            tap(58)
+            wait(lambda: state()["layout"] == "us")
+        type_keys(GHBDTN + [58, 58, 42, 42])
+        wait(lambda: entry.get_text() == "привет" and state()["layout"] == "ru+mac")
+        wait(lambda: {"can_word=true", "can_undo=true"}.issubset(cmd("status").split()))
+        before = keyboard.injected
+        private.grab_focus()
+        wait(lambda: state()["purpose"] == 8)
+        entry.grab_focus_without_selecting()
+        wait(lambda: state()["purpose"] == 0)
+        wait(lambda: {"can_word=false", "can_undo=false"}.issubset(cmd("status").split()))
+        type_keys([42, 42, 54, 54])
+        pump(0.25)
+        assert keyboard.injected == before and state()["layout"] == "ru+mac"
+        assert entry.get_text() == "привет"
+        print("PASS silent field change clears the word and undo after double Caps")
+    finally:
+        window.destroy()
+        keyboard.iterate = previous
+
+
 def check_without_extension():
     # Match the two-layout GNOME configuration that uses IBus and a physical
     # group shortcut. Only the test driver can see the independent Shell probe.
@@ -693,6 +735,7 @@ def check_without_extension():
         finally:
             gtk.terminate()
             gtk.wait(timeout=4)
+        check_ibus_programmatic_focus()
         cmd("quit")
         assert daemon.wait(timeout=4) == 0
     finally:
@@ -803,12 +846,56 @@ def restart_in_ui():
     status = cmd("status")
     assert "hotkey=DoubleShift" in status and "auto=false" in status and "cycle_word=true" in status
     print("PASS immediate stop and restart in a single settings window")
+    check_layout_restart(frame)
     ui.terminate()
     ui.wait(timeout=4)
     assert "paused=false" in cmd("status")
     print("PASS closing settings keeps the service running")
     cmd("quit")
     wait(lambda: "Остановлен" in menu()["title"])
+
+
+def check_layout_restart(frame):
+    # Keep the daemon's unique bus name to detect an unexpected restart.
+    name = "org.kbd53.Daemon"
+    owner = bus.get_name_owner(name)
+    power = (frame["x"] + 449, frame["y"] + 74)
+    restart = (frame["x"] + 423, frame["y"] + 139)
+    assert cmd("layouts") == "OK 0=us,1=ru+mac"
+    click(power)
+    wait(lambda: "paused=true" in cmd("status"))
+    # Change the list while Settings is in the background, then refocus it.
+    gtk = launch("restart-gtk", ["python3", "/test/gtk_target.py"], GTK_IM_MODULE="wayland")
+    try:
+        wait(lambda: text() == "", 5)
+        sources = "[('xkb','us'),('xkb','ru+mac'),('xkb','de')]"
+        schema = "org.gnome.desktop.input-sources"
+        subprocess.run(["gsettings", "set", schema, "sources", sources], check=True)
+        wait(lambda: len(ext.LayoutSettings()[0]) == 3, 3)
+        stale = subprocess.run(["kbd53", "layouts"], capture_output=True, text=True, timeout=4)
+        assert stale.returncode == 1 and stale.stderr.startswith("ERR "), stale
+        probe.Focus(frame["id"])
+        wait(lambda: state()["id"] == frame["id"])
+    finally:
+        gtk.terminate()
+        gtk.wait(timeout=4)
+    pump(0.6)
+    probe.Shot("restart-paused")
+    click(restart)
+    assert "paused=true" in cmd("status") and bus.get_name_owner(name) == owner
+    click(power)
+    wait(lambda: "paused=false" in cmd("status"))
+    pump(0.5)
+    probe.Shot("restart-ready")
+    assert bus.get_name_owner(name) == owner
+    click(restart)
+    wait(lambda: bus.name_has_owner(name) and bus.get_name_owner(name) != owner, 5)
+    assert cmd("layouts") == "OK 0=us,1=ru+mac,2=de"
+    status = cmd("status")
+    assert "hotkey=DoubleShift" in status and "auto=false" in status and "cycle_word=true" in status
+    switch_layout(2)
+    assert ext.Context()[0] == "de"
+    print("PASS Restart stays disabled on pause, preserves settings and activates the new layout")
 
 
 def reload_config(config_file, body):
@@ -1038,6 +1125,13 @@ def check_settings():
         assert "can_word=false" in cmd("status")
         tap(14)  # Remove only the test separator.
         print("PASS typed rule survives an automatic word boundary verbatim")
+        before = config.read_bytes()
+        keyboard.stroke(56, 1)  # Alt+F4 with a draft still in the rule field.
+        tap(62)
+        keyboard.stroke(56, 0)
+        shot("confirm-alt")
+        assert ui.poll() is None and config.read_bytes() == before
+        control(380, 99)  # Stay
         control(261, 261)
         control(44, 148)
         shot("rules")
@@ -1046,16 +1140,30 @@ def check_settings():
         rules = tomllib.loads(config.read_text())["rules"]
         wait(lambda: "mode=global" in cmd("status"))
         assert rules["suggest_exceptions"] and rules["entries"] == [{"pattern": "ghbdtn"}], rules
-        print("PASS add a protected word and opt into suggestions")
+        print("PASS Alt+F4, Stay and Save preserve the rule and suggestions setting")
         control(440, 216)
         shot("case")
         control(212, 350)
         wait(lambda: "case_key=F12" in cmd("status") and menu()["caseKey"] == "F12")
         assert ext.CaseKey() == 88 and menu()["bindings"] == 3
         print("PASS pick a separate key for selection case")
+        control(104, 434)  # Dismiss the case shortcut dialog.
+        before = config.read_bytes()
+        control(458, 120)  # Open Rules again, then discard a different draft.
+        wait(lambda: "mode=off" in cmd("status"))
+        control(246, 264)  # The suggestions note adds two lines here.
+        type_keys(HELLO)
+        control(498, 17)  # Window close button
+        shot("confirm-discard")
+        assert ui.poll() is None and config.read_bytes() == before
+        control(312, 99)  # Discard
+        assert ui.wait(timeout=5) == 0
+        assert config.read_bytes() == before
+        print("PASS closing a draft requires confirmation and leaves saved rules intact")
     finally:
-        ui.terminate()
-        ui.wait(timeout=5)
+        if ui.poll() is None:
+            ui.terminate()
+            ui.wait(timeout=5)
     chrome = browser()
     try:
         assert cmd("layouts") == "OK 0=us,1=de,2=ru+mac"

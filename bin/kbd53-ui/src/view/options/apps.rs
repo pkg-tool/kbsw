@@ -25,6 +25,31 @@ fn describe(mode: AppMode) -> &'static str {
     }
 }
 
+fn memory_note(memory: LayoutMemory, x11: bool) -> &'static str {
+    match memory {
+        LayoutMemory::Available => tr(
+            "При возвращении в приложение kbd53 может вернуть его последнюю раскладку. Если вы уже начали печатать, переключения не будет.",
+            "When you return to an app, kbd53 can restore its last layout. It will not switch if you already started typing.",
+        ),
+        LayoutMemory::SystemManaged => tr(
+            "В GNOME уже включена отдельная раскладка для каждого окна. Переключением управляет система.",
+            "GNOME already uses a separate layout per window and manages switching itself.",
+        ),
+        LayoutMemory::Unavailable if cfg!(target_os = "macos") => tr(
+            "Чтобы macOS запоминала раскладку документа, откройте «Системные настройки» → «Клавиатура» → «Ввод текста» → «Изменить» и включите автоматическое переключение на источник ввода документа.",
+            "To remember a document’s input source, open System Settings → Keyboard → Text Input → Edit and enable automatic switching to a document’s input source.",
+        ),
+        LayoutMemory::Unavailable if x11 => tr(
+            "В X11 раскладка может смениться уже после первой буквы. Настройте её запоминание в параметрах рабочего стола.",
+            "X11 can switch layouts after you start typing. Check your desktop’s layout settings to remember a layout per app.",
+        ),
+        LayoutMemory::Unavailable => tr(
+            "Доступно в GNOME Wayland с обновлённым расширением и раскладками XKB. Запустите службу для проверки.",
+            "Available on GNOME Wayland with the updated extension and XKB layouts. Start the service to check.",
+        ),
+    }
+}
+
 impl Editor {
     pub(crate) fn pick(&mut self, id: String) {
         if self.cfg.apps.mode(Some(&id)) == AppMode::Global {
@@ -40,6 +65,7 @@ impl Editor {
         ids: Option<bool>,
         memory: LayoutMemory,
         picking: bool,
+        x11: bool,
         action: &mut Option<Action>,
     ) {
         panel(ui, |ui| {
@@ -160,29 +186,7 @@ impl Editor {
                     ),
                 ),
             );
-            let explanation = match memory {
-                LayoutMemory::Available => tr(
-                    "При возвращении в приложение kbd53 может вернуть его последнюю раскладку. Если вы уже начали печатать, переключения не будет.",
-                    "When you return to an app, kbd53 can restore its last layout. It will not switch if you already started typing.",
-                ),
-                LayoutMemory::SystemManaged => tr(
-                    "В GNOME уже включена отдельная раскладка для каждого окна. Переключением управляет система.",
-                    "GNOME already uses a separate layout per window and manages switching itself.",
-                ),
-                LayoutMemory::Unavailable if cfg!(target_os = "macos") => tr(
-                    "Чтобы macOS запоминала раскладку документа, откройте «Системные настройки» → «Клавиатура» → «Ввод текста» → «Изменить».",
-                    "To remember a document’s input source, open System Settings → Keyboard → Text Input → Edit and enable automatic switching to a document’s input source.",
-                ),
-                LayoutMemory::Unavailable if self.registry.method == "X11 XKB" => tr(
-                    "В X11 раскладка может смениться уже после первой буквы. Настройте её запоминание в параметрах рабочего стола.",
-                    "X11 can switch layouts after you start typing. Check your desktop’s layout settings to remember a layout per app.",
-                ),
-                LayoutMemory::Unavailable => tr(
-                    "Доступно в GNOME Wayland с обновлённым расширением и раскладками XKB. Запустите службу для проверки.",
-                    "Available on GNOME Wayland with the updated extension and XKB layouts. Start the service to check.",
-                ),
-            };
-            note(ui, explanation);
+            note(ui, memory_note(memory, x11));
         });
         section(ui, tr("Как это работает", "How it works"));
         let global = if self.cfg.general.auto {
@@ -252,5 +256,12 @@ mod tests {
         assert_eq!(new.mode(Some("editor")), AppMode::Global);
         assert_eq!(new.manual_only, ["example.chat"]);
         assert!(new.blocklist.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_memory_note_distinguishes_x11_from_wayland() {
+        assert!(memory_note(LayoutMemory::Unavailable, true).contains("X11"));
+        assert!(memory_note(LayoutMemory::Unavailable, false).contains("GNOME Wayland"));
     }
 }

@@ -11,8 +11,9 @@ text throughout.
 [Build and release](.github/workflows/release.yml) runs on branch pushes and pull requests.
 Ubuntu 24.04 checks formatting, runs Clippy, workspace tests and publication tests,
 then builds and checks the Debian package, portable archive and source bundle.
-Candidate branches run on Apple Silicon. The publication build runs on
-Intel. Each Mac runs native tests and builds both Apple Silicon and Universal
+The publication build, ordinary branches and pull requests run on Intel.
+Pushing an `arm64/*` branch selects an Apple Silicon runner for the same
+suite. It cannot publish a release. Each Mac runs native tests and builds both Apple Silicon and Universal
 packages with Xcode. The job mounts both disk images read-only, checks the
 signatures and compares the apps with the ZIPs. On a compatible CPU it runs
 both executables, checks the system keyboard list and diagnostics in a
@@ -106,15 +107,18 @@ home directory and clears desktop environment variables. Find `missed.txt`,
 ### Results for 9.4.0
 
 The following runs used cargo-mutants on Linux x86-64. The app rows cover
-specific decisions. They exclude native window system calls and the GUI.
+specific decisions. These mutation tests exclude native window system
+calls and drawing the GUI.
 
 | Scope | Total | Caught | Missed | Failed to compile | Timed out |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Full core | 351 | 316 | 0 | 35 | 0 |
-| Configuration and saving | 152 | 149 | 0 | 3 | 0 |
+| Configuration and saving | 159 | 156 | 0 | 3 | 0 |
 | Layout diagnostics and dictionary coverage | 32 | 29 | 0 | 3 | 0 |
 | Exception offers, preview, app policies and layout memory | 253 | 247 | 0 | 6 | 0 |
-| Edit checks, selection, case, Shift, layout changes and history | 98 | 95 | 0 | 3 | 0 |
+| Edit checks, selection, case, Shift, layout changes and history | 99 | 96 | 0 | 3 | 0 |
+| Language and system locale | 22 | 22 | 0 | 0 | 0 |
+| Settings shortcuts, hints and restrictions | 24 | 23 | 0 | 1 | 0 |
 | Mac physical keys and shortcut handling | 99 | 88 | 7 | 4 | 0 |
 | Mac layout lookup and setup guidance | 9 | 8 | 0 | 1 | 0 |
 
@@ -134,6 +138,9 @@ shared Rust translation of Quartz events. It cannot verify delivery by macOS.
 
 ```sh
 ./scripts/test-mutants.sh -p kbd53-config
+./scripts/test-mutants.sh -p kbd53-i18n
+./scripts/test-mutants.sh -p kbd53-ui -f bin/kbd53-ui/src/control.rs \
+  -F 'Status::parse|Status::layout'
 ./scripts/test-mutants.sh -p kbd53-macos -f crates/kbd53-macos/src/desktop.rs \
   -F '(SourceInfo::new|source_at|setup_hint)'
 ./scripts/test-mutants.sh -p kbd53-app -f crates/kbd53-app/src/sources.rs

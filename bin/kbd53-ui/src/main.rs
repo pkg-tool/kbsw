@@ -176,6 +176,31 @@ impl Settings {
             .map(|s| s.hotkey)
             .unwrap_or(self.state.saved.hotkey)
     }
+
+    #[cfg(target_os = "macos")]
+    fn hide(&mut self) {
+        self.sample.clear();
+        self.editor = None;
+        self.case_dialog = false;
+        self.send(Action::Pick(false));
+        system::hide();
+    }
+
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if self
+            .editor
+            .as_deref_mut()
+            .is_some_and(|e| !e.confirm_close())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide();
+            }
+        }
+    }
 }
 
 impl eframe::App for Settings {
@@ -216,15 +241,12 @@ impl eframe::App for Settings {
             }
         }
         #[cfg(target_os = "macos")]
-        if (std::mem::take(&mut self.hide_on_launch) && self.message.is_none())
-            || ctx.input(|i| i.viewport().close_requested())
-        {
+        if std::mem::take(&mut self.hide_on_launch) && self.message.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.sample.clear();
-            self.editor = None;
-            self.case_dialog = false;
-            self.send(Action::Pick(false));
-            system::hide();
+            self.hide();
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.handle_close(ctx);
         }
         let focused = ctx.input(|i| i.focused);
         if self.loaded && focused && !self.focused {
