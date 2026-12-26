@@ -13,10 +13,22 @@ static bool applyEvents(NSTextView *editor, CGEventRef const *events, size_t cou
         // Deleting a selection first can leave the same final text. Assert
         // that only caret edits and undo have an actual Backspace prefix.
         if ((event.keyCode == 0x33) != (i / 2 < backspaces)) return false;
-        if (event.type == NSEventTypeKeyDown)
+        if (event.type == NSEventTypeKeyDown) {
+            // Fixtures use single-unit characters. Check the first key
+            // that fails and distinguish an ignored delete from a bad map.
+            NSRange before = editor.selectedRange;
+            bool erase = i / 2 < backspaces;
+            NSUInteger expected = erase ? before.location - 1 : before.location + 1;
             [editor keyDown:event];
-        else
+            if (editor.selectedRange.location != expected || editor.selectedRange.length) {
+                fprintf(stderr, "NSTextView key #%zu (0x%x, %zu characters): "
+                                "caret %zu, expected %zu\n", i / 2, event.keyCode,
+                        event.characters.length, editor.selectedRange.location, expected);
+                return false;
+            }
+        } else {
             [editor keyUp:event];
+        }
     }
     return true;
 }

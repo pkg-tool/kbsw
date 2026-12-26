@@ -163,13 +163,13 @@ fn check_fields(events: &[CFRetained<CGEvent>], map: &LayoutMap, count: u32, tex
                     | CGEventFlags::MaskCommand
                     | CGEventFlags::MaskAlphaShift
             ));
-            let Some(ch) = ch else {
-                assert_eq!(mac, 0x33);
-                assert!(!flags.contains(CGEventFlags::MaskShift));
-                continue;
-            };
             let shift = flags.contains(CGEventFlags::MaskShift);
-            assert_eq!(map.decode(physical_code(mac).unwrap(), shift), Some(ch));
+            if let Some(ch) = ch {
+                assert_eq!(map.decode(physical_code(mac).unwrap(), shift), Some(ch));
+            } else {
+                assert_eq!(mac, 0x33);
+                assert!(!shift);
+            }
             let mut units = [0u16; 2];
             let mut len = 0;
             // SAFETY: the two writable UTF-16 slots and length output are live
@@ -182,7 +182,8 @@ fn check_fields(events: &[CFRetained<CGEvent>], map: &LayoutMap, count: u32, tex
                     units.as_mut_ptr(),
                 )
             }
-            assert_eq!(&units[..len as usize], ch.encode_utf16(&mut [0; 2]));
+            let expected = ch.unwrap_or('\x7f');
+            assert_eq!(&units[..len as usize], expected.encode_utf16(&mut [0; 2]));
         }
     }
 }

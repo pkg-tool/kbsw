@@ -326,13 +326,15 @@ fn key_pair(
     source: &CGEventSource,
     code: u16,
     shift: bool,
-    ch: Option<char>,
+    ch: char,
 ) -> Result<(), PlatformError> {
     let flags = if shift {
         CGEventFlags::MaskShift
     } else {
         CGEventFlags::empty()
     };
+    let mut buffer = [0; 2];
+    let units = ch.encode_utf16(&mut buffer);
     for down in [true, false] {
         let event = CGEvent::new_keyboard_event(Some(source), code, down).ok_or_else(|| {
             unavailable(tr(
@@ -346,17 +348,9 @@ fn key_pair(
             CGEventField::EventSourceUserData,
             OWN_EVENT,
         );
-        if let Some(ch) = ch {
-            let mut buffer = [0; 2];
-            let units = ch.encode_utf16(&mut buffer);
-            // SAFETY: Quartz copies exactly this many UTF-16 code units.
-            unsafe {
-                CGEvent::keyboard_set_unicode_string(
-                    Some(&event),
-                    units.len() as _,
-                    units.as_ptr(),
-                );
-            }
+        // SAFETY: Quartz copies exactly this many UTF-16 code units.
+        unsafe {
+            CGEvent::keyboard_set_unicode_string(Some(&event), units.len() as _, units.as_ptr());
         }
         events.push(event);
     }
@@ -376,7 +370,9 @@ fn replacement_events(
     }
     let mut events = Vec::new();
     for _ in 0..count {
-        key_pair(&mut events, source, 0x33, false, None)?;
+        // AppKit binds backward deletion to NSDeleteCharacter. A bare
+        // virtual key can reach a text view without a character to bind.
+        key_pair(&mut events, source, 0x33, false, '\x7f')?;
     }
     for ch in text.chars() {
         let (code, shift) = typing_key(map, ch).ok_or_else(|| {
@@ -385,7 +381,7 @@ fn replacement_events(
                 "Keyboard layout changed",
             ))
         })?;
-        key_pair(&mut events, source, code, shift, Some(ch))?;
+        key_pair(&mut events, source, code, shift, ch)?;
     }
     Ok(events)
 }
