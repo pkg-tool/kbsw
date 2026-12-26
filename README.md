@@ -39,8 +39,9 @@ sudo apt install ./kbd53_9.4.0_amd64.deb
 3. Open **kbd53** from the application menu. If the GNOME extension is
    still off, click **Enable…**, review what it does and click **Enable**.
    The extension adds a keyboard icon to the top bar, identifies the active
-   app and supports three or more layouts on GNOME Wayland. The
-   [GNOME Wayland fallback](#troubleshooting) requires exactly two XKB layouts.
+   app and supports three or more layouts on GNOME Wayland. **On Ubuntu
+   24.04 with GNOME 46, enable it even for two keyboards.** Settings
+   explains when the [fallback](#troubleshooting) is available.
 4. Click **Start** and [try a correction](#try-a-correction). Turn on
    **Launch at login** for automatic startup. Closing Settings leaves the
    service running.
@@ -82,7 +83,9 @@ Use the keyboard to correct text without moving focus.
 1. Open the DMG or unpack the ZIP and move `kbd53.app` to **Applications**.
    The build has an ad hoc signature and lacks Developer ID signing and
    [Apple notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/).
-   macOS may block a downloaded copy.
+   macOS may block a downloaded copy. Check the download against the
+   release checksum. If you trust the source and macOS cannot verify
+   the developer, see [Apple's guide to opening downloaded apps](https://support.apple.com/en-us/102445).
 2. In Keyboard settings add at least two keyboard layouts, for example
    **ABC** and **Russian**. Open `kbd53.app` from **Applications**.
 3. Under **Permissions & startup**, click **Allow** beside **Input Monitoring**.
@@ -157,21 +160,23 @@ and falls back to English if neither appears.
 - **Auto-correct** enables automatic correction at a space or punctuation
   mark. By default the detector looks for unambiguous words of at least
   three letters. A short neighbour can be corrected too, as in `z [jxe` →
-  `я хочу`. If typing continues during a replacement, kbd53 can skip it.
-  Turn automatic correction off to work manually.
+  `я хочу`. During fast typing, kbd53 can wait briefly and correct two
+  words together. Pressing Enter or moving the caret during that wait
+  cancels the correction. Turn automatic correction off to work manually.
 - Choose **Double Shift**, F12 or Pause (F15 on Mac) for word correction.
   Shift plus the chosen function key undoes a change. `kbd53 hotkey off`
   disables the built-in word shortcut. Enable **Cycle layouts**
   or run `kbd53 cycle on` to repeat the same gesture on the same word.
   For example, `ghbdtn → привет → ghbdtn`. Undo restores one step and ends
-  the cycle. With `kbd53 cycle off` each word is corrected once.
+  the cycle. Even if you press twice in quick succession, Undo brings back
+  the intermediate word. With `kbd53 cycle off` each word is corrected once.
 - You can correct the last word before or after a space, even after a long
   pause or two accidental Caps Lock taps. After 15 seconds of inactivity
   kbd53 forgets the phrase and retains the last word. Enter, Tab, moving
   the caret, selecting, clicking elsewhere, editor commands and observed
   focus changes clear the old context. Going back never restores a word.
-  Changes made by autocomplete or by an editor moving the caret on its
-  own may be invisible.
+  Autocomplete, a caret moved by the editor or a silent field change
+  can go undetected. If the caret has moved, select the word to fix it.
 - Use the GNOME menu to correct or undo at the caret. For global system
   shortcuts, bind `kbd53 word`, `kbd53 case`, `kbd53 convert` (recent phrase)
   or `kbd53 undo`. Keep the editor focused. Opening a terminal to issue a
@@ -187,8 +192,12 @@ The app prefers the active layout if it can type the whole selection.
 If several other layouts imply different physical keys, choose the source
 layout and select again.
 
-For **Case…**, bind a different F12 or Pause (F15 on Mac), for example
-`kbd53 case-key F12`. This changes `Привет` to `ПРИВЕТ` or `HELLO!` to
+Under **Case…**, choose a free F12 or Pause (F15 on Mac), for example
+`kbd53 case-key F12`. If both function keys are busy on Mac, choose
+**2× Right Option** (`kbd53 case-key DoubleRightOption`). Use this only
+if you do not already use that gesture for Dictation or another shortcut.
+
+Select text and use the case shortcut to change `Привет` to `ПРИВЕТ` or `HELLO!` to
 `hello!` without switching layouts. The active keyboard must be able to
 type both versions. Select again before another change. Use the normal
 undo shortcut to restore the exact original. `kbd53 case-key off` releases
@@ -202,6 +211,13 @@ fallback without the extension requires Xwayland. GTK selections made in
 reverse may require an already running AT-SPI service. Stale PRIMARY data
 can cause an edit to be skipped. Linux cannot always detect read-only text.
 Avoid terminal selections and multi-cursor editing.
+
+On X11 and Xwayland, a busy editor can apply Backspace or Space late.
+kbd53 spaces out those edits and checks the time needed in both directions
+before switching. If it asks you to **select less text**, the original
+selection is still highlighted. Try a shorter phrase and let the edit
+finish before typing. For long passages in Chromium on GNOME Wayland,
+use the browser's native Wayland mode when available.
 
 ## Choose layouts, rules and applications
 
@@ -221,9 +237,12 @@ preview to see both results without editing a document.
   standard keyboard. When variants disagree on the letter or separator,
   the detector can leave a word alone.
 
-After changing the system layout list, its order or XKB options, reopen
-Settings. If the running service reports a changed layout list, click
-**Restart** beside **Keyboard layouts changed**. Resume first if paused.
+After changing the system layout list, its order or XKB options, open
+Settings. If you see **Keyboard layouts changed**, click **Restart**.
+On Mac you can also choose **Restart service** from the menu bar.
+Resume first if paused. While a restart is needed, kbd53 releases its
+shortcuts and leaves your text alone. Restarting clears the last word
+and undo history. Select an existing word to correct it again.
 With an older service, use **Stop service** and **Start** to refresh the list.
 
 In **Rules**, choose **Keep unchanged** or a destination layout for a
@@ -385,17 +404,24 @@ with `rcodesign`. Linux checks package contents and signatures. See
    integration, layout order, enabled dictionaries and per-app mode. On Linux
    check access to the keyboard and `/dev/uinput`. On Mac check permission
    to monitor input, read the focused field and send edits in Settings.
-2. Try `kbd53 resume` and `kbd53 auto on`, then try the manual shortcut. Check
-   for a conflicting shortcut in the foreground app. A failed case-key
-   reservation leaves `kbd53 case` available for a system shortcut.
+2. Try `kbd53 resume` and `kbd53 auto on`, then try the manual shortcut.
+   If Settings reports a shortcut conflict, try double Shift for words
+   or choose another free key. The word key needs its Shift combination
+   for Undo. You can also bind `kbd53 word`, `kbd53 undo` and `kbd53 case`
+   to system shortcuts. On Mac, check the foreground app too. Its shortcuts
+   can be absent from the system list.
 3. On GNOME run `kbd53 extension --status`. For `OK off` run `kbd53 extension`.
    Follow any sign-out prompt and restart kbd53. Enable user extensions in
    GNOME if globally disabled. The extension targets GNOME Shell 45–50.
-4. GNOME Wayland without the extension needs exactly two XKB sources, IBus
-   and a supported system shortcut such as Super+Space. Three or more sources
-   require the extension. Native X11 supports up to four groups. Other Wayland
-   compositors and IMEs are unsupported. With Kanata, kbd53 uses the remapped
-   virtual keyboard. Devices reporting both keyboard and mouse events work.
+4. On GNOME Wayland, running without the extension needs exactly two XKB
+   sources, IBus and a supported shortcut such as Super+Space. It also needs
+   GNOME Shell 48.8 or later on the 48 branch, 49.3 or later on the 49
+   branch, or 50 and above. Older releases can report English while you
+   type Russian. If kbd53 cannot verify the running version, enable the
+   extension. Three or more sources always require it on GNOME Wayland.
+5. Native X11 supports up to four groups. Other Wayland compositors and
+   IMEs are unsupported. With Kanata, kbd53 uses the remapped virtual
+   keyboard. Devices reporting both keyboard and mouse events work.
 
 For a Linux debug log, stop the running service and start it in a terminal.
 

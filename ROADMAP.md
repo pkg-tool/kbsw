@@ -11,8 +11,25 @@ behaviour. See [the user guide](README.md), [design notes](DESIGN.md) and
 - [ ] **Confirm real typing on Apple Silicon and Intel.** Follow the
   [Mac checklist](TESTING.md#on-a-physical-mac). This covers permission
   prompts, physical keys, focus changes and editing in other applications.
-  The native AppKit tests exercise an in-process editor.
-- **Three or more layouts on GNOME Wayland require the extension.** The
+- [x] **Check the Mac packages on both architectures.** The native tests
+  run Quartz events through an AppKit editor. The hosted suite also checks
+  all six system layout changes among ABC, German and Russian, decodes Y
+  and Shift+Y from each active key map and verifies the original layout
+  list and active source after cleanup. Adding and removing a keyboard
+  invalidates a stale snapshot. The package tests open Settings, check
+  pause and restart actions in both menu languages and run diagnostics
+  from each compatible read-only disk image.
+- [x] **Keep the last word usable during rapid corrections.** Test repeated
+  double Shift, F12 and Pause through a full cycle and back one step.
+  Include clicks on a slow GNOME menu, a delayed source switch, shortcut
+  conflicts, multiple Caps Lock taps and a change of editor field.
+- [x] **Skip input received before the service is ready.** A startup or a
+  settings reload can span a change of field. Keep key releases in sync
+  and check that a fresh shortcut cannot rewrite buffered text in a new field.
+- [x] **Explain changes to the keyboard list.** Release shortcuts, show a
+  restart action and keep a paused session paused until the user resumes it.
+- **GNOME Wayland requires the extension for three or more sources and
+  for older versions of Shell.** The
   [experiment](#1b-experiment-on-gnome-wayland-without-the-extension)
   found cases where IBus reported a layout before the compositor applied
   it. Recheck the four-layout indicator when GNOME changes.
@@ -62,9 +79,9 @@ separate from direct switching.
 | Desktop | Current path | Evidence and limits |
 | --- | --- | --- |
 | GNOME Wayland with the extension | Activate an XKB source by full ID | GTK and Chromium exercise all 6 directed transitions among three keyboards and all 12 among four on GNOME 46 and 50.1. The GNOME 50.1 indicator can still log errors with four sources. |
-| GNOME Wayland without the extension | One system shortcut and an IBus readback | Exactly two usable XKB sources are required. A third entry, even an unsupported input method, prevents daemon startup. |
+| GNOME Wayland without the extension | One system shortcut and an IBus readback | Requires exactly two usable XKB sources and a version of Shell that reports the active XKB layout. A third entry, even an unsupported input method, prevents startup. |
 | Native X11 | Select an XKB group directly | Three-layout cycling and all twelve directed transitions across four groups passed in GTK. [XKB supports up to four groups](https://www.x.org/releases/current/doc/libX11/XKB/xkblib.html). |
-| macOS | Select an enabled keyboard layout by [input source ID](https://developer.apple.com/documentation/appkit/nstextinputcontext/keyboardinputsources) | Simulated events cover three keyboards. The native package check reads real TIS layouts. Verify physical typing separately. |
+| macOS | Select an enabled keyboard layout by [input source ID](https://developer.apple.com/documentation/appkit/nstextinputcontext/keyboardinputsources) | The native tests exercise all six directions on three real TIS layouts and confirm each ID. Verify physical typing separately. |
 
 GNOME 50.1 can restore a different keyboard when IBus first becomes ready.
 The extension defers edits during startup, for up to ten seconds if IBus
@@ -107,9 +124,11 @@ applied. Xwayland could retain the last X11 window's layout. A test with
 deliberately mismatched per-window state confirmed that both indicators
 could agree on US while native apps typed German.
 
-These signals cannot establish the active keyboard before a destructive
-edit. The switcher leaves the user's shortcuts alone and offers to enable
-the extension from Settings.
+On GNOME 46 with just two sources, Chromium typed `ghbdtn` and `привет`
+from the same keys while IBus reported US in both cases. The running Shell
+must support XKB reporting for the fallback to start. Settings offers to
+enable the extension where needed and preserves existing shortcuts. Tests
+also cover repeat installation and disabling after a change of sources.
 
 ## 2. Choose which layouts participate in correction
 
@@ -242,15 +261,17 @@ Reordering rules or layouts must preserve the outcome.
   by default. Reject conflicts with correction and undo. Convert uppercase
   text to lowercase and other text with cased letters to uppercase.
 
-- Offer an unused F12 or Pause (F15 where available on Mac). Extend
-  shortcut handling on X11, GNOME Shell and macOS to reserve the case key
-  independently. Leave its Shift combination free. If no key is available,
-  keep the shortcut off and expose the command through the CLI.
+- Offer an unused F12 or Pause (F15 where available on Mac). Reserve
+  the case key independently and leave its Shift combination free. On
+  Mac also offer a double tap of right Option for keyboards without
+  available function keys. Keep the CLI command available without a binding.
 - Reuse the explicit selection gesture, one editable line, 256 Unicode
   scalars, second range check and replacement with zero Backspaces. Never
   fall back to the previous word. Leave the layout and clipboard untouched.
 - Check that the active layout can type both the result and the original for
   undo. Skip an unsafe conversion, including an expansion beyond the limit.
+  For X11 and Xwayland, check the timing of both directions before changing
+  anything. Keep the selection active if a shorter phrase is needed.
   Count the replacement's Unicode scalars for undo. Require a fresh
   selection before the next case change. Defer title case.
 

@@ -56,7 +56,10 @@ indices last one session. Restart after changing the desktop source list.
 
 For a pointer gesture, Shift with navigation or Select All, the service
 records timing and focus. Tab and Ctrl+D clear this state because they can
-change the field or add cursors. Only a word or case command requests text.
+change the field or add cursors. A focus notification during a click clears
+all text history. Between eligible fields, the button press time survives
+until release so the new field can confirm a fresh selection. Only a word
+or case command requests text.
 A missing or invalid range ends the request without editing a previous word.
 
 Selections must fit on one line within 256 Unicode characters. Layout
@@ -69,10 +72,25 @@ the original case.
 
 ## Applying an edit
 
-Shortcuts wait for key release. During rapid typing an automatic edit waits
-another 48–100 ms. Consecutive words can share an edit when the target and
-recorded keys agree. Several queued cycle gestures can also share one rewrite.
-Undo restores the preceding step and ends the cycle.
+The service drops text and gestures queued before startup or a successful
+configuration reload finished. It also rejects events over 750 ms old.
+This keeps a fresh shortcut from replaying letters typed in another window
+while dictionaries were loading. Discarded events still update held keys.
+After losing part of a word the service waits for a new word boundary.
+
+Shortcuts wait for key release. The service uses the shorter of the gap
+before Space and the estimated gap after it. A short Space after a held
+letter can otherwise look like a pause. Direct switching waits 130 ms
+when this gap is under 40 ms and starts immediately otherwise. Switching
+with a system shortcut and IBus, or committing non-ASCII text through an
+asynchronous X11 client, waits 180 ms for gaps under 180 ms and 100 ms
+otherwise. These delays apply only to automatic edits.
+Consecutive words can share an edit when the target and
+recorded keys agree. Cycling waits for a 40 ms gap after key release so
+rapid presses can share one rewrite. If another press arrives during a
+layout switch, before typing starts, a repeated shortcut can continue from
+the original keyboard. A selection is checked again. Navigation or typing
+cancels the queued action. Undo restores the preceding step and ends the cycle.
 
 Before erasing text, the service verifies the target key map, desktop sources,
 focus, restrictions, held keys and input counter. It waits for confirmation
@@ -81,10 +99,37 @@ and text on a second read, then types over the highlight with zero Backspaces.
 Identical text can require just a layout switch. Cycling also collapses a
 highlight so later steps have a known caret.
 
-Linux uses uinput and macOS uses Quartz. Both check for fresh input between
-batches of complete keystrokes. An interruption stops further output and
-discards undo. The editor keeps any text already sent. An application can
-silently move the caret or intercept events after the checks.
+When a keyboard snapshot changes, the service clears edit history and
+per-app layout memory, releases reserved shortcuts and reports
+`hint=layouts-changed`. A temporary failure to query the desktop alone
+does not request a restart. macOS, X11 and the GNOME Shell snapshot can
+confirm when the original list and maps match again. With a dconf or
+keyfile change alone, the service requires a restart.
+
+Linux uses uinput and macOS uses Quartz. Up to 60 Linux input events can
+share a write, including Backspaces. Larger writes use batches of up to
+24 events. A separate erase pass longer than 15 characters sends four
+Backspaces per batch with a 3 ms pause between batches.
+
+On X11 and Xwayland, GTK can deliver Unicode text before a previous
+Backspace or space. Before each transition from a direct key to a
+non-ASCII character, kbd53 allows 50 ms for pending events and checks
+the field and layout between words. The GNOME extension identifies the
+active window type. An older extension gets the same delay until sign-in.
+With IBus alone, X focus on Mutter's own window identifies a native
+Wayland client for timing purposes only.
+
+Before switching, the service estimates the scheduled pauses for the
+edit and its undo, including a separate erase pass. It allows for
+cycling back at the caret even if the first edit replaces a selection.
+If either estimate exceeds 750 ms, the service keeps the highlight and
+suggests selecting less text. This bounds scheduled delays. An X server
+or compositor reply cannot confirm when a busy editor applied a key.
+
+Both platforms check for fresh input between batches of complete
+keystrokes. Once writing starts, an interruption stops
+further output and discards undo. The editor keeps any text already sent.
+An application can silently move the caret or intercept events after the checks.
 
 ## Desktop integration
 
@@ -99,8 +144,21 @@ silently move the caret or intercept events after the checks.
   While IBus starts, Shell can replace the active keyboard. The extension
   defers edits until IBus is ready, for up to ten seconds if it is installed.
   Subsequent changes to the set of sources invalidate pending edits.
+  IBus focus loss and changes to Clutter's private input flags invalidate
+  the old field even when the window stays the same. The kbd53 menu can
+  temporarily take focus. Slow clicks are matched to the time of a captured
+  panel event. Background focus checks allow up to 400 ms for menu opening.
+  The context checks before editing retain the 150 ms deadline.
 - GNOME Wayland without the extension requires exactly two XKB sources.
-  It uses a system shortcut with IBus readback. An IBus context can span
+  kbd53 checks the running Shell version over D-Bus. Earlier Shell releases
+  [kept IBus on the US engine](https://github.com/GNOME/gnome-shell/blob/46.0/js/ui/status/keyboard.js)
+  across XKB layout changes. The fallback needs the XKB reporting in
+  [48.8](https://github.com/GNOME/gnome-shell/blob/48.8/js/ui/status/keyboard.js),
+  [49.3](https://github.com/GNOME/gnome-shell/blob/49.3/js/ui/status/keyboard.js)
+  or a later release on either branch, or 50 and above.
+  It uses a system shortcut with IBus readback. A transient match can
+  precede the keymap change in the editor. The service rechecks the
+  target across a 17 ms interval. An IBus context can span
   several fields. A ContentType notification from the IBus owner advances
   the focus token even if the context ID stays the same. The notification
   can invalidate stale edits but cannot prove which field has focus.
@@ -123,6 +181,7 @@ silently move the caret or intercept events after the checks.
   Accessibility observer follows the active app's focused window and field.
   Focus events invalidate pending edits even when the keyboard stays idle.
   Each batch of synthetic input checks the focus generation and user input.
+  The Backspace key carries the deletion character AppKit expects.
 
 Optional layout memory keeps up to 64 app and source ID pairs in RAM.
 It requires GNOME Wayland, the updated extension, only XKB sources and
@@ -136,6 +195,19 @@ to GNOME. macOS manages source changes between documents itself.
 Linux runs `kbd53d` separately. On macOS the service runs inside `kbd53.app`
 so permissions belong to the app. The settings window uses eframe and egui.
 GNOME Shell, AppIndicator and NSStatusItem provide desktop controls.
+The word key and its Shift combination are reserved together. The case
+key needs only its unmodified binding. GNOME Shell and X11 report which
+bindings succeeded. IBus alone cannot reserve them. The macOS event tap
+leaves enabled system shortcuts alone when the system list is available.
+It cannot enumerate bindings in other apps. A conflict with one command
+leaves the other available.
+
+Double Shift for correction and undo and the optional double right Option
+for case on macOS share a tap detector. It keeps one pending tap and treats
+another key, a pointer event or a context reset as an interruption. Each
+press and the gap between taps may last up to 330 ms. Modifier events pass
+through to the OS, so the user must choose an unused gesture.
+
 The CLI uses a mode 0600 Unix socket in `XDG_RUNTIME_DIR` on Linux. macOS
 and the Linux fallback use a private directory under `/tmp`.
 

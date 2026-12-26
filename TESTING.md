@@ -13,13 +13,14 @@ Ubuntu 24.04 checks formatting, runs Clippy, workspace tests and publication tes
 then builds and checks the Debian package, portable archive and source bundle.
 The publication build, ordinary branches and pull requests run on Intel.
 Pushing an `arm64/*` branch selects an Apple Silicon runner for the same
-suite. It cannot publish a release. Each Mac runs native tests and builds both Apple Silicon and Universal
-packages with Xcode. The job mounts both disk images read-only, checks the
+suite. It cannot publish a release. Each Mac runs native tests and builds
+Apple Silicon and Universal packages with Xcode. The job mounts both
+disk images read-only, checks the
 signatures and compares the apps with the ZIPs. On a compatible CPU it runs
 both executables, checks the system keyboard list and diagnostics in a
 temporary profile, and opens the native settings window. Permission prompts
-and physical keyboard input still need a desktop test. The desktop suites and mutation tests
-run separately from this workflow.
+and physical keyboard input still need a desktop test. The desktop suites
+and mutation tests run separately from this workflow.
 
 After both jobs pass on the current tip of `master` in `pkg-tool/kbsw`, GitHub
 Actions publishes the stable version from `[workspace.package]` in `Cargo.toml`.
@@ -113,13 +114,23 @@ calls and drawing the GUI.
 | Scope | Total | Caught | Missed | Failed to compile | Timed out |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Full core | 351 | 316 | 0 | 35 | 0 |
-| Configuration and saving | 159 | 156 | 0 | 3 | 0 |
+| Configuration and saving | 163 | 160 | 0 | 3 | 0 |
 | Layout diagnostics and dictionary coverage | 32 | 29 | 0 | 3 | 0 |
-| Exception offers, preview, app policies and layout memory | 253 | 247 | 0 | 6 | 0 |
-| Edit checks, selection, case, Shift, layout changes and history | 99 | 96 | 0 | 3 | 0 |
+| Exception offers, preview, app policies and layout memory | 256 | 250 | 0 | 6 | 0 |
+| Edit checks, delivery, selection, case, modifier taps, layout changes and history | 158 | 155 | 0 | 3 | 0 |
+| Queued shortcuts, automatic timing and deadlines | 37 | 36 | 0 | 1 | 0 |
+| Physical key press and release handling | 54 | 53 | 0 | 1 | 0 |
+| Keystrokes buffered during startup and reload | 20 | 20 | 0 | 0 | 0 |
+| Shortcut status and layout confirmation | 36 | 35 | 0 | 1 | 0 |
 | Language and system locale | 22 | 22 | 0 | 0 | 0 |
-| Settings shortcuts, hints and restrictions | 24 | 23 | 0 | 1 | 0 |
-| Mac physical keys and shortcut handling | 99 | 88 | 7 | 4 | 0 |
+| Settings shortcuts, hints and restrictions | 71 | 67 | 0 | 4 | 0 |
+| Settings drafts, input test and app guidance | 53 | 51 | 1 | 1 | 0 |
+| Linux startup hints and input group checks | 6 | 3 | 2 | 1 | 0 |
+| IBus field notifications and tokens | 24 | 23 | 1 | 0 | 0 |
+| GNOME shortcut reservations and focus without app IDs | 8 | 8 | 0 | 0 | 0 |
+| GNOME version checks, setup and X11 client handling | 15 | 15 | 0 | 0 | 0 |
+| Linux replacement batches | 17 | 16 | 0 | 1 | 0 |
+| Mac physical keys and shortcut handling | 109 | 98 | 7 | 4 | 0 |
 | Mac layout lookup and setup guidance | 9 | 8 | 0 | 1 | 0 |
 
 Reviewing the survivors exposed real failures. A truncated word in a long
@@ -130,28 +141,74 @@ words. Configuration tests also caught silent fallback to defaults on an
 unreadable file. Additional tests exercise held keys, delayed focus signals
 and a double Shift measured from the first release.
 
-The seven remaining Mac substitutions change bitwise OR to XOR. The
-operands use distinct modifier bits or separate halves of a 32-bit value.
-Both operations give identical results for these masks. A new Caps Lock
-chord test caught all three substitutions of AND for OR. This checks the
-shared Rust translation of Quartz events. It cannot verify delivery by macOS.
+The startup tests deliver keys from before service initialization, during
+a reload and across a 750 ms queue delay. One surviving change would have
+blocked the first complete word after an old modifier press. The test now
+checks the next correction as well as the release of that modifier.
+
+Seven Mac keyboard mutations and one IBus token mutation change bitwise OR
+to XOR. The operands occupy disjoint bits so both operations give identical
+results. A new Caps Lock chord test caught all three substitutions of AND
+for OR. Another survivor disables a macOS-only Settings hint on Linux.
+The native Mac suite checks that hint. Two mutations replace the return
+value of the startup hint that probes real input devices. The Linux unit
+tests cover the underlying decisions with simulated errors. The device
+probe itself remains a gap in mutation coverage.
 
 ```sh
 ./scripts/test-mutants.sh -p kbd53-config
 ./scripts/test-mutants.sh -p kbd53-i18n
-./scripts/test-mutants.sh -p kbd53-ui -f bin/kbd53-ui/src/control.rs \
-  -F 'Status::parse|Status::layout'
-./scripts/test-mutants.sh -p kbd53-macos -f crates/kbd53-macos/src/desktop.rs \
+./scripts/test-mutants.sh -p kbd53-ui \
+  -f bin/kbd53-ui/src/control.rs \
+  -F 'case_keys|case_shortcut_hint|parse_key|Status::parse|Status::layout|Status::allows_fixes|Status::mode_title'
+./scripts/test-mutants.sh -p kbd53-ui \
+  -f bin/kbd53-ui/src/editor.rs \
+  -f bin/kbd53-ui/src/view/options/rules.rs \
+  -f bin/kbd53-ui/src/view/options/apps.rs \
+  -f bin/kbd53-ui/src/view/sample.rs \
+  -F '(Editor::dirty|Editor::confirm_close|Editor::has_rule_draft|Editor::changed|Editor::save|Editor::pick|Editor::invalidate|memory_note|hint)'
+./scripts/test-mutants.sh -p kbd53-macos \
+  -f crates/kbd53-macos/src/desktop.rs \
   -F '(SourceInfo::new|source_at|setup_hint)'
-./scripts/test-mutants.sh -p kbd53-app -f crates/kbd53-app/src/sources.rs
+./scripts/test-mutants.sh -p kbd53-app \
+  -f crates/kbd53-app/src/sources.rs
 ./scripts/test-mutants.sh -p kbd53-app \
   -f crates/kbd53-app/src/pipeline/suggestions.rs \
   -f crates/kbd53-app/src/sources/preview.rs \
   -f crates/kbd53-app/src/pipeline/apps.rs \
   -f crates/kbd53-app/src/pipeline/memory.rs
 ./scripts/test-mutants.sh -p kbd53-app \
-  -f crates/kbd53-app/src/pipeline.rs -f crates/kbd53-app/src/pipeline/edit.rs \
-  -F '(change_case|guarded_edit|plan_switch|manual_enabled|observe_layout|observe_toggle|manual_layouts|selected|selection_target|track_shift|OrchState::remember|OrchState::keep_last_word|sync_layout_context)'
+  -f crates/kbd53-app/src/pipeline.rs \
+  -f crates/kbd53-app/src/pipeline/edit.rs \
+  -F '(change_case|guarded_edit|deliver_text|unicode_starts|fits_delivery|write_change|LastWord::advance|apply_word_from|check_caret|plan_switch|manual_enabled|observe_layout|observe_toggle|manual_layouts|selected|selection_target|track_modifier_tap|case_modifier|OrchState::remember|OrchState::keep_last_word|sync_layout_context)'
+./scripts/test-mutants.sh -p kbd53-app \
+  -f crates/kbd53-app/src/pipeline.rs \
+  -f crates/kbd53-app/src/pipeline/edit.rs \
+  -F '(::queue_shortcut|::finish_pending|Pending::expired|auto_delay|schedule_after_release|AutoEdit::needs_unicode)'
+./scripts/test-mutants.sh -p kbd53-app \
+  -f crates/kbd53-app/src/pipeline.rs -F '::on_key'
+./scripts/test-mutants.sh -p kbd53-app \
+  -f crates/kbd53-app/src/pipeline.rs \
+  -F '(::receive_key|::discard_queued_key)'
+./scripts/test-mutants.sh -p kbd53-app \
+  -f crates/kbd53-app/src/pipeline.rs \
+  -f crates/kbd53-app/src/pipeline/edit.rs \
+  -F '(::set_layouts_changed|::check_layouts|::unavailable_shortcuts|::shortcut_keys|::status_hint|::refresh_context|confirm_layout|confirm_toggle_burst)'
+./scripts/test-mutants.sh -p kbd53-app \
+  -f crates/kbd53-app/src/setup.rs \
+  -F '(failure_hint|::failure_hint|input_group)'
+./scripts/test-mutants.sh -p kbd53-linux \
+  -f crates/kbd53-linux/src/layout/gnome/field.rs \
+  -F '(Field::changed|Field::token|\bid\b|fallback)'
+./scripts/test-mutants.sh -p kbd53-linux \
+  -f crates/kbd53-linux/src/layout/gnome.rs \
+  -F '(shell_bindings|anonymous_focus)'
+./scripts/test-mutants.sh -p kbd53-linux \
+  -f crates/kbd53-linux/src/layout/gnome.rs \
+  -F '(mirrors_xkb|SourceInfo::needs_extension|client_delay)'
+./scripts/test-mutants.sh -p kbd53-linux \
+  -f crates/kbd53-linux/src/uinput.rs \
+  -F '(send|pacing|erase_delay|replacement_events)'
 ```
 
 ### Historical results
@@ -233,9 +290,12 @@ the same `MACOS_ARCH=arm64` or `MACOS_ARCH=x86_64` used for the build.
   `--version` on a compatible CPU. [Native checks](scripts/test-macos-doctor.py)
   run the packaged CLI against a private socket and exercise TIS, malformed
   preferences and redaction. The `--check-ui` run creates the AppKit window
-  and status menu and draws the main page, Layouts, Rules and Apps without
-  starting the service or requesting keyboard access. The same checks run
-  from a compatible read-only DMG. They require a graphical login session.
+  and status menu and draws the main page, Layouts, Rules, Apps and the case
+  shortcut dialog in both languages without starting the service or
+  requesting keyboard access. It checks Pause and Resume, the restart
+  action with and without permissions and the layout-change notice in
+  each language. Restart goes to a private test channel. The same checks
+  run from a compatible read-only DMG. They require a graphical login session.
 - `cargo test --locked -p kbd53-macos` covers physical key maps, modifiers and
   login restrictions. A [simulated Quartz desktop](crates/kbd53-macos/src/scenario.rs)
   runs the service through IME startup, three layouts with gaps in their IDs,
@@ -251,11 +311,26 @@ KBD53_REQUIRE_QUARTZ=1 cargo test --locked --workspace --exclude kbd53-linux \
 ```
 
 The native test harness runs on the main thread. It loads the ABC, German
-and Russian system keymaps without changing the enabled layouts. It sends
-Quartz events to an offscreen AppKit text view and checks the resulting
-text and caret, including multi-character case changes and undo. These
-tests exercise AppKit locally without posting to another application.
+and Russian system keymaps without changing the enabled layouts. It checks
+system shortcut filtering for F12, F15 and their Shift combinations.
+Quartz events are sent to an offscreen AppKit text view. All six layout
+directions, a highlighted word, an emoji before the caret, multi-character
+case changes and undo are checked against the exact text and caret.
+These tests exercise AppKit locally without posting to another application.
 
+The [build workflow](.github/workflows/release.yml) opts into one additional
+test on disposable GitHub-hosted Macs. With `KBD53_CI_LAYOUTS=1` the harness
+temporarily enables any missing ABC, German and Russian keyboards. The app's
+TIS selection code switches between each pair in both directions. Each
+step checks the active source ID, index and key maps. Immediately after
+the switch, the test reads the effective keyboard layout again. It uses
+`UCKeyTranslate` on Y and Shift+Y and expects `yY`, `zZ` and `нН` in the
+respective layouts. This does not require a physical key. Cleanup restores the
+original source, disables only the keyboards the test added and checks the
+enabled IDs. If a keyboard was added, both the addition and its removal
+must invalidate the old snapshot. A switch using it must leave the active
+source untouched. This mode refuses to run on a local login or a self-hosted
+runner.
 
 To compile the tests on Linux without executing Mach-O files, run this in Bash.
 
@@ -287,8 +362,9 @@ Intel when available. Record each result separately from CI and simulation.
 2. Start with ABC and Russian. With automatic correction on, type `ghbdtn` and
    Space in the test field. Expect `привет` followed by a space and Russian
    active. In TextEdit, type `руддщ` and Space. Expect `hello`, one space and ABC.
-3. Add German to obtain ABC, German and Russian. Restart the service after
-   changing the source list. Read the actual order and indices with
+3. Add German to obtain ABC, German and Russian. Check that the menu bar
+   reports **Keyboard layouts changed** and no longer advertises shortcuts.
+   Try **Restart service** after resuming. Read the actual order and indices with
    `/Applications/kbd53.app/Contents/MacOS/kbd53 layouts`. Try every ordered
    pair of different sources, six switches in all, using `switch INDEX` with
    the same executable. Check the first physical Y key in the destination
@@ -300,17 +376,22 @@ Intel when available. Record each result separately from CI and simulation.
    two spaces. For ABC → German → Russian order, double-tap left Shift three
    times to get `Z`, `Н` and `Y`. Both spaces must survive each step. Double-tap
    right Shift to return to `Н` and Russian. Repeat with F12 and Shift+F12,
-   then F15 and Shift+F15 if available. Some keyboards require Fn.
+   then F15 and Shift+F15 if available. Some keyboards require Fn. Try two
+   rapid commands from ABC. Expect Russian `Н` and Undo to German `Z`.
+   Check for a warning if the word key or its Shift combination is in the
+   enabled macOS system shortcut list. Leave that key to the system.
 5. Limit manual correction to ABC and Russian. German should remain selectable
    in macOS. In `hello ghbdtn hello` select only `ghbdtn` and correct it.
    Expect `hello привет hello`. Undo, then repeat with a drag and with Shift
    and the arrow keys. Check both neighbors and the clipboard each time.
-6. Assign F12 to word correction and F15 to case. If F15 is unavailable, use
-   double Shift for words and F12 for case. With Russian active, select
+6. Try F12 for word correction and F15 for case if both are free. Also try
+   double Shift for words and double right Option for case if the latter
+   gesture is free. Check Dictation settings first. With Russian active, select
    `Привет ё` and press the case key. Expect `ПРИВЕТ Ё` with Russian still
    active. Use the **word undo** shortcut to recover the exact mixed case.
    Select `HELLO!` under ABC and expect `hello!`. Deselect and press the case
-   key again. The previous word must stay unchanged.
+   key again. The previous word must stay unchanged. A single Option tap,
+   double left Option, or Option with a letter must never trigger the command.
 7. Enable automatic correction globally. Choose three apps with editable
    fields. Leave one on Global, use the app picker to set a second to Manual
    only and a third to Off. Verify each bundle ID before saving. In Global,
@@ -363,10 +444,13 @@ under `tests/desktop`.
 - All suites need Linux user namespaces, Bubblewrap, GCC, D-Bus, the package
   dependencies, XKB utilities, `at-spi2-core` and Python 3 with dbus and
   PyGObject.
-- Wayland uses GNOME Shell 46 or 50 with a virtual monitor, GJS, GTK 4 and
-  Chromium. Set `KBD_TEST_BROWSER` to the directory containing `chrome` or
+- Wayland uses GNOME Shell 46 or 50 with a virtual monitor, GJS, GTK 4,
+  Chromium, `dconf-service` and `dconf-gsettings-backend`. Set
+  `KBD_TEST_BROWSER` to the directory containing `chrome` or
   `chromium` if it differs from `/usr/lib/chromium`. The IBus suite also needs
-  `ibus`, `ibus-daemon` and Xwayland. Install Xwayland for `wayland-x11` too.
+  `ibus`, `ibus-daemon` and Xwayland. For `wayland-x11` install Xwayland
+  and the GTK IBus modules, including `ibus-gtk3`, to exercise asynchronous
+  delivery to Chromium.
 - Native X11 needs Xvfb, xauth, xdpyinfo, setxkbmap, libXtst, GTK 3 and
   Ayatana AppIndicator with Python bindings. Set `KBD_TEST_XVFB` to override
   the Xvfb executable path.
@@ -394,15 +478,19 @@ for the extension. Set `KBD_TEST_PACKAGE` to either package for any suite.
 
 | Suite | What to check |
 | --- | --- |
-| `wayland` | Native Chromium with the extension and no X server. Check rapid typing, overlapping keys, Caps Lock, double Shift, Tab, Shift+Tab, Enter and cycling through the GNOME menu. Check the input test, a protected GTK field, a restart after adding a layout, autostart migration and disabling the extension. |
-| `wayland-ibus` | Two XKB sources in native Chromium with IBus and Xwayland, extension disabled. Check GTK 4 selections in both directions, a change of input purpose without a keystroke, the third-source diagnostic and extension setup. |
-| `wayland-x11` | Chromium through Xwayland with the extension enabled. Check selection and undo on this path. |
+| `wayland` | Native Chromium with the extension and no X server. Check rapid typing, overlapping keys, Caps Lock, double Shift, Tab, Shift+Tab, Enter, silent field changes where reported, and a 200 ms delay opening the GNOME menu. Check the input test, a protected GTK field, a restart after adding a layout, autostart migration and disabling the extension. |
+| `wayland-ibus` | With the extension disabled and two XKB sources, check Chromium on native Wayland and Xwayland, GTK 4 selections, input purpose and a third-source warning. On older Shell versions check the explicit startup refusal and unmodified input in both layouts. On both paths test enabling and disabling the extension with a separate keyfile, including preservation of sources and shortcuts. |
+| `wayland-x11` | Chromium through Xwayland with the extension enabled. Check a selected word and phrase, cycling, case, undo, spaces and 14 typing rhythms. Verify that a slow edit keeps the highlight and the keyboard unchanged. |
 | `wayland-three` | All six switches among `us`, `de` and `ru+mac`. The physical Y key gives `y`, `z` or `н`. Check identical text on a German step, undo, manual subsets, missing IDs and ambiguous selections. |
 | `wayland-four` | All twelve switches among `us`, `de`, `ru` and `ru+mac`. Y followed by Shift+7 gives `y&`, `z/`, `н?` or `н.`. Check that ambiguous `ghbdtn&` survives until a specific Russian variant is allowed. |
 | `wayland-settings` | Choose two of three sources, protect a word, close and recover a draft, assign a separate case key and undo two automatic corrections. Verify that only accepting the suggestion saves it. Check the app picker, Manual only, Off and release of F12 before the first letter. |
 | `wayland-memory` | Learn different layouts in Chromium and GTK. Check the first key after focus, immediate typing, a held key, explicit switches, pause and handover to GNOME. Restoration must inject zero keys and carry no word or undo history. |
 | `x11` | Native XKB in Xvfb with GTK 3. Check focus across three windows, session lock, app modes, StatusNotifierWatcher menu commands, Pause, F12, case binding conflicts, three-group cycling and all twelve switches across `us,de,ru,fr`. |
 
+The three-source suite also checks rapid repeats of double left Shift, F12
+and Pause. Each should take a US `Y` directly to a Russian `Н`. Undo must
+restore the intermediate German `Z`. The two-source suite checks a full
+turn followed by undo even when the displayed text appears unchanged.
 The three- and four-source suites check GTK near startup and Chromium once
 the session settles. Compare the typed characters and active layout after
 every step, even when two layouts produce the same text. In an earlier GNOME
@@ -432,6 +520,23 @@ X11 keeps CLIPBOARD intact, rejects stale PRIMARY and masked or oversized
 selections, and checks the AT-SPI timeout with an unresponsive read-only GTK
 process. Other cases change focus without typing, wait beyond the phrase
 timeout or switch documents in one text view.
+
+For Xwayland, compare the final text in the editor even when the reported
+layout and event counts are correct. Older GTK and IBus versions can process
+a direct key after a later Unicode commit. In Chromium on Ubuntu 24.04 this
+could move a space or leave part of the old word after undo. Test a long
+selection with many short words and the reverse direction. Both must fit
+the delay budget. For a refused edit, verify zero injected keys and confirm
+that typing one letter still replaces the entire selection. Check a single
+long word separately. Busy editors can still queue events past the delay.
+
+For the 9.4.0 timing check on Ubuntu 24.04, repeat `ghbdtn vbh ` six times,
+select the line and correct it. Change case, undo case, convert to English
+and undo that conversion. Nine rounds passed all 45 comparisons with a
+separate input relay. Repeating the pair eleven times must leave the
+selection untouched. In a native Wayland window on GNOME 50.1 without the
+extension, a short correction still sends deletion and replacement in one
+write even when Xwayland is running.
 
 Each run has its own home, D-Bus, display, input devices and session lock state.
 [The device adapter](tests/desktop/devices.c) handles evdev and uinput requests
