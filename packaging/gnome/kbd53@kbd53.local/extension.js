@@ -23,6 +23,7 @@ const HINTS = {
         ['restricted', 'Здесь исправления недоступны. Перейдите в обычное поле ввода'],
         ['layouts-changed', 'Раскладки изменились. Перезапустите службу в настройках'],
         ['case-layout', 'Выберите раскладку выделенного текста'],
+        ['shorter-selection', 'Для надёжной замены в X11 выделите меньше текста'],
         ['app-off', 'В этом приложении исправления отключены'],
         ['app-manual', 'В этом приложении доступно только ручное исправление'],
         ['unknown-off', 'Приложение не определено. Исправления отключены'],
@@ -36,6 +37,7 @@ const HINTS = {
         ['restricted', 'Fixes unavailable here. Focus a regular text field'],
         ['layouts-changed', 'Layouts changed. Restart the service in Settings'],
         ['case-layout', 'Choose the layout for the selected text'],
+        ['shorter-selection', 'Select less text to replace it safely on X11'],
         ['app-off', 'Fixes are disabled in this app'],
         ['app-manual', 'Only manual fixes are allowed in this app'],
         ['unknown-off', 'App not identified. Fixes are disabled'],
@@ -96,6 +98,9 @@ const iface = `<node>
       <arg type="s" direction="in" name="expected"/>
       <arg type="s" direction="in" name="target"/>
       <arg type="b" direction="out" name="accepted"/>
+    </method>
+    <method name="ClientIsX11">
+      <arg type="b" direction="out" name="x11"/>
     </method>
     <method name="Selection">
       <arg type="t" direction="in" name="window"/>
@@ -716,6 +721,10 @@ export default class Kbd53 extends Extension {
         return [ready ? source.id : '', window ? this._focusToken : 0, app, allowed];
     }
 
+    ClientIsX11() {
+        return global.display.focus_window?.get_client_type() === Meta.WindowClientType.X11;
+    }
+
     SelectionAsync([expectedWindow, startUs, endUs, pointer], invocation) {
         const reject = () => invocation.return_dbus_error(
             'org.gnome.Shell.Extensions.Kbd53.Unavailable', 'Selection unavailable');
@@ -729,7 +738,7 @@ export default class Kbd53 extends Extension {
         const backend = global.stage.context?.get_backend() ?? Clutter.get_default_backend();
         if (backend.get_default_seat().get_keymap().get_caps_lock_state())
             return reject();
-        if (global.display.focus_window.get_client_type() === Meta.WindowClientType.X11)
+        if (this.ClientIsX11())
             return reply(0, '', true);
         const input = Main.inputMethod;
         if (!input.currentFocus)

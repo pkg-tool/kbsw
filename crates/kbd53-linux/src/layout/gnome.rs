@@ -290,6 +290,26 @@ impl Window {
 }
 
 impl ActiveAppObserver for Window {
+    fn commit_delay(&self) -> Result<Duration, PlatformError> {
+        let Control::Shell(shell) = &self.control else {
+            let client = self.primary.as_ref().and_then(|b| b.client_focused().ok());
+            // While reconnecting, an unknown X focus does not rule out
+            // an asynchronous client on the local display.
+            let x11 = client.unwrap_or_else(|| super::x11::local_display().is_ok());
+            return Ok(if x11 {
+                super::x11::COMMIT_DELAY
+            } else {
+                Duration::ZERO
+            });
+        };
+        let result =
+            shell
+                .session
+                .with_proxy(SHELL, PATH, TIMEOUT)
+                .method_call(BRIDGE, "ClientIsX11", ());
+        client_delay(result)
+    }
+
     fn identifies_apps(&self) -> bool {
         matches!(self.control, Control::Shell(_))
     }
@@ -433,6 +453,18 @@ fn anonymous_focus(token: u64) -> Focus {
         app: None,
         token,
         restricted: token == 0,
+    }
+}
+
+fn client_delay(reply: Result<(bool,), dbus::Error>) -> Result<Duration, PlatformError> {
+    match reply {
+        Ok((true,)) => Ok(super::x11::COMMIT_DELAY),
+        Ok((false,)) => Ok(Duration::ZERO),
+        // Until the next login Shell can still run an older companion.
+        Err(e) if e.name() == Some("org.freedesktop.DBus.Error.UnknownMethod") => {
+            Ok(super::x11::COMMIT_DELAY)
+        }
+        Err(e) => Err(unavailable(e)),
     }
 }
 
@@ -880,6 +912,19 @@ mod tests {
         let field = anonymous_focus(token);
         assert!(!field.restricted && field.app.is_none());
         assert_eq!(field.token, token);
+    }
+
+    #[test]
+    fn xwayland_and_old_companions_need_time_for_pending_keys() {
+        let failure = |name| client_delay(Err(dbus::Error::new_custom(name, "test")));
+        let delay = client_delay(Ok((true,))).unwrap();
+        assert_eq!(delay, Duration::from_millis(50));
+        assert_eq!(client_delay(Ok((false,))).unwrap(), Duration::ZERO);
+        assert_eq!(
+            failure("org.freedesktop.DBus.Error.UnknownMethod").unwrap(),
+            delay
+        );
+        assert!(failure("org.freedesktop.DBus.Error.NoReply").is_err());
     }
 
     #[test]

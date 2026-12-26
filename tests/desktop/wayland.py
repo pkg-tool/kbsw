@@ -301,14 +301,14 @@ def check_gtk():
     pump(0.2)
 
 
-def browser(*, use_panel=True):
+def browser(*, use_panel=True, x11=xwayland):
     # The outer Bubblewrap namespace replaces the browser sandbox in this
     # fixture. No network, host profile or physical devices are mounted.
     chrome = "/opt/chrome/chrome" if Path("/opt/chrome/chrome").exists() else "/opt/chrome/chromium"
     app = launch("chrome", [chrome, "--user-data-dir=/tmp/test-profile", "--password-store=basic",
         "--no-first-run", "--test-type", "--disable-fre", "--disable-gpu",
         "--disable-background-networking", "--disable-component-update", "--disable-sync",
-        "--ozone-platform=x11" if xwayland else "--ozone-platform=wayland",
+        "--ozone-platform=x11" if x11 else "--ozone-platform=wayland",
         "--no-default-browser-check", "--no-sandbox",
         "--disable-dev-shm-usage", "--app=file:///test/entry.html"])
     wait(lambda: text() == "", 10)
@@ -461,7 +461,63 @@ def check_typing_speed():
     return phrase
 
 
+def check_xwayland_delivery():
+    # Older GTK IBus clients send direct Backspace and Space events
+    # separately from Unicode commits. Check the browser's final text.
+    assert ext.ClientIsX11()
+    cmd("auto", "off")
+    cmd("cycle", "on")
+    cmd("hotkey", "DoubleShift")
+    clear()
+    shift_tap(GHBDTN[0])
+    type_keys(GHBDTN[1:] + [SPACE, 47, 48, 35, SPACE])
+    wait(lambda: text() == "Ghbdtn vbh ")
+    keyboard.stroke(29, 1)
+    tap(30)
+    keyboard.stroke(29, 0)
+    pump(0.08)
+    type_keys([42, 42])
+    expect("Xwayland selected phrase", "Привет мир ", "ru+mac")
+    type_keys([42, 42])
+    expect("Xwayland phrase cycle", "Ghbdtn vbh ", "us")
+    type_keys([54, 54])
+    expect("Xwayland phrase undo", "Привет мир ", "ru+mac")
+    cmd("case-key", "f12")
+    wait(lambda: menu()["caseKey"] == "F12" and ext.Bindings()[1] == 88)
+    select_left(11)
+    tap(88)
+    expect("Xwayland case", "ПРИВЕТ МИР ", "ru+mac")
+    type_keys([54, 54])
+    expect("Xwayland case undo", "Привет мир ", "ru+mac")
+    cmd("case-key", "off")
+    wait(lambda: menu()["bindings"] == 0)
+    clear()
+    # The repeated phrase fits the character limit but cycling it
+    # would exceed the available time including deletion and spaces.
+    for key in (GHBDTN + [SPACE, 47, 48, 35, SPACE]) * 11:
+        keyboard.stroke(key, 1)
+        pump(0.004)
+        keyboard.stroke(key, 0)
+        pump(0.004)
+    original = "ghbdtn vbh " * 11
+    wait(lambda: text() == original)
+    keyboard.stroke(29, 1)
+    tap(30)
+    keyboard.stroke(29, 0)
+    pump(0.08)
+    before = keyboard.injected
+    type_keys([42, 42])
+    wait(lambda: "hint=shorter-selection" in cmd("status") and "X11" in menu()["hint"])
+    assert keyboard.injected == before and text() == original and state()["layout"] == "us"
+    tap(47)
+    expect("Xwayland keeps the full highlight after declining a long replacement", "v", "us")
+    cmd("cycle", "off")
+    cmd("auto", "on")
+    check_typing_speed()
+
+
 def check_chromium():
+    assert not ext.ClientIsX11()
     check_selection()
     type_keys(GHBDTN + [SPACE])
     expect("English to Russian", "привет ", "ru+mac")
@@ -768,7 +824,20 @@ def check_without_extension():
                 assert text() == expected and state()["layout"] == layout, (state(), cmd("status"))
                 print("PASS GNOME without extension", repr(expected), layout)
 
-            check(GHBDTN + [58, 58, 42, 42], "привет", "ru+mac")
+            # Mutter has an X focus placeholder even for this native
+            # window. A short fix must still be a single atomic write.
+            batches = []
+            def record(events):
+                if len(events) > 1:
+                    batches.append([code for code, down in events if down])
+                keys(events)
+            keyboard.keys = record
+            try:
+                check(GHBDTN + [58, 58, 42, 42], "привет", "ru+mac")
+            finally:
+                keyboard.keys = keys
+            assert [14] * 6 + GHBDTN in batches, batches
+            print("PASS native Wayland keeps a short correction in one write")
             check([58, 58, 42, 42], "ghbdtn", "us")
             check([58, 42, 42], "привет", "ru+mac")
             before = keyboard.injected
@@ -806,6 +875,22 @@ def check_without_extension():
                 check([], "привет", "ru+mac")
             finally:
                 keyboard.keys = keys
+            check_typing_speed()
+            check_selection()
+        finally:
+            chrome.terminate()
+            chrome.wait(timeout=5)
+        # Without the companion, Mutter owns X focus for a native window.
+        # Exercise the fallback with a real Xwayland client as well.
+        cmd("auto", "off")
+        cmd("hotkey", "DoubleShift")
+        cmd("cycle", "on")
+        chrome = browser(use_panel=False, x11=True)
+        try:
+            check(GHBDTN + [42, 42], "привет", "ru+mac")
+            check([42, 42], "ghbdtn", "us")
+            check([54, 54], "привет", "ru+mac")
+            cmd("auto", "on")
             check_typing_speed()
             check_selection()
         finally:
@@ -1235,6 +1320,15 @@ def check_four_layouts(layouts, samples, probe_keys):
 if ibus_only or xwayland:
     os.environ.update(DISPLAY=state()["display"], XAUTHORITY=state()["auth"])
 
+if (xwayland and Path("/etc/xdg/Xwayland-session.d/10-ibus-x11").is_file()
+        and os.access("/usr/libexec/ibus-x11", os.X_OK)
+        and not shell_mirrors_xkb()):
+    # The headless Shell 46 fixture has no login manager to run the
+    # distribution's Xwayland session hooks.
+    launch("ibus-x11", ["/usr/libexec/ibus-x11"])
+    pump(0.35)
+
+
 def check_settings():
     wait(lambda: state()["inputReady"], 12)
     config = Path(os.environ["XDG_CONFIG_HOME"]) / "kbd53/config.toml"
@@ -1650,6 +1744,7 @@ if xwayland:
         chrome = browser()
         try:
             check_selection()
+            check_xwayland_delivery()
         finally:
             chrome.terminate()
             chrome.wait(timeout=5)

@@ -22,8 +22,14 @@ pub trait InputInjector: Send {
         Ok(())
     }
 
+    /// Time spent pacing an erase-only pass before an asynchronous insert.
+    fn erase_delay(&self, _count: u32) -> Duration {
+        Duration::ZERO
+    }
+
     /// Erase the previous characters and type the replacement, in that order.
     /// A zero count types directly over a verified selection without Backspace.
+    /// Empty text with a positive count sends just the erasures.
     /// Check for new physical input before each batch of complete keystrokes.
     fn replace(
         &mut self,

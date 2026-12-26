@@ -14,13 +14,16 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::layout::primary::{read_utf8, recent};
-use crate::layout::x11::{caps_locked, local_connection, local_display, reply, unavailable};
+use crate::layout::x11::{
+    caps_locked, local_connection, local_display, reply, same_client, unavailable,
+};
 
 pub(super) struct Primary {
     display: String,
     monitor: RustConnection,
     root: Window,
     window: Window,
+    manager: Window,
     latest: Option<(Window, u32)>,
 }
 
@@ -32,6 +35,14 @@ impl Primary {
             return Err(unavailable("no local Xwayland selection bridge"));
         }
         reply(monitor.xfixes_query_version(5, 0))?;
+        // Xwayland has one screen. Its window manager and X server
+        // belong to the same compositor session.
+        let wm = reply(monitor.intern_atom(true, b"WM_S0"))?.atom;
+        let manager = if wm == x11rb::NONE {
+            x11rb::NONE
+        } else {
+            reply(monitor.get_selection_owner(wm))?.owner
+        };
         let window = monitor.generate_id().map_err(unavailable)?;
         monitor
             .create_window(
@@ -66,8 +77,19 @@ impl Primary {
             monitor,
             root,
             window,
+            manager,
             latest: None,
         })
+    }
+
+    // Mutter gives its own placeholder window X focus while the user
+    // types into a native Wayland app. Use this only to pace output,
+    // never to identify an app or authorize a correction.
+    pub(super) fn client_focused(&self) -> Result<bool, PlatformError> {
+        let focus = reply(self.monitor.get_input_focus())?.focus;
+        Ok(focus > 1
+            && focus != self.root
+            && !same_client(focus, self.manager, self.monitor.setup().resource_id_mask))
     }
 
     fn snapshot(

@@ -70,16 +70,26 @@ impl UinputInjector {
     }
 }
 
+fn pacing(events: usize, erase_only: bool) -> (usize, Duration) {
+    if events <= SINGLE_EDIT_LIMIT {
+        (SINGLE_EDIT_LIMIT, Duration::ZERO)
+    } else if erase_only {
+        // A separate erase pass precedes an asynchronous text commit.
+        // Give the editor time to process long runs of Backspace. A burst
+        // of more than a hundred can still be queued when insertion starts.
+        (16, Duration::from_millis(3))
+    } else {
+        (BATCH_SIZE, Duration::from_millis(1))
+    }
+}
+
 fn send(
     file: &mut impl Write,
     mut events: &[input_event],
     check_input: Option<&dyn Fn() -> Result<(), PlatformError>>,
 ) -> Result<(), PlatformError> {
-    let batch = if events.len() <= SINGLE_EDIT_LIMIT {
-        SINGLE_EDIT_LIMIT
-    } else {
-        BATCH_SIZE
-    };
+    let erase_only = matches!(events, [.., last, _] if last.code == KEY_BACKSPACE);
+    let (batch, gap) = pacing(events.len(), erase_only);
     while !events.is_empty() {
         let mut len = events.len().min(batch);
         if let Some(check) = check_input {
@@ -103,7 +113,7 @@ fn send(
             .map_err(|e| PlatformError::io("write(/dev/uinput)", e))?;
         events = rest;
         if !events.is_empty() {
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::sleep(gap);
         }
     }
     Ok(())
@@ -194,6 +204,14 @@ fn replacement_events(
 }
 
 impl InputInjector for UinputInjector {
+    fn erase_delay(&self, count: u32) -> Duration {
+        // A press and a release, each followed by SYN_REPORT. No sleep
+        // follows the final batch, even when it is full.
+        let events = count.saturating_mul(4);
+        let (batch, gap) = pacing(events as usize, true);
+        gap.saturating_mul(events.saturating_sub(1) / batch as u32)
+    }
+
     fn set_layout_context(&mut self, layouts: &[Layout], current: LayoutId) {
         self.map = layouts
             .iter()
@@ -319,6 +337,61 @@ mod tests {
                 events.len() * std::mem::size_of::<input_event>()
             );
         }
+    }
+
+    #[test]
+    fn a_long_erase_only_pass_yields_between_groups_of_four_backspaces() {
+        let map = LayoutMap::new();
+        for (count, batches) in [(15, 1), (16, 4), (17, 5)] {
+            let events = replacement_events(&map, count, "").unwrap();
+            let mut written = Vec::new();
+            let starts = std::cell::RefCell::new(Vec::new());
+            send(
+                &mut written,
+                &events,
+                Some(&|| {
+                    starts.borrow_mut().push(std::time::Instant::now());
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            let starts = starts.into_inner();
+            assert_eq!(starts.len(), batches);
+            assert!(starts
+                .windows(2)
+                .all(|p| p[1].duration_since(p[0]) >= Duration::from_millis(3)));
+            assert_eq!(
+                written.len(),
+                events.len() * std::mem::size_of::<input_event>()
+            );
+        }
+    }
+
+    #[test]
+    fn erase_estimate_uses_the_same_batches_as_the_writer() {
+        let injector = UinputInjector {
+            file: File::open("/dev/null").unwrap(),
+            map: None,
+        };
+        for (count, ms) in [(0, 0), (15, 0), (16, 9), (17, 12), (121, 90), (256, 189)] {
+            assert_eq!(injector.erase_delay(count), Duration::from_millis(ms));
+        }
+    }
+
+    #[test]
+    fn a_mixed_write_with_more_deletions_than_letters_keeps_normal_batching() {
+        let events = replacement_events(&LayoutMap::new(), 16, "  ").unwrap();
+        let batches = std::cell::Cell::new(0);
+        send(
+            &mut Vec::new(),
+            &events,
+            Some(&|| {
+                batches.set(batches.get() + 1);
+                Ok(())
+            }),
+        )
+        .unwrap();
+        assert_eq!(batches.get(), 3);
     }
 
     #[test]

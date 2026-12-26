@@ -10,7 +10,7 @@ use kbd53_core::rules::{
 };
 use kbd53_core::{LayoutId, ReplacementUnit, Word};
 use kbd53_platform::window::{Selection, MAX_SELECTION_CHARS};
-use kbd53_platform::PlatformError;
+use kbd53_platform::{InputInjector, PlatformError};
 
 use super::{find_layout, sync_layout_context, OrchState};
 
@@ -147,17 +147,57 @@ pub(super) enum EditRange<'a> {
     Selected(&'a Selection),
 }
 
+// On X11 a Unicode commit can overtake a direct key such as Backspace
+// or Space. Count the same transitions that delivery will actually split.
+fn unicode_starts(text: &str, mut direct: bool) -> impl Iterator<Item = usize> + '_ {
+    text.char_indices().filter_map(move |(index, ch)| {
+        let starts = direct && !ch.is_ascii();
+        direct = ch.is_ascii();
+        starts.then_some(index)
+    })
+}
+
+fn fits_delivery(text: &str, delay: Duration, erase: Duration) -> bool {
+    // Include a leading Backspace even for a selection. The same text
+    // must also fit when cycling back with the caret after the phrase.
+    let pauses = unicode_starts(text, true).count() as u32;
+    delay.saturating_mul(pauses).saturating_add(erase) <= super::EDIT_DEADLINE
+}
+
 pub(super) fn guarded_edit(
     state: &mut OrchState,
     target: LayoutId,
     range: EditRange<'_>,
     text: &str,
+    undo_text: &str,
 ) -> Result<(), PlatformError> {
     let layout = find_layout(&state.layouts, target)?;
     if text.is_empty() || matches!(range, EditRange::Previous(0)) {
         return Err(unavailable("empty correction"));
     }
     state.injector.validate_text(layout, text)?;
+    let commit_delay = if text.is_ascii() && undo_text.is_ascii() {
+        Duration::ZERO
+    } else {
+        state.window.commit_delay()?
+    };
+    if !commit_delay.is_zero() {
+        let count = match range {
+            EditRange::Previous(count) => count,
+            EditRange::Selected(selection) => selection.text.chars().count() as u32,
+        };
+        let erase = state.injector.erase_delay(count);
+        let erase_on_undo = state.injector.erase_delay(text.chars().count() as u32);
+        if !fits_delivery(text, commit_delay, erase)
+            || !fits_delivery(undo_text, commit_delay, erase_on_undo)
+        {
+            state.clear_history();
+            return Err(PlatformError::Unsupported(state.hint(
+                "shorter-selection",
+                "select less text to replace it safely on X11",
+            )));
+        }
+    }
     let original_layout = state.current_layout;
     switch(state, target)?;
     // Platform map validation can involve several desktop calls. Recheck
@@ -190,7 +230,7 @@ pub(super) fn guarded_edit(
         }
     };
     state.clear_history();
-    // A long selection can span multiple writes. If a click or another
+    // A replacement can span multiple writes. If a click or another
     // key arrives, don't send the rest to a potentially different field.
     let check_input = || {
         if state.focus_events.load(Ordering::Acquire) != focus_events {
@@ -202,8 +242,58 @@ pub(super) fn guarded_edit(
         Ok(())
     };
     check_input()?;
-    state.injector.replace(count, text, &check_input)?;
+    deliver_text(
+        state.injector.as_mut(),
+        count,
+        text,
+        commit_delay,
+        &check_input,
+        || {
+            let (field, source) = state.window.context()?;
+            if field != state.focus {
+                return Err(unavailable("focus changed between words"));
+            }
+            let same_layout = match source {
+                Some(code) => code == find_layout(&state.layouts, target)?.display_name,
+                None => state.layout_ctl.current()? == target,
+            };
+            if !same_layout {
+                return Err(unavailable("layout changed between words"));
+            }
+            Ok(())
+        },
+    )?;
     check_input()
+}
+
+// A selection starts with no Backspaces and the first write must replace
+// the highlight.
+fn deliver_text(
+    injector: &mut dyn InputInjector,
+    mut count: u32,
+    text: &str,
+    commit_delay: Duration,
+    check_input: &dyn Fn() -> Result<(), PlatformError>,
+    mut check_field: impl FnMut() -> Result<(), PlatformError>,
+) -> Result<(), PlatformError> {
+    if commit_delay.is_zero() {
+        return injector.replace(count, text, check_input);
+    }
+    let mut start = 0;
+    for index in unicode_starts(text, count > 0) {
+        injector.replace(count, &text[start..index], check_input)?;
+        std::thread::sleep(commit_delay);
+        check_input()?;
+        if index != 0 {
+            // After a busy client receives a word and its space, recheck
+            // the field and source before sending the next word.
+            check_field()?;
+            check_input()?;
+        }
+        start = index;
+        count = 0;
+    }
+    injector.replace(count, &text[start..], check_input)
 }
 
 fn restore_keyboard(state: &mut OrchState, layout: LayoutId) -> Result<(), PlatformError> {
@@ -220,6 +310,7 @@ fn write_change(
     target: LayoutId,
     original: &str,
     text: &str,
+    undo_text: &str,
 ) -> Result<bool, PlatformError> {
     if original == text {
         switch(state, target)?;
@@ -228,7 +319,7 @@ fn write_change(
     }
     let count =
         u32::try_from(original.chars().count()).map_err(|_| unavailable("edit too large"))?;
-    guarded_edit(state, target, EditRange::Previous(count), text)?;
+    guarded_edit(state, target, EditRange::Previous(count), text, undo_text)?;
     state.statistics.corrections += 1;
     Ok(true)
 }
@@ -243,7 +334,7 @@ fn replace(
     cycle: Option<LastWord>,
 ) -> Result<bool, PlatformError> {
     let layout = state.current_layout;
-    let changed = write_change(state, target, &original, text)?;
+    let changed = write_change(state, target, &original, text, &original)?;
     if changed || cycle.is_some() {
         state.undo = Some(Undo::new(layout, source, original, text));
         state.last_word = cycle;
@@ -260,6 +351,10 @@ pub(super) struct AutoEdit {
 }
 
 impl AutoEdit {
+    pub(super) fn needs_unicode(&self) -> bool {
+        !self.text.is_ascii()
+    }
+
     pub(super) fn remember_word(&mut self, spelling: Option<String>) {
         if !self.original.trim_end().contains(char::is_whitespace) {
             self.spelling = spelling;
@@ -487,17 +582,18 @@ impl LastWord {
             prior = Some((target, text));
             (target, text) = next;
         }
+        let undo_text = prior.as_ref().map_or(&self.visible, |(_, text)| text);
         let changed = if let Some(range) =
             selection.filter(|_| state.cfg.general.cycle_word || text != self.visible)
         {
             // Even identical glyphs need to collapse the selection before
             // a subsequent cycle can safely erase characters at the caret.
-            guarded_edit(state, target, EditRange::Selected(range), &text)?;
+            guarded_edit(state, target, EditRange::Selected(range), &text, undo_text)?;
             let changed = text != self.visible;
             state.statistics.corrections += u64::from(changed);
             changed
         } else {
-            match write_change(state, target, &self.visible, &text) {
+            match write_change(state, target, &self.visible, &text, undo_text) {
                 Err(PlatformError::InputQueued) => {
                     // The desktop may already have switched. The word at
                     // the caret still has its original spelling and keys.
@@ -775,7 +871,13 @@ pub(super) fn change_case(state: &mut OrchState) -> Result<String, PlatformError
             other => other?,
         }
     }
-    guarded_edit(state, id, EditRange::Selected(&selection), &text)?;
+    guarded_edit(
+        state,
+        id,
+        EditRange::Selected(&selection),
+        &text,
+        &selection.text,
+    )?;
     state.undo = Some(Undo::new(id, id, selection.text, &text));
     state.statistics.corrections += 1;
     Ok("changed case".into())
@@ -830,6 +932,7 @@ pub(super) fn undo(state: &mut OrchState) -> Result<String, PlatformError> {
             text.layout,
             EditRange::Previous(text.corrected_len),
             &text.original,
+            "",
         )?;
         restore_keyboard(state, edit.layout)?;
         if let Some((to, word)) = edit.automatic {
@@ -844,4 +947,35 @@ pub(super) fn undo(state: &mut OrchState) -> Result<String, PlatformError> {
         state.clear_history();
     }
     Ok("undone".into())
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    #[test]
+    fn only_a_direct_to_unicode_transition_needs_a_pause() {
+        let gap = Duration::from_millis(50);
+        let erase = Duration::from_millis(189);
+        assert!(fits_delivery(&"v ".repeat(128), gap, erase));
+        assert!(fits_delivery(&"ж".repeat(256), gap, erase));
+        assert!(fits_delivery(&"м ...".repeat(15), gap, Duration::ZERO));
+        assert!(!fits_delivery(&"м ...".repeat(16), gap, Duration::ZERO));
+        assert!(!fits_delivery(
+            &"привет мир ".repeat(7),
+            gap,
+            Duration::from_millis(57)
+        ));
+        assert!(fits_delivery(
+            "ж ю",
+            Duration::from_millis(370),
+            Duration::from_millis(10)
+        ));
+        assert!(!fits_delivery(
+            "ж ю",
+            Duration::from_millis(370),
+            Duration::from_millis(11)
+        ));
+        assert_eq!(unicode_starts("ж ю!", false).collect::<Vec<_>>(), [3]);
+        assert_eq!(unicode_starts("ж ю!", true).collect::<Vec<_>>(), [0, 3]);
+    }
 }

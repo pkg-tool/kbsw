@@ -1,5 +1,6 @@
 mod apps;
 mod backlog;
+mod delivery;
 mod layouts;
 #[path = "tests/memory.rs"]
 mod memory_tests;
@@ -1785,19 +1786,17 @@ fn click_navigation_and_lost_events_invalidate_a_manual_edit() {
 #[test]
 fn automatic_edits_allow_for_the_desktop_switch_and_actual_key_gap() {
     let ms = Duration::from_millis;
-    let direct = ms(0);
-    let indirect = ms(17);
-    for (gap, confirmation, expected) in [
-        (8, direct, 130),
-        (39, direct, 130),
-        (40, direct, 0),
-        (8, indirect, 180),
-        (60, indirect, 180),
-        (150, indirect, 180),
-        (179, indirect, 180),
-        (180, indirect, 100),
+    for (gap, deferred, expected) in [
+        (8, false, 130),
+        (39, false, 130),
+        (40, false, 0),
+        (8, true, 180),
+        (60, true, 180),
+        (150, true, 180),
+        (179, true, 180),
+        (180, true, 100),
     ] {
-        assert_eq!(auto_delay(ms(gap), confirmation), ms(expected));
+        assert_eq!(auto_delay(ms(gap), deferred), ms(expected));
     }
 }
 

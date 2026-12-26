@@ -1101,6 +1101,7 @@ mod tests {
                 "mode=global hint=excluded",
                 "mode=global hint=ambiguous",
                 "mode=global hint=case-layout",
+                "mode=global hint=shorter-selection",
                 "mode=global hint=word-unavailable",
                 "mode=global hint=case-unavailable",
                 "mode=global hint=case-unavailable case_key=F15",

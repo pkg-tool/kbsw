@@ -449,7 +449,7 @@ fn zero_backspaces_are_reserved_for_a_verified_selection() {
     let mut h = typing();
     for (count, text) in [(0, "привет"), (1, "")] {
         let previous = edit::EditRange::Previous(count);
-        assert!(edit::guarded_edit(&mut h.state, RU, previous, text).is_err());
+        assert!(edit::guarded_edit(&mut h.state, RU, previous, text, "").is_err());
     }
     assert!(h.calls.lock().unwrap().is_empty());
     assert!(h.switches.lock().unwrap().is_empty());

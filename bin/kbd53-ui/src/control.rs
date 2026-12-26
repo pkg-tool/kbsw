@@ -191,6 +191,10 @@ impl Status {
                     "Укажите раскладку и выделите снова",
                     "Pick a layout and select text again",
                 )),
+                Some("shorter-selection") => Some(tr(
+                    "Выделите меньше текста для X11",
+                    "Select less text on X11",
+                )),
                 Some("case-layout") => Some(tr(
                     "Выберите раскладку выделения",
                     "Choose the layout for the selected text",
@@ -894,6 +898,7 @@ mod tests {
         for (app, hint, phrase) in [
             (editor, "excluded", "Ручная правка раскладки отключена"),
             (editor, "ambiguous", "раскладку и выделите снова"),
+            (editor, "shorter-selection", "Выделите меньше текста"),
             (editor, "case-layout", "раскладку выделения"),
             (editor, "app-off", "исправления отключены"),
             (editor, "app-manual", "только ручное исправление"),

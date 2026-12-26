@@ -28,7 +28,7 @@ os.environ.pop("NO_AT_BRIDGE", None)
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkX11", "3.0")
-from gi.repository import Gdk, GdkX11, Gtk
+from gi.repository import Gdk, GdkX11, GLib, Gtk
 
 
 class Tray(dbus.service.Object):
@@ -148,12 +148,30 @@ def iterate():
         Gtk.main_iteration_do(False)
 
 
+class GtkKeyboard(Keyboard):
+    def wait_output(self, timeout):
+        # The editor answers X11 selection requests and AT-SPI calls in
+        # this thread. Service both while waiting for the virtual keyboard.
+        loop = GLib.MainLoop()
+
+        def wake(*_):
+            loop.quit()
+            return GLib.SOURCE_CONTINUE
+
+        watch = GLib.io_add_watch(self.output, GLib.PRIORITY_DEFAULT, GLib.IO_IN, wake)
+        timer = GLib.timeout_add(max(1, round(timeout * 1000)), wake)
+        try:
+            loop.run()
+        finally:
+            GLib.source_remove(timer)
+            GLib.source_remove(watch)
+        return super().wait_output(0)
+
+
 class Editors:
     def __init__(self, display):
         self.display = display
-        # This process is also the GTK client. Keep its accessibility bus
-        # responsive while the driver waits for the virtual keyboard.
-        self.keyboard = Keyboard(self.keys, iterate, interval=0.001)
+        self.keyboard = GtkKeyboard(self.keys, iterate)
         self.shortcuts = []
         Gtk.Settings.get_default().set_property("gtk-entry-select-on-focus", False)
         self.windows = [self.editor(i) for i in range(3)]

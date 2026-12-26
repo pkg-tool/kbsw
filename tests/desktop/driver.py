@@ -50,12 +50,14 @@ class Keyboard:
         os.write(self.keyboard, EVENT.pack(seconds, ns // 1000, 1, code, value)
                  + EVENT.pack(seconds, ns // 1000, 0, 0, 0))
 
+    def wait_output(self, timeout):
+        return select.select([self.output], [], [], min(self.interval, timeout))[0]
+
     def pump(self, seconds):
         until = time.monotonic() + seconds
         while time.monotonic() < until:
             self.iterate()
-            timeout = min(self.interval, max(0, until - time.monotonic()))
-            if select.select([self.output], [], [], timeout)[0]:
+            if self.wait_output(max(0, until - time.monotonic())):
                 data = os.read(self.output, 65536)
                 transitions = [(c, v) for _, _, kind, c, v in EVENT.iter_unpack(data) if kind == 1]
                 if transitions:

@@ -321,7 +321,7 @@ impl Pending {
         &mut self,
         release: Instant,
         previous: Option<Instant>,
-        confirmation: Duration,
+        deferred: bool,
     ) {
         let Action::Auto(_, cadence) = self.action else {
             return;
@@ -330,17 +330,18 @@ impl Pending {
         // the real gap before Space as well as the estimated one after it.
         let before = previous.map_or(cadence, |up| self.when.saturating_duration_since(up));
         let after = cadence.saturating_sub(release.saturating_duration_since(self.when));
-        let quiet = auto_delay(before.min(after), confirmation);
+        let quiet = auto_delay(before.min(after), deferred);
         self.ready = Some(Instant::now() + quiet);
     }
 }
 
 // Switching through a compositor shortcut costs another 30–65 ms on IBus.
+// An asynchronous input method can also need a pause after deletion.
 // Even after slow typing the next key can follow Space almost immediately.
 // Leave room for that key. For sustained typing wait for a break instead
 // of starting a switch near the expected next press.
-fn auto_delay(gap: Duration, confirmation: Duration) -> Duration {
-    if !confirmation.is_zero() {
+fn auto_delay(gap: Duration, deferred: bool) -> Duration {
+    if deferred {
         let pause = Duration::from_millis(180);
         return if gap < pause {
             pause
@@ -905,12 +906,14 @@ impl OrchState {
             let previous = self.last_release.replace(raw.timestamp);
             if self.held.is_empty() && raw.modifiers.is_empty() {
                 if let Some(pending) = &mut self.pending {
-                    if matches!(pending.action, Action::Auto(..)) {
-                        pending.schedule_after_release(
-                            raw.timestamp,
-                            previous,
-                            self.layout_ctl.confirmation_window(),
-                        );
+                    if let Action::Auto(edit, _) = &pending.action {
+                        // Allow the user to finish a burst before splitting
+                        // a rewrite across two input queues. Recheck the
+                        // actual client during preflight, before switching.
+                        let deferred = !self.layout_ctl.confirmation_window().is_zero()
+                            || (edit.needs_unicode()
+                                && !self.window.commit_delay().is_ok_and(|d| d.is_zero()));
+                        pending.schedule_after_release(raw.timestamp, previous, deferred);
                     } else if self.cfg.general.cycle_word
                         && matches!(pending.action, Action::Word(_))
                     {

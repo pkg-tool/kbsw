@@ -1,6 +1,6 @@
 //! Focus metadata and explicit requests for a selection in the focused field.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::error::PlatformError;
 
@@ -71,6 +71,12 @@ pub trait ActiveAppObserver: Send {
     /// another round trip and a race with a per-window layout change.
     fn context(&mut self) -> Result<(Focus, Option<String>), PlatformError> {
         self.focus().map(|focus| (focus, None))
+    }
+
+    /// Time to drain directly handled keys before an asynchronous Unicode
+    /// commit. Most clients use one queue and do not require a delay.
+    fn commit_delay(&self) -> Result<Duration, PlatformError> {
+        Ok(Duration::ZERO)
     }
 
     /// Read only the active selection on a manual request. An unsafe or

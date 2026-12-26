@@ -7,7 +7,7 @@ session=${1:-wayland}
 # The full Wayland suite includes 14 paced Chromium phrases, GTK and
 # repeated service restarts. Individual actions keep their own deadlines.
 suite_timeout=110s
-if [[ "$session" == wayland ]]; then
+if [[ "$session" == wayland || "$session" == wayland-ibus ]]; then
     suite_timeout=180s
 fi
 package=${KBD_TEST_PACKAGE:-}

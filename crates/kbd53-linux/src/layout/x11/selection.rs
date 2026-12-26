@@ -5,16 +5,9 @@ use kbd53_platform::PlatformError;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
 
-use super::{reply, unavailable};
+use super::{reply, same_client, unavailable};
 use crate::layout::primary::{recent, token, Request};
 use x11rb::rust_connection::RustConnection;
-
-// GTK usually owns PRIMARY on an invisible helper window. Xorg allocates
-// each client a distinct resource-ID prefix, regardless of its WM_CLASS.
-fn same_client(window: Window, owner: Window, resource_mask: u32) -> bool {
-    let prefix = window & !resource_mask;
-    prefix != 0 && owner & !resource_mask == prefix
-}
 
 pub(super) fn primary(
     conn: &RustConnection,
