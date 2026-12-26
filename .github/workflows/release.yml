@@ -58,7 +58,7 @@ jobs:
     name: macOS Apple Silicon and Universal
     # Keep ordinary builds independent of Apple Silicon runner capacity.
     # An arm64/* verification branch runs the same suite on Apple Silicon.
-    runs-on: ${{ startsWith(github.ref, 'refs/heads/arm64/') && 'macos-15' || 'macos-26-intel' }}
+    runs-on: ${{ startsWith(github.ref, 'refs/heads/arm64/') && 'macos-26' || 'macos-26-intel' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

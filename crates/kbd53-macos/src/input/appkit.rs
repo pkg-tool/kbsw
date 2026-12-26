@@ -69,6 +69,8 @@ pub fn check_text_view(abc: &Layout, german: &Layout, russian: &Layout) {
         (russian, abc, "Привет", "Ghbdtn"),
         (abc, german, "Yzy  ", "Zyz  "),
         (german, abc, "Zyz  ", "Yzy  "),
+        (german, russian, "Zyz  ", "Нян  "),
+        (russian, german, "Нян  ", "Zyz  "),
     ] {
         for selected in [false, true] {
             round_trip(from, to, before, after, selected);
@@ -78,5 +80,5 @@ pub fn check_text_view(abc: &Layout, german: &Layout, russian: &Layout) {
     round_trip(abc, abc, "HELLO!", "hello!", true);
     // The correction expands ß to SS. Undo must delete the longer result.
     round_trip(german, german, "äöüß", "ÄÖÜSS", true);
-    println!("AppKit: verified word replacement, selection, case and undo on three TIS layouts");
+    println!("PASS AppKit word replacement and selection on all six layout pairs, case and undo");
 }

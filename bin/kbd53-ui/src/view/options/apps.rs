@@ -37,7 +37,7 @@ fn memory_note(memory: LayoutMemory, x11: bool) -> &'static str {
         ),
         LayoutMemory::Unavailable if cfg!(target_os = "macos") => tr(
             "Чтобы macOS запоминала раскладку документа, откройте «Системные настройки» → «Клавиатура» → «Ввод текста» → «Изменить» и включите автоматическое переключение на источник ввода документа.",
-            "To remember a document’s input source, open System Settings → Keyboard → Text Input → Edit and enable automatic switching to a document’s input source.",
+            "To have macOS remember the layout for each document, open System Settings → Keyboard → Text Input → Edit and enable automatic switching to a document’s input source.",
         ),
         LayoutMemory::Unavailable if x11 => tr(
             "В X11 раскладка может смениться уже после первой буквы. Настройте её запоминание в параметрах рабочего стола.",
@@ -263,5 +263,11 @@ mod tests {
     fn unavailable_memory_note_distinguishes_x11_from_wayland() {
         assert!(memory_note(LayoutMemory::Unavailable, true).contains("X11"));
         assert!(memory_note(LayoutMemory::Unavailable, false).contains("GNOME Wayland"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn document_layout_note_points_to_macos_settings() {
+        assert!(memory_note(LayoutMemory::Unavailable, false).contains("macOS"));
     }
 }

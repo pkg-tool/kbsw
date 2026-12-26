@@ -54,7 +54,9 @@ fn check_keyboard(keyboard: u32) -> [Layout; 3] {
     assert_eq!(convert(&abc, &russian, "Ghbdtn "), "Привет ");
     assert_eq!(convert(&russian, &abc, "руддщ"), "hello");
     assert_eq!(convert(&abc, &german, "Yz  "), "Zy  ");
+    assert_eq!(convert(&german, &abc, "Zy  "), "Yz  ");
     assert_eq!(convert(&german, &russian, "Zy  "), "Ня  ");
+    assert_eq!(convert(&russian, &german, "Ня  "), "Zy  ");
     assert_eq!(convert(&russian, &abc, "Ня  "), "Yz  ");
     println!("PASS ABC, German, Russian key maps and reverse typing on keyboard type {keyboard}");
     [abc, german, russian]
