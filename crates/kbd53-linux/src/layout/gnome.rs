@@ -53,14 +53,51 @@ pub struct SourceInfo {
     pub total: usize,
     pub layouts: Vec<Layout>,
     pub extension_active: bool,
+    ibus_follows_xkb: bool,
+}
+
+impl SourceInfo {
+    pub fn needs_extension(&self) -> bool {
+        !self.extension_active
+            && self.layouts.len() >= 2
+            && (self.total != 2 || !self.ibus_follows_xkb)
+    }
+}
+
+// Older Shell releases select the US IBus engine for *every* XKB source.
+// The change to mirror the physical layout reached two stable branches.
+fn mirrors_xkb(version: &str) -> bool {
+    let mut parts = version.trim().split('.');
+    let Some(major) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+        return false;
+    };
+    let minor = parts.next().and_then(|v| v.parse::<u32>().ok());
+    matches!(
+        (major, minor),
+        (48, Some(8..)) | (49, Some(3..)) | (50.., _)
+    )
+}
+
+fn ibus_follows_xkb() -> bool {
+    // Query the running Shell. The executable on disk may already have
+    // been upgraded since login. This probe never runs in the typing path.
+    let Ok(bus) = SyncConnection::new_session() else {
+        return false;
+    };
+    let version: Result<String, _> = bus
+        .with_proxy(SHELL, "/org/gnome/Shell", PANEL_TIMEOUT)
+        .get(SHELL, "ShellVersion");
+    version.is_ok_and(|v| mirrors_xkb(&v))
 }
 
 pub fn source_info() -> Result<SourceInfo, PlatformError> {
     let sources = parse_sources(&gsettings_get(SCHEMA, "sources")?)?;
+    let extension_active = extension_active();
     Ok(SourceInfo {
         total: sources.len(),
         layouts: build_layouts(&sources),
-        extension_active: extension_active(),
+        extension_active,
+        ibus_follows_xkb: !extension_active && sources.len() == 2 && ibus_follows_xkb(),
     })
 }
 
@@ -449,6 +486,12 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
     let (control, method) = if let Some(bridge) = shell {
         (Control::Shell(bridge), "GNOME Shell")
     } else {
+        if !ibus_follows_xkb() {
+            return Err(PlatformError::Unavailable(tr(
+                "Не удалось подтвердить, что эта версия GNOME передаёт активную раскладку в IBus. Включите расширение командой kbd53 extension и перезапустите службу.",
+                "Cannot verify that this version of GNOME reports the active keyboard to IBus. Run kbd53 extension and restart the service.",
+            ).into()));
+        }
         if session.is_none() {
             return Err(PlatformError::Unavailable(format!(
                 "cannot verify active session; {BRIDGE_HELP}"
@@ -895,6 +938,50 @@ mod tests {
         let v = parse_sources(raw).unwrap();
         assert_eq!(v.len(), 2);
         assert_eq!(v[0], ("xkb".into(), "us+intl".into()));
+    }
+
+    #[test]
+    fn ibus_must_report_the_layout_for_this_shell_release() {
+        for version in [
+            "",
+            "unknown",
+            "46.10",
+            "47.9",
+            "48.0",
+            "48.7",
+            "49.0",
+            "49.2",
+            "49",
+            "49.beta",
+            "GNOME Shell 50.1",
+        ] {
+            assert!(!mirrors_xkb(version), "{version}");
+        }
+        for version in ["48.8", "48.10", "49.3", "49.5", "50.0", "50.1", "51.0.1"] {
+            assert!(mirrors_xkb(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn offer_extension_only_when_it_can_make_correction_available() {
+        let sources = parse_sources("[('xkb','us'),('xkb','ru+mac')]").unwrap();
+        let mut info = SourceInfo {
+            layouts: build_layouts(&sources),
+            total: 2,
+            extension_active: false,
+            ibus_follows_xkb: true,
+        };
+        assert!(!info.needs_extension());
+        info.total = 3;
+        assert!(info.needs_extension());
+        info.total = 2;
+        info.ibus_follows_xkb = false;
+        assert!(info.needs_extension());
+        info.extension_active = true;
+        assert!(!info.needs_extension());
+        info.extension_active = false;
+        info.layouts.truncate(1);
+        assert!(!info.needs_extension());
     }
 
     #[test]

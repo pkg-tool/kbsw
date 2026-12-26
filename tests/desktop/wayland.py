@@ -700,6 +700,55 @@ def check_programmatic_focus():
         keyboard.iterate = previous
 
 
+def shell_mirrors_xkb():
+    shell = bus.get_object("org.gnome.Shell", "/org/gnome/Shell")
+    version = shell.Get("org.gnome.Shell", "ShellVersion", dbus_interface=dbus.PROPERTIES_IFACE)
+    print("GNOME Shell", version)
+    parts = version.strip().split(".")
+    major = int(parts[0])
+    minor = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    return major >= 50 or (major == 49 and minor >= 3) or (major == 48 and minor >= 8)
+
+
+def check_legacy_ibus():
+    # Older Shell releases report the US engine even while typing in Russian.
+    # Refuse the backend before interpreting any input with the wrong map.
+    wait(lambda: state()["inputReady"], 12)
+    assert cmd("extension", "--status") == "OK off"
+    before = keyboard.injected
+    chrome = browser(use_panel=False)
+    try:
+        type_keys(GHBDTN)
+        wait(lambda: text() == "ghbdtn")
+        env = {**os.environ, "LD_PRELOAD": "/test-devices.so", "LANGUAGE": "en"}
+        start = subprocess.run(["kbd53d"], env=env, capture_output=True, timeout=6, text=True)
+        assert start.returncode == 1 and "IBus" in start.stderr and "kbd53 extension" in start.stderr, start
+        assert not (Path(os.environ["XDG_RUNTIME_DIR"]) / "kbd53.sock").exists()
+        print("PASS GNOME requires the extension when IBus cannot confirm two XKB sources")
+        type_keys([SPACE, 42, 42])
+        wait(lambda: text() == "ghbdtn " and state()["layout"] == "us")
+        tap(58)
+        wait(lambda: state()["layout"] == "ru+mac")
+        type_keys(GHBDTN + [SPACE, 42, 42])
+        pump(0.35)
+        assert text() == "ghbdtn привет " and state()["layout"] == "ru+mac", state()
+        assert keyboard.injected == before
+        print("PASS startup refusal leaves English and Russian input untouched")
+    finally:
+        chrome.terminate()
+        chrome.wait(timeout=5)
+    ui = launch("two-source-setup", ["kbd53-ui"], LD_PRELOAD="/test-devices.so", LANGUAGE="en")
+    try:
+        wait(lambda: state().get("wm") == "io.github.kbd53.ui", 6)
+        pump(0.75)
+        probe.Shot("two-source-setup")
+        pump(0.25)
+        assert cmd("extension", "--status") == "OK off"
+    finally:
+        ui.terminate()
+        ui.wait(timeout=4)
+
+
 def check_without_extension():
     # Match the two-layout GNOME configuration that uses IBus and a physical
     # group shortcut. Only the test driver can see the independent Shell probe.
@@ -868,8 +917,21 @@ def check_extension_setup():
         enabled = subprocess.check_output(
             ["gsettings", "get", "org.gnome.shell", "enabled-extensions"], text=True)
         assert "probe@kbd53" in enabled and "kbd53@kbd53.local" in enabled, enabled
-        assert options == setting("xkb-options") and initial == setting("sources")
+        def verify_sources():
+            current = (setting("sources"), setting("xkb-options"))
+            assert (initial, options) == current, (initial, options, current)
+        verify_sources()
         print("PASS explicit extension setup preserves other extensions, layouts and the user's shortcut")
+        # A second enable now has unchanged files. Both operations must
+        # preserve the new source even if Shell cached the older keyfile.
+        cmd("extension")
+        verify_sources()
+        cmd("extension", "--disable")
+        verify_sources()
+        enabled = subprocess.check_output(
+            ["gsettings", "get", "org.gnome.shell", "enabled-extensions"], text=True)
+        assert "probe@kbd53" in enabled and "kbd53@kbd53.local" not in enabled, enabled
+        print("PASS repeated enable and disable preserve the latest keyboard preferences")
     finally:
         ui.terminate()
         ui.wait(timeout=4)
@@ -1597,7 +1659,10 @@ if xwayland:
     raise SystemExit(0)
 
 if ibus_only:
-    check_without_extension()
+    if shell_mirrors_xkb():
+        check_without_extension()
+    else:
+        check_legacy_ibus()
     check_extension_setup()
     raise SystemExit(0)
 

@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use kbd53_i18n::tr;
+use kbd53_linux::layout::gnome;
 
 use crate::control::State;
 
@@ -110,12 +111,56 @@ pub fn configure() -> Result<(), String> {
     .into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionReason {
+    CheckLayout,
+    MultipleSources,
+}
+
+impl ExtensionReason {
+    pub fn for_sources(info: &gnome::SourceInfo) -> Option<Self> {
+        info.needs_extension().then_some(if info.total > 2 {
+            Self::MultipleSources
+        } else {
+            Self::CheckLayout
+        })
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::CheckLayout => tr(
+                "В этой версии GNOME для проверки текущей раскладки нужно расширение.",
+                "This version of GNOME needs the extension to check the active layout.",
+            ),
+            Self::MultipleSources => tr(
+                "Если в системе три источника ввода или больше, нужно расширение GNOME.",
+                "The GNOME extension is required when three or more input sources are configured.",
+            ),
+        }
+    }
+
+    pub fn instructions(self, running: bool) -> String {
+        let next = if running {
+            tr(
+                "Включите его перед перезапуском службы.",
+                "Enable it before restarting the service.",
+            )
+        } else {
+            tr(
+                "Включите его перед запуском службы.",
+                "Enable it before starting the service.",
+            )
+        };
+        format!("{} {next}", self.message())
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Desktop {
     pub gnome: bool,
     pub extension: bool,
     pub x11: bool,
-    pub needs_extension: bool,
+    pub extension_reason: Option<ExtensionReason>,
     pub missing_layouts: bool,
 }
 
@@ -130,7 +175,6 @@ impl Desktop {
             Ok("wayland") => false,
             _ => env::var_os("DISPLAY").is_some() && env::var_os("WAYLAND_DISPLAY").is_none(),
         };
-        use kbd53_linux::layout::gnome;
         // The layout list is still available when the service cannot start.
         // Query it on the worker, only when opening or returning to Settings.
         let sources = (self.gnome && !self.x11)
@@ -141,9 +185,7 @@ impl Desktop {
                 .as_ref()
                 .map_or_else(gnome::extension_active, |info| info.extension_active);
         self.missing_layouts = sources.as_ref().is_some_and(|s| s.layouts.len() < 2);
-        self.needs_extension = !self.missing_layouts
-            && !self.extension
-            && sources.as_ref().is_some_and(|s| s.total > 2);
+        self.extension_reason = sources.as_ref().and_then(ExtensionReason::for_sources);
     }
 
     pub fn warning(&self, state: &State) -> Option<&'static str> {
@@ -152,11 +194,8 @@ impl Desktop {
                 "Добавьте две раскладки XKB в «Параметрах» GNOME → «Клавиатура». Затем вернитесь сюда.",
                 "Add at least two XKB layouts in GNOME Settings → Keyboard, then return here.",
             ))
-        } else if self.needs_extension {
-            Some(tr(
-                "Для трёх и более источников ввода включите расширение GNOME. Оно проверяет раскладку и поле ввода перед исправлением.",
-                "Enable the GNOME extension to use three or more input sources. It checks the layout and input field before correcting text.",
-            ))
+        } else if let Some(reason) = self.extension_reason {
+            Some(reason.message())
         } else if self.x11 {
             Some(tr(
                 "В X11 тип поля неизвестен. Перед вводом пароля включите паузу.",

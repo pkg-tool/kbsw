@@ -143,7 +143,14 @@ fn gnome_fallback_diagnostics(cfg: &Config) {
                 }
             }
             if wayland && !info.extension_active {
-                ibus_limits();
+                if info.needs_extension() && info.total == 2 {
+                    say(
+                        "  Для проверки активной раскладки в этой версии GNOME нужно расширение.",
+                        "  This version of GNOME needs the extension to confirm the active layout.",
+                    );
+                } else {
+                    ibus_limits();
+                }
                 say(
                     "  Выполните `kbd53 extension`. При первой установке выйдите из сеанса и войдите снова. Затем перезапустите kbd53d.",
                     "  Run `kbd53 extension`. On first installation, log out and back in. Then restart kbd53d.",

@@ -274,11 +274,13 @@ impl Settings {
     fn header(&mut self, ui: &mut Ui) {
         let status = self.state.status.as_ref();
         let waiting = !self.loaded || self.state.starting;
+        #[cfg(target_os = "linux")]
+        let enable_extension = status.is_none() && self.state.desktop.extension_reason.is_some();
         let (title, action) = match status {
             _ if !self.loaded => (tr("Подключение…", "Connecting…"), tr("Запустить", "Start")),
             _ if self.state.starting => (tr("Запуск…", "Starting…"), tr("Запустить", "Start")),
             #[cfg(target_os = "linux")]
-            None if self.state.desktop.needs_extension => (
+            None if enable_extension => (
                 tr("Расширение GNOME", "GNOME extension"),
                 tr("Включить…", "Enable…"),
             ),
@@ -302,6 +304,10 @@ impl Settings {
                 )
             })
             .unwrap_or_else(|| {
+                #[cfg(target_os = "linux")]
+                if enable_extension {
+                    return tr("Нужно для запуска kbd53", "Required to start kbd53").into();
+                }
                 tr(
                     "Исправление слов во всех приложениях",
                     "Fix words across apps",
@@ -327,7 +333,7 @@ impl Settings {
                     .inner
                 {
                     #[cfg(target_os = "linux")]
-                    if self.state.status.is_none() && self.state.desktop.needs_extension {
+                    if enable_extension {
                         self.extension_dialog = true;
                         return;
                     }
@@ -344,6 +350,11 @@ impl Settings {
             {
                 ui.add_space(6.0);
                 panel(ui, |ui| {
+                    #[cfg(target_os = "linux")]
+                    if self.state.desktop.extension_reason.is_some() {
+                        self.extension_row(ui);
+                        return;
+                    }
                     if row(
                         ui,
                         tr("Раскладки изменились", "Keyboard layouts changed"),
@@ -396,11 +407,43 @@ impl Settings {
     }
 
     #[cfg(target_os = "linux")]
+    fn extension_row(&mut self, ui: &mut Ui) {
+        let detail = if self.state.desktop.extension_reason.is_some() {
+            tr(
+                "Включите перед перезапуском службы",
+                "Enable before restarting the service",
+            )
+        } else {
+            tr(
+                "Меню, проверка полей и три раскладки или больше",
+                "Panel menu, private fields and 3+ layouts",
+            )
+        };
+        if row(
+            ui,
+            tr("Расширение GNOME", "GNOME extension"),
+            detail,
+            |ui| {
+                ui.add_enabled_ui(!self.busy, |ui| {
+                    button(ui, tr("Включить…", "Enable…"), false)
+                })
+                .inner
+            },
+        ) {
+            self.extension_dialog = true;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn show_extension(&mut self, ctx: &egui::Context) {
         let modal = egui::Modal::new("gnome-extension".into()).show(ctx, |ui| {
             ui.set_width((ctx.screen_rect().width() - 88.0).min(454.0));
             ui.heading(tr("Расширение GNOME", "GNOME extension"));
             ui.add_space(8.0);
+            if let Some(reason) = self.state.desktop.extension_reason {
+                ui.label(reason.instructions(self.state.status.is_some()));
+                ui.add_space(6.0);
+            }
             ui.label(tr(
                 "В верхней панели появится меню kbd53. Расширение позволяет выбрать любую раскладку напрямую и отличить одно приложение от другого.",
                 "Adds a kbd53 menu to the top bar. The extension lets kbd53 switch directly to any layout and identify the active app.",
@@ -700,24 +743,11 @@ impl Settings {
         }
         #[cfg(target_os = "linux")]
         {
-            if self.state.desktop.gnome && !self.state.desktop.extension {
+            let extension_in_header = self.state.desktop.extension_reason.is_some()
+                && self.state.status.as_ref().is_none_or(|s| s.layouts_changed);
+            if self.state.desktop.gnome && !self.state.desktop.extension && !extension_in_header {
                 ui.separator();
-                if row(
-                    ui,
-                    tr("Расширение GNOME", "GNOME extension"),
-                    tr(
-                        "Меню, проверка полей и три раскладки или больше",
-                        "Panel menu, private fields and 3+ layouts",
-                    ),
-                    |ui| {
-                        ui.add_enabled_ui(!self.busy, |ui| {
-                            button(ui, tr("Включить…", "Enable…"), false)
-                        })
-                        .inner
-                    },
-                ) {
-                    self.extension_dialog = true;
-                }
+                self.extension_row(ui);
             }
             if self.state.desktop.gnome && self.state.desktop.extension {
                 ui.separator();
@@ -902,6 +932,105 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn required_gnome_extension_opens_confirmation_instead_of_starting() {
+        use crate::system::ExtensionReason;
+        use egui::{pos2, Event, PointerButton, RawInput, Rect};
+
+        for (reason, running) in [
+            (ExtensionReason::CheckLayout, false),
+            (ExtensionReason::MultipleSources, false),
+            (ExtensionReason::MultipleSources, true),
+        ] {
+            let ctx = egui::Context::default();
+            let (actions, requests) = std::sync::mpsc::channel();
+            let mut settings = Settings {
+                client: crate::Client {
+                    actions,
+                    ..crate::check::disconnected()
+                },
+                logo: ctx.load_texture("logo", egui::ColorImage::example(), Default::default()),
+                state: Default::default(),
+                loaded: true,
+                busy: false,
+                focused: false,
+                editing: false,
+                sample: String::new(),
+                editor: None,
+                case_dialog: false,
+                extension_dialog: false,
+                message: None,
+                deadline: None,
+            };
+            settings.state.desktop.gnome = true;
+            settings.state.desktop.extension_reason = Some(reason);
+            if running {
+                settings.state.status = Status::parse(
+                    "OK paused=false layout=None app=None events=12 auto=true corrections=1 hotkey=DoubleShift hint=layouts-changed",
+                );
+            }
+            assert_eq!(
+                settings.state.desktop.warning(&settings.state),
+                Some(reason.message())
+            );
+
+            // Both the top action and its confirmation must be visible at
+            // minimum window size, without scrolling down to Integration.
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(456., 410.));
+            let mut draw = |screen_rect, events| {
+                let input = RawInput {
+                    screen_rect: Some(screen_rect),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run(input, |ctx| settings.page(ctx))
+            };
+            let prompt = tr("Включить…", "Enable…");
+            let full_page = draw(Rect::from_min_size(screen.min, vec2(456., 1600.)), vec![]);
+            let count = full_page.shapes.iter().filter(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == prompt)
+            }).count();
+            assert_eq!(
+                count, 1,
+                "the header and Integration must not duplicate the action"
+            );
+            for label in [prompt, tr("Включить", "Enable")] {
+                let output = draw(screen, vec![]);
+                if label != prompt {
+                    let instructions = reason.instructions(running);
+                    assert!(output.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == instructions)
+                    }));
+                }
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| {
+                        if let egui::Shape::Text(text) = &shape.shape {
+                            let bounds = text.visual_bounding_rect();
+                            if text.galley.text() == label && screen.contains_rect(bounds) {
+                                return Some(bounds.center());
+                            }
+                        }
+                        None
+                    })
+                    .expect("visible extension button");
+                assert!(requests.try_recv().is_err());
+                let click = |pressed| Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Default::default(),
+                };
+                draw(screen, vec![Event::PointerMoved(pos), click(true)]);
+                draw(screen, vec![click(false)]);
+            }
+            assert!(matches!(requests.try_recv(), Ok(Action::Extension)));
+            assert!(requests.try_recv().is_err());
+        }
+    }
 
     #[test]
     fn case_note_only_suggests_option_for_an_unavailable_mac_case_key() {

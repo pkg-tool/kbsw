@@ -26,6 +26,7 @@ HINTS = {
         "ambiguous": "Выберите исходную раскладку и выделите текст снова",
         "restricted": "Здесь исправления недоступны",
         "layouts-changed": "Раскладки изменились. Перезапустите службу в настройках",
+        "resume": "Раскладки изменились. Сначала снимите паузу.",
         "word-unavailable": "Смените клавишу исправления",
         "case-unavailable": "Выберите другую клавишу регистра",
         "case-layout": "Выберите раскладку выделенного текста",
@@ -39,6 +40,7 @@ HINTS = {
         "ambiguous": "Choose the source layout and select the text again",
         "restricted": "Corrections are unavailable here",
         "layouts-changed": "Layouts changed. Restart the service in Settings",
+        "resume": "Layouts changed. Resume before restarting.",
         "word-unavailable": "Choose another word shortcut",
         "case-unavailable": "Choose another case shortcut",
         "case-layout": "Choose the layout for the selected text",
@@ -177,7 +179,7 @@ def main():
         }.get(app_mode, mode)
         if paused:
             mode = tr("Пауза", "Paused")
-            hint = None
+            hint = "resume" if hint == "layouts-changed" else None
         elif hint == "layouts-changed":
             mode = tr("Нужен перезапуск", "Restart needed")
         elif restricted:

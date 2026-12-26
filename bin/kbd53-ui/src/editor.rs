@@ -1,12 +1,12 @@
 //! Preferences are edited against a snapshot. All OS and file access runs
 //! on the controls worker. A frame only reads the draft and cached maps.
 
+#[cfg(target_os = "linux")]
+use crate::system::ExtensionReason;
 use kbd53_app::{dictionary, ipc, sources};
 use kbd53_config::{AppsConfig, Config, LayoutsConfig, Rule, RulesConfig};
 use kbd53_core::{rules::Dictionaries, Layout, LayoutId};
 use kbd53_i18n::tr;
-#[cfg(target_os = "linux")]
-use kbd53_i18n::tr_format;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -41,6 +41,8 @@ pub struct Registry {
     pub layouts: Vec<Layout>,
     pub current: Option<LayoutId>,
     pub note: Option<String>,
+    #[cfg(target_os = "linux")]
+    extension_reason: Option<ExtensionReason>,
 }
 
 impl Registry {
@@ -51,7 +53,7 @@ impl Registry {
                 method,
                 layouts,
                 current: controller.current().ok(),
-                note: None,
+                ..Self::default()
             },
             Err(e) => Self::unavailable(method, e.to_string()),
         }
@@ -60,9 +62,8 @@ impl Registry {
     fn unavailable(method: &'static str, message: String) -> Self {
         Self {
             method,
-            layouts: Vec::new(),
-            current: None,
             note: Some(message),
+            ..Self::default()
         }
     }
 
@@ -93,13 +94,7 @@ impl Registry {
                 {
                     if let Ok(info) = layout::gnome::source_info() {
                         snapshot.method = "GNOME Wayland";
-                        if !info.extension_active && info.total > 2 {
-                            let total = info.total;
-                            snapshot.note = Some(tr_format!(
-                                "В системе {total} источников. Включите расширение GNOME на главной странице и перезапустите службу. Если нужно, войдите в сеанс заново.",
-                                "{total} sources are configured. Enable the GNOME extension on the main page and restart the service. Log out and back in if needed."
-                            ));
-                        }
+                        snapshot.extension_reason = ExtensionReason::for_sources(&info);
                         snapshot.layouts = info.layouts;
                     }
                 }
@@ -174,6 +169,17 @@ impl Editor {
         } else {
             Registry::read()
         };
+        // A service using the previous two sources can no longer supply
+        // the order. A restart prompt would hide the required setup step.
+        #[cfg(target_os = "linux")]
+        if let Some(reason) = registry.extension_reason {
+            let button = tr(
+                "Кнопка «Включить…» на главном экране.",
+                "Use Enable… on the main screen.",
+            );
+            registry.note = Some(format!("{} {button}", reason.instructions(running)));
+            return Self::from_registry(page, cfg, registry);
+        }
         if running && page != Page::Apps {
             let order = ipc::send(&ipc::socket_path(&cfg), "LAYOUTS");
             if !order.is_ok_and(|reply| registry.apply_order(&reply)) {

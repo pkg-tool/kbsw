@@ -7,6 +7,11 @@ set -euo pipefail
 if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
     mkdir -p "$HOME"/{run,data,config,cache}
     chmod 700 "$XDG_RUNTIME_DIR"
+    # Exercise live extension changes with a real, private dconf service.
+    # The IBus-only setup test also covers stale keyfile caches in Shell.
+    if [[ "$XDG_SESSION_TYPE" == wayland && ${KBD_TEST_IBUS_ONLY:-} != 1 ]]; then
+        export GSETTINGS_BACKEND=dconf
+    fi
     exec dbus-run-session -- /bin/bash /test/inside.sh
 fi
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/kbd53-test/local-system
@@ -69,6 +74,8 @@ else
     if [[ ${KBD_TEST_IBUS_ONLY:-} == 1 || ${KBD_TEST_XWAYLAND:-} == 1 ]]; then
         # Exercise the PRIMARY bridge and native X11 clients separately.
         # The default Wayland suite still runs without an X server.
+        # Mutter 46 expects the X socket directory in the private tmpfs.
+        mkdir -m 1777 /tmp/.X11-unix
         shell_args=()
         if [[ -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ]]; then
             export __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
@@ -76,6 +83,11 @@ else
     fi
     if [[ ${KBD_TEST_IBUS_ONLY:-} != 1 ]]; then
         timeout 6 kbd53 extension
+    fi
+    # Ubuntu 24.04 normally starts IBus from the GNOME login service.
+    # The private desktop has no systemd user manager.
+    if [[ $(gnome-shell --version) == *" 46."* && -x /usr/bin/ibus-daemon ]]; then
+        ibus-daemon --daemonize --panel disable
     fi
     gnome-shell --headless --wayland "${shell_args[@]}" --virtual-monitor 1200x840 \
         --wayland-display "$WAYLAND_DISPLAY" >/results/gnome.log 2>&1 &

@@ -64,7 +64,7 @@ pub fn enable() -> Result<bool> {
         .into());
     }
     let changed = files::install()?;
-    let live = set_enabled(true)?;
+    let live = set_enabled(true, !changed)?;
     let relogin = changed || !live;
     if relogin {
         // GNOME Shell can keep the previously loaded code even after a
@@ -84,7 +84,7 @@ pub fn enable() -> Result<bool> {
 
 pub fn disable() -> Result<()> {
     if is_gnome() {
-        if set_enabled(false)? {
+        if set_enabled(false, true)? {
             println!(
                 "{}",
                 tr("Расширение kbd53 отключено.", "The kbd53 extension is off.")
@@ -124,12 +124,19 @@ pub fn disable() -> Result<()> {
 }
 
 /// Return true when the running Shell has already applied the change.
-fn set_enabled(enable: bool) -> Result<bool> {
+fn set_enabled(enable: bool, files_unchanged: bool) -> Result<bool> {
     let action = if enable { "enable" } else { "disable" };
-    let applied = Command::new("gnome-extensions")
-        .args([action, UUID])
-        .output()
-        .is_ok_and(|out| out.status.success());
+    // Shell can still have the old extension path cached after migration.
+    // With the keyfile backend a Shell without a working file monitor can
+    // also overwrite unrelated preferences, including freshly added layouts.
+    // In either case edit the two lists from a fresh settings instance.
+    let keyfile = std::env::var("GSETTINGS_BACKEND").as_deref() == Ok("keyfile");
+    let applied = files_unchanged
+        && !keyfile
+        && Command::new("gnome-extensions")
+            .args([action, UUID])
+            .output()
+            .is_ok_and(|out| out.status.success());
     if applied && extension_active() == enable {
         return Ok(true);
     }
@@ -146,12 +153,14 @@ import sys
 uuid, action = sys.argv[1:]
 enabled = action == "enable"
 settings = Gio.Settings.new("org.gnome.shell")
+settings.delay()
 for key, wanted in (("disabled-extensions", not enabled), ("enabled-extensions", enabled)):
     ids = settings.get_strv(key)
     if (uuid in ids) != wanted:
         ids = ids + [uuid] if wanted else [item for item in ids if item != uuid]
         if not settings.set_strv(key, ids):
             raise SystemExit(1)
+settings.apply()
 Gio.Settings.sync()
 "#,
             UUID,
@@ -171,7 +180,16 @@ Gio.Settings.sync()
         )
         .into());
     }
-    Ok(false)
+    // sync() waits for the settings store, not Shell's change handler.
+    // Give the running session time to start or unexport its D-Bus service
+    // before asking the user to sign out.
+    for _ in 0..5 {
+        if extension_active() == enable {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    Ok(extension_active() == enable)
 }
 
 #[cfg(test)]
