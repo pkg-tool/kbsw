@@ -169,11 +169,14 @@ fn private_or_unavailable_context_releases_shortcuts_and_gets_no_picker_result()
         h.state.window = Box::new(restricted.clone());
         h.state.check_foreground();
         assert!(!h.state.has_history() && h.state.blocked());
+        assert_eq!(h.state.app_hint(), Some("restricted"));
+        assert_eq!(h.state.unavailable_shortcuts(), Shortcuts::default());
         assert!(matches!(h.state.active_app(), IpcResponse::Ok(id) if id == "id="));
         assert_eq!(*restricted.controls.lock().unwrap(), [Shortcuts::default()]);
         h.state.window = Box::new(window("editor", 2));
         h.state.check_idle_focus();
         assert!(!h.state.blocked());
+        assert_eq!(h.state.app_hint(), None);
         assert!(!h.state.has_history());
     }
 }

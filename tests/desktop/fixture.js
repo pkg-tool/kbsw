@@ -5,6 +5,7 @@ import * as Keyboard from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Clutter from 'gi://Clutter';
+import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
 const iface = `<node><interface name="org.gnome.Shell.Extensions.Kbd53Test">
@@ -13,6 +14,8 @@ const iface = `<node><interface name="org.gnome.Shell.Extensions.Kbd53Test">
 <method name="Click"><arg type="b" direction="in"/></method>
 <method name="Info"><arg type="s" direction="out"/></method>
 <method name="Panel"><arg type="s" direction="out"/></method>
+<method name="DelayNextOpen"/>
+<method name="HoldUndo"><arg type="b" direction="in"/></method>
 <method name="PerWindow"><arg type="b" direction="in"/></method>
 <method name="AddGerman"/>
 <method name="Focus"><arg type="u" direction="in"/></method>
@@ -43,6 +46,7 @@ export default class Fixture extends Extension {
     }
 
     disable() {
+        this.HoldUndo(false);
         if (this.timer)
             GLib.Source.remove(this.timer);
         this._test?.unexport();
@@ -54,6 +58,10 @@ export default class Fixture extends Extension {
             const state = down ? Clutter.KeyState.PRESSED : Clutter.KeyState.RELEASED;
             this.key.notify_key(GLib.get_monotonic_time(), k, state);
         }
+        // The IBus test queues Caps, Caps, Shift, Shift in one call. Hold
+        // this compositor frame while its two group changes are pending.
+        if (events.length === 8 && events[0][0] === 58 && events[2][0] === 58)
+            GLib.usleep(14000);
     }
 
     Move(x, y) {
@@ -107,6 +115,27 @@ export default class Fixture extends Extension {
             purpose: Main.inputMethod?._purpose, hints: Main.inputMethod?._hints});
     }
 
+    HoldUndo(hold) {
+        if (this.undoAction)
+            global.display.ungrab_accelerator(this.undoAction);
+        this.undoAction = 0;
+        if (hold) {
+            this.undoAction = global.display.grab_accelerator('<Shift>Pause', Meta.KeyBindingFlags.NONE);
+            if (this.undoAction === Meta.KeyBindingAction.NONE)
+                throw Error('failed to reserve Shift+Pause for fixture');
+        }
+    }
+
+    DelayNextOpen() {
+        const menu = Main.extensionManager.lookup('kbd53@kbd53.local').stateObj._button.menu;
+        const id = menu.connect('open-state-changed', (_, open) => {
+            if (open) {
+                menu.disconnect(id);
+                GLib.usleep(200000);
+            }
+        });
+    }
+
     Panel() {
         const e = Main.extensionManager.lookup('kbd53@kbd53.local')?.stateObj;
         const b = e?._button;
@@ -116,7 +145,7 @@ export default class Fixture extends Extension {
         return JSON.stringify({open: b.menu.isOpen, bindings,
             key: e._bindings.get('word')?.key ?? '', caseKey: e._bindings.get('case')?.key ?? '',
             button: center(b), word: center(e._word), undo: center(e._undo), auto: center(e._auto),
-            pause: center(e._pause), title: e._title.label.text,
+            pause: center(e._pause), title: e._title.label.text, hint: e._hint.label.text,
             settings: e._settings.label.text, correction: e._word.label.text, autoLabel: e._auto.label.text,
             wordOn: e._word.sensitive, undoOn: e._undo.sensitive, active: e._auto.state});
     }

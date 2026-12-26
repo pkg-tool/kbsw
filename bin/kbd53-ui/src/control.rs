@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use kbd53_app::ipc;
-use kbd53_config::{Config, GeneralConfig, Hotkey};
+use kbd53_config::{AppMode, Config, GeneralConfig, Hotkey};
 use kbd53_i18n::{tr, tr_format, Language};
 #[cfg(target_os = "linux")]
 use kbd53_linux::XdgAutoLaunch as LoginItem;
@@ -51,9 +51,13 @@ pub struct Status {
     pub language: Option<Language>,
     pub paused: bool,
     pub auto: bool,
+    pub mode: AppMode,
+    pub restricted: bool,
     pub cycle: Option<bool>,
     pub hotkey: Hotkey,
     pub case_key: Option<Hotkey>,
+    pub word_available: bool,
+    pub case_available: bool,
     pub code: String,
     pub corrections: u64,
     pub can_undo: bool,
@@ -82,10 +86,33 @@ impl Status {
             .strip_prefix("Some(\"")
             .and_then(|s| s.strip_suffix("\")"))
             .unwrap_or("");
+        let paused: bool = paused.parse().ok()?;
+        let hint = field("hint");
+        let mode = match field("mode") {
+            Some("off") => AppMode::Off,
+            Some("manual") => AppMode::Manual,
+            _ => AppMode::Global,
+        };
+        // A paused or excluded app also reports blocked=true. Neither state
+        // means that another application has claimed a configured shortcut.
+        let restricted = !paused
+            && mode != AppMode::Off
+            && (hint == Some("restricted")
+                || field("blocked") == Some("true")
+                || field("shortcuts") == Some("false"));
+        // A prior warning can outlive a failed grab. Prefer current flags.
+        let word_available =
+            field("word_available").map_or(hint != Some("word-unavailable"), |v| v != "false");
+        let case_available =
+            field("case_available").map_or(hint != Some("case-unavailable"), |v| v != "false");
         Some(Self {
             language: field("language").and_then(Language::from_code),
-            paused: paused.parse().ok()?,
+            paused,
             auto: field("auto")?.parse().ok()?,
+            mode,
+            restricted,
+            word_available,
+            case_available,
             cycle: field("cycle_word").and_then(|v| v.parse().ok()),
             hotkey: match field("hotkey")? {
                 "DoubleShift" => Hotkey::DoubleShift,
@@ -114,42 +141,70 @@ impl Status {
             offer: field("offer")
                 .and_then(|v| v.parse().ok())
                 .filter(|id| *id != 0),
-            hint: match field("hint") {
+            hint: match hint {
+                _ if paused => None,
+                _ if restricted => Some(tr(
+                    "Здесь исправления недоступны",
+                    "Corrections are unavailable here",
+                )),
                 Some("excluded") => Some(tr(
-                    "Исходная раскладка отключена для ручного исправления",
-                    "Source layout is excluded from manual fixes",
+                    "Ручная правка раскладки отключена",
+                    "Manual fixes off for this layout",
                 )),
                 Some("ambiguous") => Some(tr(
-                    "Выберите исходную раскладку и выделите текст снова",
-                    "Choose the source layout and select the text again",
-                )),
-                Some("case-unavailable") => Some(tr(
-                    "Клавишу регистра не удалось зарезервировать",
-                    "Could not reserve the case-toggle key",
+                    "Укажите раскладку и выделите снова",
+                    "Pick a layout and select text again",
                 )),
                 Some("case-layout") => Some(tr(
-                    "Выберите раскладку выделенного текста",
+                    "Выберите раскладку выделения",
                     "Choose the layout for the selected text",
                 )),
+                _ if !word_available => Some(tr(
+                    "Смените клавишу исправления",
+                    "Choose another word shortcut",
+                )),
+                _ if !case_available => Some(tr(
+                    "Выберите другую клавишу регистра",
+                    "Choose another case shortcut",
+                )),
                 Some("app-off") => Some(tr(
-                    "В этом приложении исправления отключены",
+                    "Здесь исправления отключены",
                     "Fixes are disabled in this app",
                 )),
                 Some("app-manual") => Some(tr(
-                    "В этом приложении доступно только ручное исправление",
-                    "Only manual fixes are allowed in this app",
+                    "Здесь только ручное исправление",
+                    "Only manual fixes in this app",
                 )),
                 Some("unknown-off") => Some(tr(
-                    "Приложение не определено. Исправления отключены",
+                    "Приложение неизвестно. Отключено",
                     "App not identified. Fixes are disabled",
                 )),
                 Some("unknown-manual") => Some(tr(
-                    "Приложение не определено. Доступно ручное исправление",
+                    "Приложение не определено. Вручную",
                     "App not identified. Manual fixes only",
                 )),
                 _ => None,
             },
         })
+    }
+
+    pub fn allows_fixes(&self) -> bool {
+        !self.paused && !self.restricted && self.mode != AppMode::Off
+    }
+
+    pub fn mode_title(&self) -> &'static str {
+        if self.paused {
+            tr("На паузе", "Paused")
+        } else if self.restricted {
+            tr("Ввод ограничен", "Restricted input")
+        } else {
+            match self.mode {
+                AppMode::Off => tr("Здесь отключено", "Disabled here"),
+                AppMode::Manual => tr("Только вручную", "Manual only"),
+                AppMode::Global if self.auto => tr("Авторежим", "Automatic"),
+                AppMode::Global => tr("Ручной режим", "Manual"),
+            }
+        }
     }
 
     pub fn layout(&self) -> &str {
@@ -631,7 +686,66 @@ mod tests {
         )
         .unwrap();
         assert!(s.offer.is_none());
-        assert_eq!(s.hint, Some("Клавишу регистра не удалось зарезервировать"));
+        assert_eq!(s.hint, Some("Выберите другую клавишу регистра"));
+        assert!(!s.case_available && s.word_available);
+    }
+
+    #[test]
+    fn headline_follows_the_current_field_without_changing_the_global_toggle() {
+        let parse = |paused, flags| {
+            Status::parse(&format!(
+            r#"OK paused={paused} layout=Some("us") app=Some("editor") events=7 auto=true corrections=0 hotkey=Pause {flags}"#
+        )).unwrap()
+        };
+        let global = parse(false, "mode=global blocked=false shortcuts=true");
+        assert_eq!(global.mode_title(), "Авторежим");
+        assert!(global.allows_fixes());
+        let manual = parse(
+            false,
+            "mode=manual blocked=false shortcuts=true hint=app-manual",
+        );
+        assert_eq!(manual.mode_title(), "Только вручную");
+        assert!(manual.auto && manual.allows_fixes());
+        let off = parse(false, "mode=off blocked=true shortcuts=false hint=app-off");
+        assert_eq!(off.mode_title(), "Здесь отключено");
+        assert!(!off.allows_fixes() && !off.restricted);
+        let paused = parse(
+            true,
+            "mode=global blocked=true shortcuts=false hint=case-layout",
+        );
+        assert_eq!(paused.mode_title(), "На паузе");
+        assert_eq!(paused.hint, None);
+        assert!(!paused.allows_fixes() && !paused.restricted);
+        for flags in ["hint=restricted", "blocked=true", "shortcuts=false"] {
+            let restricted = parse(false, flags);
+            assert_eq!(restricted.mode_title(), "Ввод ограничен");
+            assert_eq!(restricted.hint, Some("Здесь исправления недоступны"));
+            assert!(!restricted.allows_fixes() && restricted.word_available);
+        }
+    }
+
+    #[test]
+    fn unavailable_keys_stay_selected_and_recovery_clears_a_stale_warning() {
+        let parse = |flags| {
+            Status::parse(&format!(
+            r#"OK paused=false layout=Some("us") app=Some("word_available=false case_available=false") events=4 auto=false corrections=0 hotkey=F12 case_key=Pause {flags}"#
+        )).unwrap()
+        };
+        let s = parse("hint=word-unavailable word_available=false case_available=true");
+        assert_eq!(s.mode_title(), "Ручной режим");
+        assert_eq!((s.hotkey, s.case_key), (Hotkey::F12, Some(Hotkey::Pause)));
+        assert!(!s.word_available && s.case_available);
+        assert_eq!(s.hint, Some("Смените клавишу исправления"));
+        let case = parse("word_available=true case_available=false");
+        assert!(case.word_available && !case.case_available);
+        assert_eq!(case.hint, Some("Выберите другую клавишу регистра"));
+        let selection = parse("hint=ambiguous word_available=true case_available=false");
+        assert_eq!(selection.hint, Some("Укажите раскладку и выделите снова"));
+        assert!(!selection.case_available);
+        let restored = parse("hint=word-unavailable word_available=true case_available=true");
+        assert!(restored.word_available && restored.case_available);
+        assert_eq!(restored.hint, None);
+        assert!(parse("").word_available && parse("").case_available);
     }
 
     #[test]
@@ -678,12 +792,12 @@ mod tests {
     fn distinguishes_layout_guidance_from_app_restrictions() {
         let editor = Some("org.example.Editor");
         for (app, hint, phrase) in [
-            (editor, "excluded", "отключена для ручного"),
-            (editor, "ambiguous", "выделите текст снова"),
-            (editor, "case-layout", "раскладку выделенного текста"),
+            (editor, "excluded", "Ручная правка раскладки отключена"),
+            (editor, "ambiguous", "раскладку и выделите снова"),
+            (editor, "case-layout", "раскладку выделения"),
             (editor, "app-off", "исправления отключены"),
             (editor, "app-manual", "только ручное исправление"),
-            (None, "unknown-off", "не определено. Исправления отключены"),
+            (None, "unknown-off", "неизвестно. Отключено"),
         ] {
             let reply = format!(
                 r#"OK paused=false layout=Some("us") app={app:?} events=7 auto=true corrections=0 hotkey=DoubleShift hint={hint} offer=0 case_key=F12 language=ru lang=ru"#
@@ -701,6 +815,7 @@ mod tests {
         assert_eq!((s.case_key, s.language), (None, None));
         assert_eq!(s.memory, LayoutMemory::Unavailable);
         assert!(!s.supports_rules);
+        assert!(s.allows_fixes() && s.word_available && s.case_available);
         assert!(!s.can_undo);
         assert_eq!(s.layout(), "Раскладка неизвестна");
         assert!(Status::parse("ERR no service").is_none());

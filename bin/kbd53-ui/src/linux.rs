@@ -54,13 +54,7 @@ impl Service {
                 if exit.success() {
                     Some(Ok(()))
                 } else {
-                    Some(Err(
-                        tr(
-                            "Не удалось запустить службу. Откройте диагностику и проверьте доступ к клавиатуре.",
-                            "Could not start service. Open Diagnostics and check keyboard access.",
-                        )
-                        .into(),
-                    ))
+                    Some(Err(kbd53_app::setup::startup_failure_hint().to_owned()))
                 }
             }
             Err(error) => {

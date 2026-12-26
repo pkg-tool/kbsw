@@ -54,7 +54,8 @@ fn active_path(info: &[u8]) -> Option<&Path> {
         .then_some(Path::new(path))
 }
 
-pub fn enable() -> Result<()> {
+/// Returns `Ok(true)` when signing out and back in is required for Shell to load it.
+pub fn enable() -> Result<bool> {
     if !is_gnome() {
         return Err(tr(
             "Для включения расширения войдите в сеанс GNOME.",
@@ -64,7 +65,8 @@ pub fn enable() -> Result<()> {
     }
     let changed = files::install()?;
     let live = set_enabled(true)?;
-    if changed || !live {
+    let relogin = changed || !live;
+    if relogin {
         // GNOME Shell can keep the previously loaded code even after a
         // successful enable call when switching between user and system paths.
         println!("{}",tr("Выйдите из сеанса и войдите снова, чтобы GNOME загрузил актуальную версию расширения kbd53. Если значок не появился, проверьте, разрешены ли расширения GNOME.", "Sign out and back in to load the updated kbd53 extension. If its icon is missing, make sure GNOME extensions are allowed."));
@@ -77,7 +79,7 @@ pub fn enable() -> Result<()> {
             )
         );
     }
-    Ok(())
+    Ok(relogin)
 }
 
 pub fn disable() -> Result<()> {

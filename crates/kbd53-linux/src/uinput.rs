@@ -20,6 +20,9 @@ use crate::VIRTUAL_DEVICE_NAME;
 const LAST_KEY: u16 = 127;
 // Keep individual writes below the small event queues of evdev clients.
 const BATCH_SIZE: usize = 24;
+// A short replacement fits in one write below evdev's minimum 64-event
+// ring size. Avoid a cancellation point between deleting and retyping it.
+const SINGLE_EDIT_LIMIT: usize = 60;
 
 pub struct UinputInjector {
     file: File,
@@ -72,13 +75,21 @@ fn send(
     mut events: &[input_event],
     check_input: Option<&dyn Fn() -> Result<(), PlatformError>>,
 ) -> Result<(), PlatformError> {
+    let batch = if events.len() <= SINGLE_EDIT_LIMIT {
+        SINGLE_EDIT_LIMIT
+    } else {
+        BATCH_SIZE
+    };
     while !events.is_empty() {
-        let mut len = events.len().min(BATCH_SIZE);
+        let mut len = events.len().min(batch);
         if let Some(check) = check_input {
             // Replacement chords occupy four events, or eight with Shift.
             // A press before the final SYN_REPORT means both keys are down.
-            if len < events.len() && events[len - 2].value == 1 {
+            if events[len - 2].value == 1 {
                 len -= 4;
+            }
+            if len == 0 {
+                return Err(PlatformError::Malformed("incomplete key chord".into()));
             }
             check()?;
         }
@@ -227,7 +238,7 @@ mod tests {
     fn an_interrupted_replacement_never_leaves_shift_down() {
         let mut map = LayoutMap::new();
         map.insert(35, 'р', 'Р');
-        let events = replacement_events(&map, 5, "Рр").unwrap();
+        let events = replacement_events(&map, 5, "Рррррррррр").unwrap();
         let checks = std::cell::Cell::new(0);
         let mut written = Vec::new();
         let check = || {
@@ -242,6 +253,72 @@ mod tests {
         assert_eq!(checks.get(), 2);
         // Five complete Backspaces. Shift and the letter start the next batch.
         assert_eq!(written.len(), 20 * std::mem::size_of::<input_event>());
+    }
+
+    #[test]
+    fn an_incomplete_shift_chord_is_rejected_without_typing() {
+        let mut map = LayoutMap::new();
+        map.insert(35, 'р', 'Р');
+        let events = replacement_events(&map, 0, "Р").unwrap();
+        let mut written = Vec::new();
+        let result = send(
+            &mut written,
+            &events[..4],
+            Some(&|| panic!("must reject a broken chord before starting a batch")),
+        );
+        assert!(matches!(result, Err(PlatformError::Malformed(_))));
+        assert!(written.is_empty());
+    }
+
+    #[test]
+    fn long_replacements_pace_complete_keystrokes_and_check_each_batch() {
+        let map = crate::keymap::build_for_code("ru+mac").unwrap();
+        let events = replacement_events(&map, 12, "приветпривет").unwrap();
+        let mut written = Vec::new();
+        let checks = std::cell::RefCell::new(Vec::new());
+        send(
+            &mut written,
+            &events,
+            Some(&|| {
+                checks.borrow_mut().push(std::time::Instant::now());
+                Ok(())
+            }),
+        )
+        .unwrap();
+        let checks = checks.into_inner();
+        assert_eq!(checks.len(), 4);
+        assert!(checks
+            .windows(2)
+            .all(|pair| pair[1].duration_since(pair[0]) >= Duration::from_millis(1)));
+        assert_eq!(
+            written.len(),
+            events.len() * std::mem::size_of::<input_event>()
+        );
+    }
+
+    #[test]
+    fn a_short_word_and_its_replacement_share_a_write() {
+        let map = crate::keymap::build_for_code("ru+mac").unwrap();
+        for (count, text) in [(6, "привет"), (7, "Привет ")] {
+            let events = replacement_events(&map, count, text).unwrap();
+            assert!(events.len() < 64);
+            let checks = std::cell::Cell::new(0);
+            let mut written = Vec::new();
+            send(
+                &mut written,
+                &events,
+                Some(&|| {
+                    checks.set(checks.get() + 1);
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            assert_eq!(checks.get(), 1);
+            assert_eq!(
+                written.len(),
+                events.len() * std::mem::size_of::<input_event>()
+            );
+        }
     }
 
     #[test]

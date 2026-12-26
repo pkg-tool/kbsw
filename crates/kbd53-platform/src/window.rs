@@ -61,6 +61,12 @@ pub trait ActiveAppObserver: Send {
     /// Return the current context. An error must invalidate pending edits.
     fn focus(&mut self) -> Result<Focus, PlatformError>;
 
+    /// A background observation may wait for a desktop menu to open.
+    /// An actual edit still needs a fresh, timely context check.
+    fn idle_focus(&mut self) -> Result<Focus, PlatformError> {
+        self.focus()
+    }
+
     /// Desktops that return input source and window together can avoid
     /// another round trip and a race with a per-window layout change.
     fn context(&mut self) -> Result<(Focus, Option<String>), PlatformError> {
@@ -84,14 +90,15 @@ pub trait ActiveAppObserver: Send {
     /// Reserve each command independently. Empty controls release both.
     fn controls_changed(&mut self, _keys: Shortcuts) {}
 
-    /// A failed reservation must not modify the selection while another
-    /// application is handling a shortcut such as F12.
-    fn case_key_available(&self, _code: u32) -> bool {
-        true
+    /// Return the keys the desktop actually accepted, by role. A failed
+    /// grab must leave both the keystroke and the text to its owner.
+    fn active_shortcuts(&self, requested: Shortcuts) -> Shortcuts {
+        requested
     }
 
     /// Only clicks inside our own panel preserve the application's caret.
-    fn on_panel(&self) -> bool {
+    /// Pass the hardware event time for clicks, or None for a focus check.
+    fn on_panel(&self, _event: Option<Instant>) -> bool {
         false
     }
 }

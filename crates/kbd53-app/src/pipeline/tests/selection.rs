@@ -58,6 +58,27 @@ fn highlight(h: &mut TestHarness) {
 }
 
 #[test]
+fn a_repeated_selection_shortcut_uses_the_layout_from_before_the_interruption() {
+    let mut h = typing_with_german();
+    h.state.window = Box::new(Selected::new("Y"));
+    highlight(&mut h);
+    queue_input_on_switch(&mut h);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(h.state.current_layout, LayoutId(8));
+    assert!(h.calls.lock().unwrap().is_empty());
+    h.state.processed = 1;
+    // Y on US is Z on German. Reinterpreting it using the intermediate
+    // keyboard would convert the wrong physical key to Cyrillic.
+    h.state.window = Box::new(Selected::new("Y"));
+    h.type_keys(&[PAUSE]);
+    assert_eq!(*h.calls.lock().unwrap(), [Text("Н".into())]);
+    assert_eq!(h.state.current_layout, RU);
+    assert_eq!(undo(&mut h.state).unwrap(), "undone");
+    assert_eq!(h.state.current_layout, LayoutId(8));
+    assert_eq!(h.calls.lock().unwrap().last(), Some(&Text("Z".into())));
+}
+
+#[test]
 fn configured_shortcut_replaces_the_selection_even_without_typing_history() {
     for (hotkey, keys) in [
         (Hotkey::DoubleShift, &[42, 42][..]),

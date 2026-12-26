@@ -9,6 +9,7 @@ import St from 'gi://St';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import IBus from 'gi://IBus';
+import * as IBusManager from 'resource:///org/gnome/shell/misc/ibusManager.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Keyboard from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -17,7 +18,9 @@ const HINTS = {
     ru: new Map([
         ['excluded', 'Исходная раскладка отключена для ручного исправления'],
         ['ambiguous', 'Выберите исходную раскладку и выделите текст снова'],
-        ['case-unavailable', 'Клавишу регистра не удалось зарезервировать'],
+        ['word-unavailable', 'Клавиша исправления недоступна. Выберите другую в настройках'],
+        ['case-unavailable', 'Клавиша регистра недоступна. Выберите другую в настройках'],
+        ['restricted', 'Здесь исправления недоступны. Перейдите в обычное поле ввода'],
         ['case-layout', 'Выберите раскладку выделенного текста'],
         ['app-off', 'В этом приложении исправления отключены'],
         ['app-manual', 'В этом приложении доступно только ручное исправление'],
@@ -27,7 +30,9 @@ const HINTS = {
     en: new Map([
         ['excluded', 'Source layout is excluded from manual fixes'],
         ['ambiguous', 'Choose the source layout and select the text again'],
-        ['case-unavailable', 'Could not reserve the case-toggle key'],
+        ['word-unavailable', 'Fix key unavailable. Choose another key in Settings'],
+        ['case-unavailable', 'Case key unavailable. Choose another key in Settings'],
+        ['restricted', 'Fixes unavailable here. Focus a regular text field'],
         ['case-layout', 'Choose the layout for the selected text'],
         ['app-off', 'Fixes are disabled in this app'],
         ['app-manual', 'Only manual fixes are allowed in this app'],
@@ -48,6 +53,14 @@ function preferEnglish() {
 }
 
 const KEY_CODES = new Map([['Pause', 119], ['F12', 88]]);
+const KEY_NAMES = new Map([...KEY_CODES].map(([key, code]) => [code, key]));
+
+function privateField() {
+    const purpose = Main.inputMethod?._purpose;
+    const hints = Main.inputMethod?._hints ?? 0;
+    return purpose === IBus.InputPurpose.PASSWORD || purpose === IBus.InputPurpose.PIN ||
+        (hints & (IBus.InputHints.PRIVATE | IBus.InputHints.HIDDEN_TEXT)) !== 0;
+}
 
 const iface = `<node>
   <interface name="org.gnome.Shell.Extensions.Kbd53">
@@ -61,8 +74,13 @@ const iface = `<node>
     <method name="OnPanel">
       <arg type="b" direction="out" name="inside"/>
     </method>
-    <method name="CaseKey">
-      <arg type="u" direction="out" name="code"/>
+    <method name="OnPanelAt">
+      <arg type="t" direction="in" name="pressed"/>
+      <arg type="b" direction="out" name="inside"/>
+    </method>
+    <method name="Bindings">
+      <arg type="u" direction="out" name="word"/>
+      <arg type="u" direction="out" name="caseKey"/>
     </method>
     <method name="LayoutSettings">
       <arg type="a(ss)" direction="out" name="sources"/>
@@ -160,6 +178,36 @@ export default class Kbd53 extends Extension {
             if (this._watchedOwner)
                 this._service.emit_signal('FocusChanged', null);
         });
+        // A client may reuse one Clutter input object across fields. Shell
+        // reports focus-out for both real and dummy IBus contexts, but only
+        // real ones produce focus-in. Count the first loss, including a move
+        // to a non-editable control. Preserve the word while our menu is open.
+        this._ibus = IBusManager.getIBusManager?.();
+        this._ibusFocused = !!Main.inputMethod?.currentFocus;
+        this._fieldIn = this._ibus?.connect('focus-in', () => {
+            this._ibusFocused = true;
+        });
+        this._fieldOut = this._ibus?.connect('focus-out', () => {
+            if (!this._ibusFocused)
+                return;
+            this._ibusFocused = false;
+            if (this._button?.menu.isOpen)
+                return;
+            this._fieldChanged();
+        });
+        // XKB-only sessions may have no IBus panel. Clutter still reports
+        // entering or leaving a private field, even when Tab cleared the
+        // previous word before the client published its new input purpose.
+        let sensitive = privateField();
+        const checkPrivacy = () => {
+            const current = privateField();
+            if (sensitive === current)
+                return;
+            sensitive = current;
+            this._fieldChanged();
+        };
+        this._purposeChanged = Main.inputMethod.connect('notify::content-purpose', checkPrivacy);
+        this._hintsChanged = Main.inputMethod.connect('notify::content-hints', checkPrivacy);
         this._bin = '/usr/bin';
         const location = this.dir.get_child('bin-dir');
         if (location.query_exists(null)) {
@@ -206,10 +254,13 @@ export default class Kbd53 extends Extension {
         });
         menu.connect('menu-closed', () => this._afterClose());
         this._panelClick = 0;
+        this._panelEvent = null;
         for (const actor of [this._button, menu.actor]) {
             actor.connect('captured-event', (_, event) => {
-                if ([Clutter.EventType.BUTTON_PRESS, Clutter.EventType.TOUCH_BEGIN].includes(event.type()))
+                if ([Clutter.EventType.BUTTON_PRESS, Clutter.EventType.TOUCH_BEGIN].includes(event.type())) {
                     this._panelClick = GLib.get_monotonic_time();
+                    this._panelEvent = event.get_time() || Math.trunc(this._panelClick / 1000);
+                }
                 return Clutter.EVENT_PROPAGATE;
             });
         }
@@ -238,14 +289,26 @@ export default class Kbd53 extends Extension {
             });
         this._subscription = Gio.DBus.session.signal_subscribe(daemon,
             'org.gnome.Shell.Extensions.Kbd53', 'Changed', '/org/gnome/Shell/Extensions/Kbd53',
-            null, Gio.DBusSignalFlags.NONE, () => this._refresh());
+            null, Gio.DBusSignalFlags.NONE, (_bus, sender, _path, _iface, _name, args) => {
+                if (this._daemonOwner && sender === this._daemonOwner &&
+                    args.get_type_string() === '(uu)') {
+                    const [word, caseKey] = args.deepUnpack();
+                    this._bindHotkeys(KEY_NAMES.get(word), KEY_NAMES.get(caseKey));
+                }
+                this._refresh();
+            });
     }
 
     disable() {
         Main.inputMethod.disconnect(this._inputChanged);
+        Main.inputMethod.disconnect(this._purposeChanged);
+        Main.inputMethod.disconnect(this._hintsChanged);
         this._selection.disconnect(this._ownerChanged);
         this._selection = null;
         global.display.disconnect(this._focusChanged);
+        this._ibus?.disconnect(this._fieldIn);
+        this._ibus?.disconnect(this._fieldOut);
+        this._ibus = null;
         this._manager.disconnect(this._sourceChanged);
         this._manager.disconnect(this._sourcesChanged);
         this._inputSettings.disconnect(this._settingsChanged);
@@ -266,6 +329,12 @@ export default class Kbd53 extends Extension {
         this._service?.unexport();
         this._service = null;
         this._manager = null;
+    }
+
+    _fieldChanged() {
+        this._focusToken++;
+        if (this._watchedOwner)
+            this._service.emit_signal('FocusChanged', null);
     }
 
     _executable(name) {
@@ -373,8 +442,9 @@ export default class Kbd53 extends Extension {
         }
     }
 
-    CaseKey() {
-        return KEY_CODES.get(this._bindings.get('case')?.key) ?? 0;
+    Bindings() {
+        const code = role => KEY_CODES.get(this._bindings.get(role)?.key) ?? 0;
+        return [code('word'), code('case')];
     }
 
     _command(...args) {
@@ -441,7 +511,7 @@ export default class Kbd53 extends Extension {
         const automatic = field('auto') === 'true';
         this._paused = field('paused') === 'true';
         this._remember = field('memory') === 'on';
-        const enabled = field('mode') !== 'off';
+        const enabled = field('mode') !== 'off' && field('blocked') !== 'true';
         const autoHere = automatic && field('mode') !== 'manual';
         const mode = this._paused ? this._t('Пауза', 'Paused')
             : !enabled ? this._t('Отключено', 'Disabled')
@@ -467,11 +537,15 @@ export default class Kbd53 extends Extension {
             ? this._t('Продолжить', 'Resume')
             : this._t('Приостановить', 'Pause');
         this._quit.label.text = this._t('Остановить kbd53', 'Stop kbd53');
-        const key = field('hotkey');
-        if (running && !this._paused && field('shortcuts') !== 'false')
-            this._bindHotkeys(key, field('case_key'));
-        else
-            this._bindHotkeys();
+        const active = running && !this._paused && field('shortcuts') !== 'false';
+        const word = active ? field('hotkey') : null;
+        const caseKey = active ? field('case_key') : null;
+        this._bindHotkeys(word, caseKey);
+        // STATUS was produced before this refresh changed the grabs.
+        // Show only combinations we actually own after the attempt.
+        const wordBusy = KEY_CODES.has(word) && !this._bindings.has('word');
+        const caseBusy = KEY_CODES.has(caseKey) && !this._bindings.has('case');
+        const key = wordBusy ? null : word;
         const hotkey = key && key.toLowerCase() !== 'off' ? key : '';
         const wordKey = key === 'DoubleShift' ? this._t('2× левый Shift', '2× Left Shift') : hotkey;
         const undoKey = key === 'DoubleShift'
@@ -485,7 +559,12 @@ export default class Kbd53 extends Extension {
         const hasOffer = /^\d{1,20}$/.test(rawOffer) && BigInt(rawOffer) > 0n &&
             BigInt(rawOffer) <= 0xffffffffffffffffn;
         const hints = this._english ? HINTS.en : HINTS.ru;
-        const hintText = running ? (hints.get(field('hint')) ?? '') : '';
+        let hint = field('hint');
+        if (hint === 'word-unavailable' || hint === 'case-unavailable')
+            hint = null;
+        if ((!hint || hint === 'none') && (wordBusy || caseBusy))
+            hint = wordBusy ? 'word-unavailable' : 'case-unavailable';
+        const hintText = running ? (hints.get(hint) ?? '') : '';
         this._hint.label.text = hintText;
         this._hint.visible = !!hintText;
         this._badge.visible = hasOffer;
@@ -503,6 +582,20 @@ export default class Kbd53 extends Extension {
             this._word.setSensitive(integrated && !this._paused && field('can_word') === 'true');
             this._undo.setSensitive(integrated && !this._paused && field('can_undo') === 'true');
         }
+    }
+
+    OnPanelAt(pressed) {
+        const now = GLib.get_monotonic_time();
+        const age = now - pressed;
+        if (!pressed || age < 0 || age > 400000)
+            return false;
+        // A fresh evdev request can precede Clutter capture. Once the
+        // pointer may have moved, require a matching captured event.
+        if (age < 50000)
+            return this.OnPanel();
+        // Clutter timestamps wrap at 32 bits of monotonic milliseconds.
+        return this._panelEvent !== null && now - this._panelClick < 450000 &&
+            Math.abs((Math.trunc(pressed / 1000) - this._panelEvent) | 0) < 50;
     }
 
     OnPanel() {
@@ -584,11 +677,6 @@ export default class Kbd53 extends Extension {
         const ready = source?.type === 'xkb' &&
             (!keyboard || !('currentLayout' in keyboard) || applied?.id === source.id) &&
             !keyboard?.isExternal?.();
-        const purpose = Main.inputMethod?._purpose;
-        const hints = Main.inputMethod?._hints ?? 0;
-        const sensitive = purpose === IBus.InputPurpose.PASSWORD ||
-            purpose === IBus.InputPurpose.PIN ||
-            (hints & (IBus.InputHints.PRIVATE | IBus.InputHints.HIDDEN_TEXT)) !== 0;
         // Shell 46 returns the stage itself when no Shell widget owns focus.
         // Newer versions return null. An actual Shell widget must still block.
         const focus = global.stage.get_key_focus();
@@ -600,7 +688,7 @@ export default class Kbd53 extends Extension {
         const allowed = settled && !!window && !Main.sessionMode.isLocked &&
             !Main.sessionMode.isGreeter && !Main.overview.visible &&
             !Main.modalCount && (!focus || focus === global.stage) &&
-            !keyboard?.isLocked?.() && !sensitive;
+            !keyboard?.isLocked?.() && !privateField();
         const app = window?.get_gtk_application_id() ?? window?.get_wm_class() ?? '';
         // Some clients expose separate input objects for individual fields.
         // Comparing identity requires neither surrounding text nor a title.

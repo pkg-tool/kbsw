@@ -139,9 +139,9 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Cmd::Doctor => return Ok(setup::doctor(&kbd53_config::load(cli.config.as_deref())?)),
         #[cfg(target_os = "linux")]
         Cmd::Configure { .. } => {
-            setup::configure_permissions()?;
+            let mut relogin = setup::configure_permissions()?;
             if extension::is_gnome() {
-                extension::enable()?;
+                relogin |= extension::enable()?;
             }
             if LoginItem::new()?.refresh()? {
                 println!(
@@ -153,24 +153,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 );
             }
             let ui = std::env::current_exe()?.with_file_name("kbd53-ui");
-            if ui == std::path::Path::new("/usr/bin/kbd53-ui") {
-                println!(
-                    "{}",
-                    tr(
-                        "Откройте kbd53 в меню приложений и нажмите «Запустить».",
-                        "Open kbd53 in the app launcher and click Start."
-                    )
-                );
-            } else {
-                println!(
-                    "{}",
-                    tr_format!(
-                        "Откройте {} и нажмите «Запустить».",
-                        "Open {} and click Start.",
-                        ui.display()
-                    )
-                );
-            }
+            println!("{}", configure_next_step(&ui, relogin));
             return Ok(true);
         }
         #[cfg(target_os = "linux")]
@@ -308,5 +291,67 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
     } else {
         eprintln!("{result}");
         Ok(false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_next_step(ui: &std::path::Path, relogin: bool) -> String {
+    let packaged = ui == std::path::Path::new("/usr/bin/kbd53-ui");
+    match (relogin, packaged) {
+        (true, true) => tr(
+            "После повторного входа откройте kbd53 в меню приложений и нажмите «Запустить».",
+            "After signing back in, open kbd53 in the app launcher and click Start.",
+        )
+        .into(),
+        (true, false) => tr_format!(
+            "После повторного входа откройте {} и нажмите «Запустить».",
+            "After signing back in, open {} and click Start.",
+            ui.display()
+        ),
+        (false, true) => tr(
+            "Откройте kbd53 в меню приложений и нажмите «Запустить».",
+            "Open kbd53 in the app launcher and click Start.",
+        )
+        .into(),
+        (false, false) => tr_format!(
+            "Откройте {} и нажмите «Запустить».",
+            "Open {} and click Start.",
+            ui.display()
+        ),
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::configure_next_step;
+    use std::path::Path;
+
+    #[test]
+    fn configure_next_step_requires_relogin_only_when_pending() {
+        let deb = Path::new("/usr/bin/kbd53-ui");
+        let portable = Path::new("/opt/kbd53/bin/kbd53-ui");
+
+        kbd53_i18n::Language::English.apply();
+        assert_eq!(
+            configure_next_step(deb, true),
+            "After signing back in, open kbd53 in the app launcher and click Start."
+        );
+        assert_eq!(
+            configure_next_step(portable, true),
+            "After signing back in, open /opt/kbd53/bin/kbd53-ui and click Start."
+        );
+        assert_eq!(
+            configure_next_step(deb, false),
+            "Open kbd53 in the app launcher and click Start."
+        );
+        assert_eq!(
+            configure_next_step(portable, false),
+            "Open /opt/kbd53/bin/kbd53-ui and click Start."
+        );
+
+        kbd53_i18n::Language::Russian.apply();
+        assert!(configure_next_step(deb, true).starts_with("После повторного входа"));
+        assert!(configure_next_step(portable, true).contains("/opt/kbd53/bin/kbd53-ui"));
+        assert!(configure_next_step(deb, false).starts_with("Откройте kbd53"));
     }
 }

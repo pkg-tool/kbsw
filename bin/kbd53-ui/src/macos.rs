@@ -84,17 +84,27 @@ pub fn quit() {
 pub fn update_menu(state: &State, reveal: bool) {
     let active = state.status.as_ref();
     let english = is_english();
-    let hint = match active.map(|s| s.hotkey) {
-        Some(Hotkey::DoubleShift) => tr(
-            "2× левый Shift · отмена 2× правый",
-            "2× Left Shift · undo 2× Right",
-        ),
-        Some(Hotkey::F12) => tr("F12 · отмена Shift+F12", "F12 · undo Shift+F12"),
-        Some(Hotkey::Pause) => tr("F15 · отмена Shift+F15", "F15 · undo Shift+F15"),
-        Some(Hotkey::Off) => tr("Клавиша слова отключена", "Word shortcut disabled"),
+    let hint = match active {
         None => tr("Служба остановлена", "Service stopped"),
+        Some(s) if !s.allows_fixes() => s.mode_title(),
+        Some(s) if !s.word_available => tr(
+            "Клавиша исправления недоступна",
+            "Word shortcut unavailable",
+        ),
+        Some(s) => match s.hotkey {
+            Hotkey::DoubleShift => tr(
+                "2× левый Shift · отмена 2× правый",
+                "2× Left Shift · undo 2× Right",
+            ),
+            Hotkey::F12 => tr("F12 · отмена Shift+F12", "F12 · undo Shift+F12"),
+            Hotkey::Pause => tr("F15 · отмена Shift+F15", "F15 · undo Shift+F15"),
+            Hotkey::Off => tr("Клавиша исправления отключена", "Word shortcut disabled"),
+        },
     };
-    let hint = match active.and_then(|s| s.case_key) {
+    let hint = match active
+        .filter(|s| s.allows_fixes() && s.case_available)
+        .and_then(|s| s.case_key)
+    {
         Some(key @ (Hotkey::Pause | Hotkey::F12)) => {
             let name = key.name();
             tr_format!("{hint} · регистр {name}", "{hint} · case {name}")

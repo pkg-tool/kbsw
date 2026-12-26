@@ -341,6 +341,16 @@ impl TestHarness {
             };
             self.key(code, EventKind::Press, modifiers);
             self.key(code, EventKind::Release, ModState::NONE);
+            // These are separate, deliberate shortcut gestures. Tests
+            // of key rollover use key() and advance the timer explicitly.
+            if self
+                .state
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.ready.is_some() && matches!(p.action, Action::Word(_)))
+            {
+                self.state.finish_pending().unwrap();
+            }
         }
         // Simulate the timer firing once the sequence has settled.
         if self
@@ -611,6 +621,134 @@ fn manual_correction_never_replaces_just_a_history_fragment() {
         *h.calls.lock().unwrap(),
         [Backspace(7), Text("привет ".into())]
     );
+}
+
+#[test]
+fn an_unconfirmed_hardware_toggle_blocks_both_word_and_undo_before_switching() {
+    for undoing in [false, true] {
+        let mut h = typing();
+        h.state.layout_toggle_keys = vec![CAPS];
+        h.type_keys(&GHBDTN);
+        if undoing {
+            h.type_keys(&[PAUSE]);
+        }
+        h.type_keys(&[CAPS, CAPS]);
+        assert_eq!(h.state.last_word.is_some(), !undoing);
+        assert_eq!(h.state.undo.is_some(), undoing);
+        // The desktop still reports the intermediate group. A new
+        // activation would mask the missing second acknowledgement.
+        *h.active.lock().unwrap() = if undoing { US } else { RU };
+        h.calls.lock().unwrap().clear();
+        h.switches.lock().unwrap().clear();
+        let result = if undoing {
+            undo(&mut h.state)
+        } else {
+            apply_word(&mut h.state, 1)
+        };
+        assert!(result.is_err());
+        assert!(h.switches.lock().unwrap().is_empty());
+        assert!(h.calls.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_transient_match_cannot_authorize_deletion_before_the_group_settles() {
+    // The first reply matches by chance. The second sample reveals a
+    // different group. Force a new observation period for the final match.
+    struct Lagging {
+        reads: Arc<AtomicU64>,
+        settles: bool,
+    }
+
+    impl LayoutController for Lagging {
+        fn list(&self) -> Result<Vec<Layout>, PlatformError> {
+            unreachable!()
+        }
+
+        fn current(&self) -> Result<LayoutId, PlatformError> {
+            let read = self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(if read == 0 || (read >= 2 && self.settles) {
+                US
+            } else {
+                RU
+            })
+        }
+
+        fn confirmation_window(&self) -> Duration {
+            Duration::from_millis(1)
+        }
+
+        fn switch_to(
+            &mut self,
+            _: LayoutId,
+            _: u64,
+            _: &mut dyn InputInjector,
+        ) -> Result<(), PlatformError> {
+            panic!("must not send a synthetic toggle in response to a transient match")
+        }
+    }
+
+    let mut h = typing();
+    h.state.layout_toggle_keys = vec![CAPS];
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[CAPS, CAPS]);
+    assert!(!h.state.confirm_toggle_burst(Duration::ZERO));
+    let reads = Arc::new(AtomicU64::new(0));
+    h.state.layout_ctl = Box::new(Lagging {
+        reads: reads.clone(),
+        settles: false,
+    });
+    assert!(h.state.confirm_toggle_burst(Duration::ZERO));
+    assert!(!h.state.confirm_toggle_burst(TOGGLE_GRACE));
+    h.state.layout_known = false;
+    assert!(!h.state.confirm_toggle_burst(Duration::ZERO));
+    h.state.layout_known = true;
+    h.state.toggle_count = 1;
+    assert!(!h.state.confirm_toggle_burst(Duration::ZERO));
+    h.state.toggle_count = 2;
+    h.state.cfg.detection.switch_settle_ms = 20;
+    assert!(apply_word(&mut h.state, 1).is_err());
+    assert!(reads.load(Ordering::Relaxed) >= 2);
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert!(h.state.undo.is_none());
+
+    reads.store(0, Ordering::Relaxed);
+    h.state.layout_ctl = Box::new(Lagging {
+        reads: reads.clone(),
+        settles: true,
+    });
+    h.state.cfg.detection.switch_settle_ms = 250;
+    edit::confirm_layout(&mut h.state, US).unwrap();
+    assert!(reads.load(Ordering::Relaxed) >= 4);
+    assert!(h.state.last_toggle.is_none());
+
+    // The mandatory observation interval still applies with a zero
+    // optional wait. A third physical toggle predicts the other group.
+    h.state.cfg.detection.switch_settle_ms = 0;
+    edit::confirm_layout(&mut h.state, US).unwrap();
+    let now = Instant::now();
+    for _ in 0..3 {
+        h.state.observe_toggle(now);
+    }
+    assert_eq!(h.state.current_layout, RU);
+    assert!(h.state.confirm_toggle_burst(Duration::ZERO));
+    let mut three = typing_with_german();
+    three.state.layout_ctl = h.state.layout_ctl;
+    three.state.toggle_count = 3;
+    assert!(!three.state.confirm_toggle_burst(Duration::ZERO));
+}
+
+#[test]
+fn fresh_input_cancels_the_wait_for_a_stale_three_layout_read() {
+    let mut h = typing_with_german();
+    h.state.cfg.detection.switch_settle_ms = 400;
+    h.state.observe_toggle(Instant::now());
+    h.state
+        .latest
+        .store(h.state.processed + 1, Ordering::Release);
+    assert!(h.state.refresh_context().is_err());
+    assert!(h.state.last_toggle.is_some());
+    assert!(h.calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -930,16 +1068,21 @@ fn leaving_the_field_and_returning_without_typing_forgets_the_word() {
 
 #[test]
 fn idle_check_skips_active_gestures_and_the_switchers_own_menu() {
-    struct Panel;
+    struct Panel(Arc<Mutex<Vec<bool>>>);
     impl ActiveAppObserver for Panel {
         fn focus(&mut self) -> Result<Focus, PlatformError> {
+            panic!("idle checks should allow time for the menu to open")
+        }
+
+        fn idle_focus(&mut self) -> Result<Focus, PlatformError> {
             Ok(Focus {
                 restricted: true,
                 ..Focus::default()
             })
         }
 
-        fn on_panel(&self) -> bool {
+        fn on_panel(&self, event: Option<Instant>) -> bool {
+            self.0.lock().unwrap().push(event.is_some());
             true
         }
     }
@@ -968,10 +1111,12 @@ fn idle_check_skips_active_gestures_and_the_switchers_own_menu() {
     h.state.queue_shortcut(false, Instant::now());
     h.state.check_idle_focus();
     assert!(h.state.has_history());
-    h.state.window = Box::new(Panel);
+    let panel_probes = Arc::new(Mutex::new(Vec::new()));
+    h.state.window = Box::new(Panel(panel_probes.clone()));
     h.type_keys(&[RawKeyEvent::POINTER]);
     h.type_keys(&[RawKeyEvent::TOUCHPAD]);
     h.state.check_idle_focus();
+    assert_eq!(*panel_probes.lock().unwrap(), [true, true, false]);
     assert!(h.state.pending.is_none());
     assert!(h.state.has_history());
     h.state.window = Box::new(TestWindow(Focus::default()));
@@ -1036,6 +1181,176 @@ fn configured_shortcut_cycles_only_the_last_word_and_undo_reverses_one_step() {
         );
         assert_eq!(*h.switches.lock().unwrap(), [RU, US, RU, US]);
     }
+}
+
+#[test]
+fn cycle_waits_for_a_gap_and_undo_keeps_the_intermediate_word() {
+    for (hotkey, keys) in [
+        (Hotkey::DoubleShift, &[42, 42, 42, 42][..]),
+        (Hotkey::Pause, &[PAUSE, PAUSE][..]),
+        (Hotkey::F12, &[F12, F12][..]),
+    ] {
+        let mut h = typing();
+        h.state.cfg.general.cycle_word = true;
+        h.state.cfg.general.hotkey = hotkey;
+        h.type_keys(&GHBDTN);
+        let mut now = Instant::now();
+        for (i, &code) in keys.iter().enumerate() {
+            for kind in [EventKind::Press, EventKind::Release] {
+                let shifted = code == 42 && kind == EventKind::Press;
+                h.state
+                    .on_key(RawKeyEvent {
+                        raw_code: code,
+                        kind,
+                        modifiers: if shifted {
+                            ModState::SHIFT
+                        } else {
+                            ModState::NONE
+                        },
+                        timestamp: now,
+                    })
+                    .unwrap();
+                let deadline = h.state.pending.as_ref().and_then(|p| p.ready);
+                if kind == EventKind::Press || i == 0 && code == 42 {
+                    assert_eq!(deadline, None);
+                } else {
+                    assert_eq!(deadline, Some(now + Duration::from_millis(40)));
+                }
+                assert!(h.switches.lock().unwrap().is_empty());
+                assert!(h.calls.lock().unwrap().is_empty());
+                now += Duration::from_millis(20);
+            }
+        }
+        h.state.finish_pending().unwrap();
+        assert_eq!(h.state.current_layout, US, "{hotkey:?}");
+        assert!(h.switches.lock().unwrap().is_empty());
+        assert!(h.calls.lock().unwrap().is_empty());
+        assert_eq!(undo(&mut h.state).unwrap(), "undone");
+        assert_eq!(
+            *h.calls.lock().unwrap(),
+            [Backspace(6), Text("привет".into())]
+        );
+    }
+}
+
+#[test]
+fn cycle_never_replays_a_shortcut_after_new_text_or_navigation() {
+    for code in [30, 105, RawKeyEvent::POINTER, 0] {
+        let mut h = typing();
+        h.state.cfg.general.cycle_word = true;
+        h.type_keys(&GHBDTN);
+        h.key(PAUSE, EventKind::Press, ModState::NONE);
+        h.key(PAUSE, EventKind::Release, ModState::NONE);
+        assert!(h.state.pending.as_ref().unwrap().ready.is_some());
+        h.type_keys(&[code]);
+        h.state.finish_pending().unwrap();
+        assert!(h.switches.lock().unwrap().is_empty());
+        assert!(h.calls.lock().unwrap().is_empty());
+    }
+}
+
+// Model a new press while the desktop returns from its first switch.
+// No replacement event has been written at that point.
+fn queue_input_on_switch(h: &mut TestHarness) {
+    struct Arriving {
+        latest: Arc<AtomicU64>,
+        injector: MockInjector,
+    }
+
+    impl InputInjector for Arriving {
+        fn set_layout_context(&mut self, _: &[Layout], _: LayoutId) {
+            self.latest.store(1, Ordering::Release);
+        }
+
+        fn replace(
+            &mut self,
+            count: u32,
+            text: &str,
+            check: &dyn Fn() -> Result<(), PlatformError>,
+        ) -> Result<(), PlatformError> {
+            self.injector.replace(count, text, check)
+        }
+    }
+
+    h.state.injector = Box::new(Arriving {
+        latest: h.state.latest.clone(),
+        injector: MockInjector {
+            log: h.calls.clone(),
+            ..MockInjector::default()
+        },
+    });
+}
+
+fn interrupted_cycle() -> TestHarness {
+    let mut h = typing();
+    h.state.cfg.general.cycle_word = true;
+    h.type_keys(&GHBDTN);
+    queue_input_on_switch(&mut h);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(h.state.current_layout, RU);
+    assert!(h.calls.lock().unwrap().is_empty());
+    let pending = h.state.pending.as_ref().unwrap();
+    assert_eq!(pending.original_keyboard, Some(US));
+    assert_eq!(pending.ready, None);
+    h.state.processed = 1;
+    h
+}
+
+#[test]
+fn repeat_during_switch_finishes_the_cycle_without_erasing_the_word() {
+    let mut h = interrupted_cycle();
+    h.type_keys(&[PAUSE]);
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert_eq!(h.state.current_layout, US);
+    assert_eq!(undo(&mut h.state).unwrap(), "undone");
+    assert_eq!(h.state.current_layout, RU);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(6), Text("привет".into())]
+    );
+}
+
+#[test]
+fn undo_during_switch_restores_the_original_keyboard_without_text_events() {
+    let mut h = interrupted_cycle();
+    h.key(42, EventKind::Press, ModState::SHIFT);
+    h.key(PAUSE, EventKind::Press, ModState::SHIFT);
+    h.key(PAUSE, EventKind::Release, ModState::SHIFT);
+    h.key(42, EventKind::Release, ModState::NONE);
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert_eq!(h.state.current_layout, US);
+    assert!(h.state.pending.is_none() && !h.state.has_history());
+}
+
+#[test]
+fn focus_movement_and_typing_veto_a_retry_after_switching() {
+    for next in [30, 105, RawKeyEvent::POINTER, 0, PAUSE] {
+        let mut h = interrupted_cycle();
+        if next == PAUSE {
+            h.state.window = Box::new(TestWindow(Focus {
+                token: 7,
+                ..Focus::default()
+            }));
+        }
+        h.type_keys(&[next]);
+        h.state.finish_pending().unwrap();
+        assert!(h.calls.lock().unwrap().is_empty());
+        assert_eq!(*h.switches.lock().unwrap(), [RU]);
+        assert!(h.state.pending.is_none());
+    }
+}
+
+#[test]
+fn turning_auto_off_before_the_timer_leaves_the_word_alone() {
+    let mut h = typing();
+    h.type_keys(&GHBDTN);
+    h.key(57, EventKind::Press, ModState::NONE);
+    h.key(57, EventKind::Release, ModState::NONE);
+    assert!(h.state.pending.as_ref().unwrap().ready.is_some());
+    h.state.cfg.general.auto = false;
+    h.state.finish_pending().unwrap();
+    assert!(h.switches.lock().unwrap().is_empty());
+    assert!(h.calls.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1131,6 +1446,8 @@ fn cycle_ignores_key_repeat_and_a_disabled_or_unselected_shortcut() {
     h.key(PAUSE, EventKind::Press, ModState::NONE);
     h.key(PAUSE, EventKind::Repeat, ModState::NONE);
     h.key(PAUSE, EventKind::Release, ModState::NONE);
+    assert!(h.state.pending.as_ref().unwrap().ready.is_some());
+    h.state.finish_pending().unwrap();
     assert_eq!(*h.switches.lock().unwrap(), [RU]);
 }
 

@@ -384,8 +384,81 @@ ln -T -- "$tmp" "$1"
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputGroup {
+    Active,
+    PendingRelogin,
+    Missing,
+}
+
+// Query both the running session and the account database. NSS can
+// supply groups that are absent from the local group file.
+fn input_group(
+    user: &str,
+    lookup: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<InputGroup, String> {
+    let member = |groups: &str| groups.split_whitespace().any(|g| g == "input");
+    if member(&lookup(&["-Gn"])?) {
+        Ok(InputGroup::Active)
+    } else if member(&lookup(&["-Gn", "--", user])?) {
+        Ok(InputGroup::PendingRelogin)
+    } else {
+        Ok(InputGroup::Missing)
+    }
+}
+
+/// Explain a failed launch without showing raw service output. This
+/// runs on the control worker and never requests privileges.
+pub fn startup_failure_hint() -> &'static str {
+    failure_hint(keyboards(), uinput(), || {
+        id(&["-un"])
+            .and_then(|user| input_group(&user, id))
+            .unwrap_or(InputGroup::Missing)
+    })
+}
+
+fn failure_hint(
+    keyboards: io::Result<usize>,
+    output: io::Result<()>,
+    membership: impl FnOnce() -> InputGroup,
+) -> &'static str {
+    if matches!(keyboards, Ok(0)) {
+        return tr(
+            "Клавиатура не найдена. Подключите её и нажмите «Запустить».",
+            "No keyboard found. Connect a keyboard and click Start.",
+        );
+    }
+    if matches!(&output, Err(e) if e.kind() == ErrorKind::NotFound) {
+        return tr(
+            "Нет /dev/uinput. Нажмите «Настроить» для загрузки модуля.",
+            "Missing /dev/uinput. Click Set up to load the module.",
+        );
+    }
+    if matches!(keyboards.and(output), Err(e) if e.kind() == ErrorKind::PermissionDenied) {
+        return match membership() {
+            InputGroup::PendingRelogin => tr(
+                "Группа input ещё не активна. Полностью выйдите из сеанса и войдите снова.",
+                "The input group is pending. Sign out completely and sign back in.",
+            ),
+            InputGroup::Active => tr(
+                "Группа input активна, но доступа нет. Проверьте правила udev в «Диагностике».",
+                "Access denied with the input group active. Check udev rules and run Diagnostics.",
+            ),
+            InputGroup::Missing => tr(
+                "Нет доступа к устройствам ввода. Нажмите «Настроить» или выполните kbd53 configure.",
+                "Device access denied. Click Set up or run kbd53 configure.",
+            ),
+        };
+    }
+    tr(
+        "Не удалось запустить службу. Проверьте раскладки и откройте «Диагностику».",
+        "Could not start service. Check your keyboard layouts and open Diagnostics.",
+    )
+}
+
 /// Called only on an explicit request to configure device permissions.
-pub fn configure_permissions() -> Result<(), String> {
+/// Returns `Ok(true)` when signing out and back in is required to activate `input`.
+pub fn configure_permissions() -> Result<bool, String> {
     let user = id(&["-un"])?;
     if user.is_empty() || user.starts_with('-') || user == "root" {
         return Err(tr(
@@ -432,7 +505,7 @@ pub fn configure_permissions() -> Result<(), String> {
                 "Дополнительные права на устройства не требуются.",
                 "No additional device permissions are needed.",
             );
-            return Ok(());
+            return Ok(false);
         }
         Err(e) if e.kind() != ErrorKind::PermissionDenied => {
             return Err(tr_format!(
@@ -443,14 +516,14 @@ pub fn configure_permissions() -> Result<(), String> {
         _ => {}
     }
 
-    let in_input = |groups: &str| groups.split_whitespace().any(|g| g == "input");
-    if in_input(&id(&["-Gn"])?) {
+    let group = input_group(&user, id)?;
+    if group == InputGroup::Active {
         return Err(tr(
             "Группа input уже активна, но доступ к устройствам закрыт. Проверьте правила udev и выполните `kbd53 doctor`.",
             "Device access is still denied with the input group active. Check the udev rules and run `kbd53 doctor`.",
         ).into());
     }
-    if !in_input(&id(&["-Gn", "--", &user])?) {
+    if group == InputGroup::Missing {
         println!("{}", tr_format!(
             "Добавляю {user} в группу input. Она даёт доступ к событиям всех клавиатур, включая ввод паролей.",
             "Adding {user} to the input group. This grants access to keystrokes from all keyboards, including passwords."
@@ -461,5 +534,59 @@ pub fn configure_permissions() -> Result<(), String> {
         "Полностью выйдите из сеанса и войдите снова, чтобы применить группу input. Затем выполните `kbd53 doctor`.",
         "Log out completely and log back in to activate the input group. Then run `kbd53 doctor`.",
     );
-    Ok(())
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_membership_is_distinct_from_the_running_session() {
+        for (session, account, expected) in [
+            ("users input video", "", InputGroup::Active),
+            ("users", "users input", InputGroup::PendingRelogin),
+            ("users", "users input-test", InputGroup::Missing),
+        ] {
+            let group = input_group("tester", |args| match args {
+                ["-Gn"] => Ok(session.to_owned()),
+                ["-Gn", "--", "tester"] => Ok(account.to_owned()),
+                _ => panic!("unexpected lookup"),
+            });
+            assert_eq!(group, Ok(expected));
+        }
+        assert!(input_group("tester", |_| Err("lookup error".into())).is_err());
+    }
+
+    #[test]
+    fn permission_errors_distinguish_setup_pending_login_and_broken_rules() {
+        for (group, marker) in [
+            (InputGroup::Missing, "kbd53 configure"),
+            (InputGroup::Active, "udev"),
+            (
+                InputGroup::PendingRelogin,
+                tr("войдите снова", "sign back in"),
+            ),
+        ] {
+            let denied = || io::Error::new(ErrorKind::PermissionDenied, "private");
+            for hint in [
+                failure_hint(Err(denied()), Ok(()), || group),
+                failure_hint(Ok(1), Err(denied()), || group),
+            ] {
+                assert!(hint.contains(marker));
+                assert!(!hint.contains("private"));
+            }
+        }
+    }
+
+    #[test]
+    fn other_startup_failures_skip_group_lookups() {
+        let unused = || panic!("unexpected group check");
+        let unplugged = failure_hint(Ok(0), Ok(()), unused);
+        assert!(unplugged.contains(tr("Клавиатура", "keyboard")));
+        let missing = failure_hint(Ok(1), Err(ErrorKind::NotFound.into()), unused);
+        assert!(missing.contains("/dev/uinput"));
+        let unknown = failure_hint(Ok(1), Ok(()), unused);
+        assert!(unknown.contains(tr("Диагностик", "Diagnostics")));
+    }
 }

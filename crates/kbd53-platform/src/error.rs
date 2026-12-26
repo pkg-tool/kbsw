@@ -4,6 +4,11 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
+    /// Physical input arrived during preflight, before any text was sent.
+    /// An interrupted write must never return this retryable error.
+    #[error("input queued before correction")]
+    InputQueued,
+
     #[error("permission denied: {0}")]
     PermissionDenied(String),
 

@@ -398,7 +398,20 @@ def selected_case(ui):
     x11.XGrabKey(ui.display, PAUSE + 8, lock_mask, root, False, 1, 1)
     x11.XSync(ui.display, False)
     try:
+        assert cmd("hotkey", "Pause") == "OK hotkey=Pause"
+        assert {"word_available=false", "hint=word-unavailable"}.issubset(cmd("status").split())
+        ui.clear()
+        keyboard.type_keys(GHBDTN)
+        before = keyboard.injected
+        keyboard.tap(PAUSE)
+        keyboard.shift_tap(PAUSE)
+        ui.expect("busy word and undo keys leave the editor in control", "ghbdtn", US)
+        assert keyboard.injected == before and ui.shortcuts == [PAUSE, PAUSE]
+        assert "can_word=false" in cmd("status")
+        ui.shortcuts.clear()
+        assert cmd("hotkey", "F12") == "OK hotkey=F12"
         assert cmd("case-key", "Pause") == "OK case_key=Pause"
+        assert {"word_available=true", "case_available=false", "hint=case-unavailable"}.issubset(cmd("status").split())
         select_all("hello")
         before = keyboard.injected
         keyboard.tap(PAUSE)
@@ -411,6 +424,7 @@ def selected_case(ui):
         x11.XSync(ui.display, False)
     ui.shortcuts.clear()
     assert cmd("case-key", "Pause") == "OK case_key=Pause"
+    assert {"word_available=true", "case_available=true", "hint=none"}.issubset(cmd("status").split())
     for action, key in [("case-key", "F12"), ("hotkey", "Pause")]:
         conflict = subprocess.run(["kbd53", action, key], capture_output=True, timeout=4)
         assert conflict.returncode != 0

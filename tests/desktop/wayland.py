@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import time
 import tomllib
@@ -115,8 +116,11 @@ def clear_gtk(layout=0):
 def click(position):
     probe.Move(*position)
     pump(0.14)
+    # Keep the original evdev timestamp even when Shell holds the
+    # virtual pointer call until it finishes opening the menu.
+    pressed = time.time_ns()
     probe.Click(True)
-    keyboard.event(272, 1)
+    keyboard.event(272, 1, at_ns=pressed)
     pump(0.07)
     probe.Click(False)
     keyboard.event(272, 0)
@@ -129,6 +133,7 @@ def panel(action):
     wait(lambda: menu()["open"])
     assert not ext.Context()[3], "Corrections must stop while a Shell menu is open"
     if action in ("word", "undo"):
+        assert not ext.OnPanelAt(dbus.UInt64(time.monotonic_ns() // 1000 - 750000))
         wait(lambda: menu()[action + "On"])
         probe.Shot("menu-" + action)
         pump(0.15)
@@ -209,7 +214,6 @@ def check_ui():
     ui.wait(timeout=4)
     cmd("cycle", "off")
     cmd("hotkey", "Pause")
-    wait(lambda: menu()["bindings"] == 2)
 
 
 def drag(points, y):
@@ -235,6 +239,9 @@ def drag_gtk_word():
 def check_gtk():
     gtk = launch("gtk", ["python3", "/test/gtk_target.py"], GTK_IM_MODULE="wayland", GTK_A11Y="atspi")
     wait(lambda: text() == "", 5)
+    # There is no focused app between windows. Verify both grabs once
+    # the editor can accept input, before the first keystroke.
+    wait(lambda: menu()["bindings"] == 2)
     pump(0.25)
     cmd("switch", "0")
     type_keys(GHBDTN + [SPACE])
@@ -258,10 +265,31 @@ def check_gtk():
     expect("GTK drag with delayed release", "привет ", "ru+mac")
     shift_tap(119)
     expect("GTK undo drag", "ghbdtn ", "us")
+    cmd("hotkey", "DoubleShift")
+    wait(lambda: menu()["bindings"] == 0)
+    probe.HoldUndo(True)
+    try:
+        cmd("hotkey", "Pause")
+        assert "word_available=false" in cmd("status")
+        wait(lambda: "hint=word-unavailable" in cmd("status") and "недоступна" in menu()["hint"])
+        assert ext.Bindings() == (0, 0) and "Pause" not in menu()["correction"]
+        clear_gtk()
+        before = keyboard.injected
+        type_keys(GHBDTN + [119])
+        shift_tap(119)
+        expect("busy Shift+Pause prevents a partial GNOME grab", "ghbdtn", "us")
+        assert keyboard.injected == before and "can_word=false" in cmd("status")
+    finally:
+        probe.HoldUndo(False)
+    cmd("hotkey", "DoubleShift")
+    cmd("hotkey", "Pause")
+    assert "word_available=true" in cmd("status")
+    wait(lambda: ext.Bindings() == (119, 0) and not menu()["hint"])
     cmd("switch", "0")
     pump(0.1)
     tap(15)  # Tab into Gtk.PasswordEntry
     wait(lambda: not ext.Context()[3])
+    wait(lambda: "hint=restricted" in cmd("status") and menu()["bindings"] == 0)
     before = keyboard.injected
     type_keys(GHBDTN + [SPACE, 119])
     wait(lambda: state().get("title") == "protected-ok")
@@ -407,6 +435,22 @@ def check_selection():
         wait(lambda: menu()["bindings"] == 2)
 
 
+def check_typing_speed():
+    phrase = GHBDTN + [SPACE, 47, 48, 35, SPACE]
+    for hold, gap in [(6, 8), (11, 15), (16, 20), (20, 27), (26, 34), (32, 45), (50, 60)]:
+        clear()
+        for key in phrase:
+            keyboard.stroke(key, 1)
+            pump(hold / 1000)
+            keyboard.stroke(key, 0)
+            pump(gap / 1000)
+        wait(lambda: text() == "привет мир " and state()["layout"] == "ru+mac")
+        pump(0.1)
+        assert text() == "привет мир " and state()["layout"] == "ru+mac"
+        print(f"PASS Two-word phrase, key {hold} ms + gap {gap} ms", repr(text()), state()["layout"])
+    return phrase
+
+
 def check_chromium():
     check_selection()
     type_keys(GHBDTN + [SPACE])
@@ -427,8 +471,9 @@ def check_chromium():
     clear()
     type_keys(GHBDTN)
     expect("Before manual menu", "ghbdtn", "us")
+    probe.DelayNextOpen()
     panel("word")
-    expect("Panel last word", "привет", "ru+mac")
+    expect("Panel last word after slow menu open", "привет", "ru+mac")
     panel("undo")
     expect("Panel undo", "ghbdtn", "us")
     clear()
@@ -475,11 +520,13 @@ def check_chromium():
     clear()
     type_keys(GHBDTN + [42, 42, 42, 42])
     expect("Two quick double Shift gestures wrap to US", "ghbdtn", "us")
+    wait(lambda: "can_undo=true" in cmd("status"))
     type_keys([54, 54])
     expect("Undo after quick gestures restores the intermediate word", "привет", "ru+mac")
     cmd("cycle", "off")
     cmd("hotkey", "F12")
     wait(lambda: menu()["key"] == "F12" and menu()["bindings"] == 2)
+    assert "word_available=true" in cmd("status") and not menu()["hint"]
     clear()
     type_keys(GHBDTN + [88])
     expect("F12 manual shortcut", "привет", "ru+mac")
@@ -520,15 +567,7 @@ def check_chromium():
     assert "paused=false" in cmd("status")
     type_keys(GHBDTN + [SPACE])
     expect("Panel resume", "ghbdtn ghbdtn привет ", "ru+mac")
-    phrase = GHBDTN + [SPACE, 47, 48, 35, SPACE]
-    for hold, gap in [(6, 8), (11, 15), (16, 20), (20, 27), (26, 34), (32, 45), (50, 60)]:
-        clear()
-        for key in phrase:
-            keyboard.stroke(key, 1)
-            pump(hold / 1000)
-            keyboard.stroke(key, 0)
-            pump(gap / 1000)
-        expect(f"Two-word phrase, key {hold} ms + gap {gap} ms", "привет мир ", "ru+mac")
+    phrase = check_typing_speed()
     clear()
     type_keys(phrase + [19, 33, 19, SPACE, 38, 20, 37, 33, SPACE])
     expect("Four consecutive words", "привет мир как дела ", "ru+mac")
@@ -599,19 +638,22 @@ def wait_for_ibus():
     raise AssertionError(("IBus never confirmed the initial US keyboard", state()))
 
 
-def check_ibus_programmatic_focus():
+def check_programmatic_focus():
     # Move focus inside one window without Tab, a click or an app switch.
-    # IBus reports the change of input purpose even if the context ID stays put.
+    # Shell can distinguish two ordinary fields with the same input purpose.
+    # Without the extension we can only rely on IBus reporting a type change.
     import gi
     gi.require_version("Gtk", "4.0")
     from gi.repository import GLib, Gtk
 
+    cmd("hotkey", "DoubleShift")
     cmd("cycle", "on")
     window = Gtk.Window()
     fields = Gtk.Box()
-    entry, private = Gtk.Entry(), Gtk.PasswordEntry()
+    entry = Gtk.Entry()
+    other = Gtk.PasswordEntry() if ibus_only else Gtk.Entry()
     fields.append(entry)
-    fields.append(private)
+    fields.append(other)
     window.set_child(fields)
     previous = keyboard.iterate
     keyboard.iterate = lambda: GLib.MainContext.default().iteration(False)
@@ -626,16 +668,23 @@ def check_ibus_programmatic_focus():
         wait(lambda: entry.get_text() == "привет" and state()["layout"] == "ru+mac")
         wait(lambda: {"can_word=true", "can_undo=true"}.issubset(cmd("status").split()))
         before = keyboard.injected
-        private.grab_focus()
-        wait(lambda: state()["purpose"] == 8)
-        entry.grab_focus_without_selecting()
-        wait(lambda: state()["purpose"] == 0)
+        if not ibus_only:
+            token = ext.Context()[1]
+        other.grab_focus()
+        if ibus_only:
+            wait(lambda: state()["purpose"] == 8)
+        else:
+            wait(lambda: other.get_delegate().has_focus() and ext.Context()[1] != token)
+            assert state()["purpose"] == 0
         wait(lambda: {"can_word=false", "can_undo=false"}.issubset(cmd("status").split()))
+        entry.grab_focus_without_selecting()
+        wait(lambda: entry.get_delegate().has_focus() and state()["purpose"] == 0)
         type_keys([42, 42, 54, 54])
         pump(0.25)
         assert keyboard.injected == before and state()["layout"] == "ru+mac"
-        assert entry.get_text() == "привет"
-        print("PASS silent field change clears the word and undo after double Caps")
+        assert entry.get_text() == "привет" and other.get_text() == ""
+        print("PASS silent field change clears the word and undo after double Caps",
+              "changed purpose" if ibus_only else "same purpose")
     finally:
         window.destroy()
         keyboard.iterate = previous
@@ -686,7 +735,19 @@ def check_without_extension():
             pump(0.016)
             assert keyboard.injected == before, "sent a switch before Caps Lock settled"
             keys(burst)
-            check([], "привет", "ru+mac")
+            # Delay delivery of the virtual toggle too. If Backspace is
+            # already waiting in that batch, the switch was never confirmed.
+            time.sleep(0.015)
+            def relay(events):
+                pressed = {code for code, down in events if down}
+                assert not {58, 14}.issubset(pressed), "deletion before virtual Caps reached Mutter"
+                keys(events)
+            keyboard.keys = relay
+            try:
+                check([], "привет", "ru+mac")
+            finally:
+                keyboard.keys = keys
+            check_typing_speed()
             check_selection()
         finally:
             chrome.terminate()
@@ -747,7 +808,7 @@ def check_without_extension():
         finally:
             gtk.terminate()
             gtk.wait(timeout=4)
-        check_ibus_programmatic_focus()
+        check_programmatic_focus()
         cmd("quit")
         assert daemon.wait(timeout=4) == 0
     finally:
@@ -957,6 +1018,24 @@ def check_three_layouts(layouts, samples, probe_keys):
         expect("cycle", out, layout)
     type_keys([54, 54])
     expect("cycle undo", "Н", "ru+mac")
+    for hotkey, keys, undo_keys in [
+        ("DoubleShift", [42, 42, 42, 42], [54, 54]),
+        ("F12", [88, 88], [88]),
+        ("Pause", [119, 119], [119]),
+    ]:
+        clear()
+        cmd("hotkey", hotkey)
+        wait(lambda: menu()["bindings"] == (0 if hotkey == "DoubleShift" else 2))
+        shift_tap(21)
+        type_keys(keys)
+        expect(f"rapid {hotkey} advances two layouts", "Н", "ru+mac")
+        if hotkey == "DoubleShift":
+            type_keys(undo_keys)
+        else:
+            shift_tap(undo_keys[0])
+        expect(f"rapid {hotkey} undo restores German", "Z", "de")
+    cmd("hotkey", "DoubleShift")
+    wait(lambda: menu()["bindings"] == 0)
     clear()
     type_keys(GHBDTN + [58, 58, 58, 42, 42])
     expect("full hardware cycle keeps the word", "ghbdtn", "de")
@@ -1155,7 +1234,7 @@ def check_settings():
         shot("case")
         control(212, 350)
         wait(lambda: "case_key=F12" in cmd("status") and menu()["caseKey"] == "F12")
-        assert ext.CaseKey() == 88 and menu()["bindings"] == 3
+        assert ext.Bindings() == (119, 88) and menu()["bindings"] == 3
         print("PASS pick a separate key for selection case")
         control(104, 434)  # Dismiss the case shortcut dialog.
         before = config.read_bytes()
@@ -1184,7 +1263,7 @@ def check_settings():
         expect("settings applied without restart", "ghbdtn ", "us")
         type_keys([42, 42])
         expect("manual correction skips German and overrides Keep", "привет ", "ru+mac")
-        wait(lambda: menu()["caseKey"] == "F12" and ext.CaseKey() == 88)
+        wait(lambda: menu()["caseKey"] == "F12" and ext.Bindings()[1] == 88)
         select_left(7)
         tap(88)
         expect("case preserves the keyboard", "ПРИВЕТ ", "ru+mac")
@@ -1512,7 +1591,12 @@ try:
     wait(lambda: state()["inputReady"], 12)
     check_ui()
     check_gtk()
+    if shutil.which("ibus-daemon"):
+        check_programmatic_focus()
+        cmd("cycle", "off")
+        cmd("hotkey", "Pause")
     chrome = browser()
+    wait(lambda: menu()["bindings"] == 2)
     check_chromium()
     cmd("auto", "off")
     cmd("hotkey", "DoubleShift")

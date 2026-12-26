@@ -45,8 +45,8 @@ class Keyboard:
         self.keyboard = os.open("/dev/input/event0", os.O_RDWR | os.O_NONBLOCK)
         self.output = os.open("/dev/uinput", os.O_RDWR | os.O_NONBLOCK)
 
-    def event(self, code, value):
-        seconds, ns = divmod(time.time_ns(), 10**9)
+    def event(self, code, value, *, at_ns=None):
+        seconds, ns = divmod(time.time_ns() if at_ns is None else at_ns, 10**9)
         os.write(self.keyboard, EVENT.pack(seconds, ns // 1000, 1, code, value)
                  + EVENT.pack(seconds, ns // 1000, 0, 0, 0))
 

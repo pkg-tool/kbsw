@@ -316,8 +316,14 @@ impl ActiveAppObserver for Observer {
         self.display.update_grabs(&mut self.grabs, keys);
     }
 
-    fn case_key_available(&self, code: u32) -> bool {
-        KeyGrab::new(Some(code), false).is_some_and(|grab| self.grabs.contains(&grab))
+    fn active_shortcuts(&self, requested: Shortcuts) -> Shortcuts {
+        let held = |code: &u32, undo| {
+            KeyGrab::new(Some(*code), undo).is_some_and(|grab| self.grabs.contains(&grab))
+        };
+        Shortcuts {
+            word: requested.word.filter(|code| held(code, true)),
+            case: requested.case.filter(|code| held(code, false)),
+        }
     }
 
     fn focus(&mut self) -> Result<Focus, PlatformError> {

@@ -230,9 +230,8 @@ impl Settings {
                 tr("Свитчер остановлен", "Stopped"),
                 tr("Запустить", "Start"),
             ),
-            Some(s) if s.paused => (tr("На паузе", "Paused"), tr("Продолжить", "Resume")),
-            Some(s) if s.auto => (tr("Авторежим", "Automatic"), tr("Пауза", "Pause")),
-            Some(_) => (tr("Ручной режим", "Manual"), tr("Пауза", "Pause")),
+            Some(s) if s.paused => (s.mode_title(), tr("Продолжить", "Resume")),
+            Some(s) => (s.mode_title(), tr("Пауза", "Pause")),
         };
         let detail = status
             .map(|s| {
@@ -450,10 +449,21 @@ impl Settings {
                 }
             });
             ui.add_space(6.0);
-            ui.label(tr(
-                "Клавиша исправления слова занята. Отмена совпадает с отменой обычного исправления.",
-                "The word-fix key is reserved. Undo uses the same shortcut.",
-            ));
+            let note = match self.state.status.as_ref() {
+                Some(s) if !s.case_available => tr(
+                    "Эта клавиша недоступна. Выберите другую клавишу регистра.",
+                    "This key is unavailable. Choose a different case shortcut.",
+                ),
+                Some(s) if !s.word_available || word == Hotkey::Off => tr(
+                    "Для отмены выберите доступную клавишу исправления слова.",
+                    "Choose an available word shortcut to enable undo.",
+                ),
+                _ => tr(
+                    "Клавиша исправления слова занята. Отмена совпадает с отменой обычного исправления.",
+                    "The word-fix key is reserved. Undo uses the same shortcut.",
+                ),
+            };
+            ui.label(note);
             ui.add_space(8.0);
             button(ui, tr("Закрыть", "Close"), false)
         });
@@ -469,6 +479,8 @@ impl Settings {
         let cycle = status.map_or(Some(self.state.saved.cycle_word), |s| s.cycle);
         let selected = self.key();
         let case_key = status.and_then(|s| s.case_key);
+        let word_conflict = status.is_some_and(|s| !s.word_available);
+        let case_conflict = status.is_some_and(|s| !s.case_available);
         ui.add_enabled_ui(running && !self.busy, |ui| {
             let title = tr("Автоисправление", "Auto-correct");
             if row(
@@ -494,7 +506,11 @@ impl Settings {
                         None | Some(Hotkey::Off) => tr("Регистр…", "Case…").to_owned(),
                         Some(key) => {
                             let name = key_name(key);
-                            tr_format!("Регистр · {name}", "Case · {name}")
+                            if case_conflict {
+                                tr_format!("Регистр · {name} занят", "Case · {name} unavailable")
+                            } else {
+                                tr_format!("Регистр · {name}", "Case · {name}")
+                            }
                         }
                     };
                     if ui
@@ -543,6 +559,11 @@ impl Settings {
                 }
             });
             let hint = match selected {
+                _ if word_conflict => tr(
+                    "Клавиша недоступна. Выберите другую.",
+                    "Shortcut unavailable. Choose another key.",
+                )
+                .into(),
                 Hotkey::DoubleShift => tr(
                     "2× левый Shift — исправить, 2× правый — отменить",
                     "2× Left Shift to fix, 2× Right Shift to undo",
@@ -561,7 +582,12 @@ impl Settings {
             ui.add_space(2.0);
             ui.separator();
             let title = tr("Раскладки по кругу", "Cycle layouts");
-            let hint = if running && cycle.is_none() {
+            let hint = if word_conflict {
+                tr(
+                    "Для повтора смените клавишу исправления",
+                    "Change the word shortcut to cycle layouts",
+                )
+            } else if running && cycle.is_none() {
                 tr(
                     "Обновите и перезапустите службу kbd53",
                     "Update and restart kbd53 service",
@@ -587,7 +613,7 @@ impl Settings {
             self.state.status.as_ref(),
             self.focused,
         );
-        if field.changed() {
+        if field.changed() || field.gained_focus() {
             self.deadline = Some(Instant::now() + Duration::from_millis(250));
             ui.ctx().request_repaint_after(Duration::from_millis(260));
         }
@@ -810,5 +836,45 @@ impl Settings {
             });
         });
         ui.add_space(6.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::Status;
+
+    #[test]
+    fn status_messages_leave_room_for_pause_at_minimum_window_width() {
+        // The narrowest window still needs both margins, the logo, two
+        // item gaps and the power button on the same row.
+        let available = 456. - 40. - 48. - 16. - 102.;
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            for flags in [
+                "mode=global hint=restricted",
+                "mode=global hint=excluded",
+                "mode=global hint=ambiguous",
+                "mode=global hint=case-layout",
+                "mode=global hint=word-unavailable",
+                "mode=global hint=case-unavailable",
+                "mode=off hint=app-off",
+                "mode=off hint=unknown-off",
+                "mode=manual hint=app-manual",
+                "mode=manual hint=unknown-manual",
+            ] {
+                let status = Status::parse(&format!(
+                    "OK paused=false layout=None app=None events=12 auto=true corrections=1 hotkey=F12 {flags}"
+                ))
+                .unwrap();
+                for (text, size) in [(status.mode_title(), 21.), (status.hint.unwrap(), 13.)] {
+                    let width = ctx.fonts(|fonts| {
+                        let font = egui::FontId::proportional(size);
+                        fonts.layout_no_wrap(text.into(), font, Color32::WHITE).size().x
+                    });
+                    assert!(width <= available, "{text} occupies {width} points");
+                }
+            }
+        });
     }
 }

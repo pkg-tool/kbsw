@@ -1,5 +1,7 @@
 //! Active keyboard layout control.
 
+use std::time::Duration;
+
 use kbd53_core::{Layout, LayoutId};
 
 use crate::{InputInjector, PlatformError};
@@ -17,6 +19,12 @@ pub enum LayoutMemory {
 pub trait LayoutController: Send {
     fn list(&self) -> Result<Vec<Layout>, PlatformError>;
     fn current(&self) -> Result<LayoutId, PlatformError>;
+
+    /// How long the reported group must remain stable after a switch.
+    /// Direct controllers report the committed keymap immediately.
+    fn confirmation_window(&self) -> Duration {
+        Duration::ZERO
+    }
 
     /// Reject a stale snapshot before using its key maps for an edit.
     /// Backends that already do this in `current` need no additional probe.

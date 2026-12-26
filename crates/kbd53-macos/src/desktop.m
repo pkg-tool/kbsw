@@ -42,6 +42,54 @@ static void onMain(dispatch_block_t operation) {
         dispatch_sync(dispatch_get_main_queue(), scoped);
 }
 
+// Mirrors keys::SystemShortcuts. CopySymbolicHotKeys lists system shortcuts
+// only. Never register a temporary global key to probe other applications.
+typedef struct {
+    bool f12, shiftF12, f15, shiftF15;
+} SystemShortcuts;
+
+static SystemShortcuts symbolicKeys(NSArray *bindings) {
+    SystemShortcuts keys = {0};
+    for (NSDictionary *entry in bindings) {
+        if (![entry isKindOfClass:NSDictionary.class]) continue;
+        NSNumber *enabled = entry[(__bridge id)kHISymbolicHotKeyEnabled];
+        NSNumber *code = entry[(__bridge id)kHISymbolicHotKeyCode];
+        NSNumber *modifiers = entry[(__bridge id)kHISymbolicHotKeyModifiers];
+        if (![enabled isKindOfClass:NSNumber.class] || !enabled.boolValue ||
+            ![code isKindOfClass:NSNumber.class] || ![modifiers isKindOfClass:NSNumber.class])
+            continue;
+        // HIToolbox uses Carbon modifiers. Fn can be necessary to reach F12.
+        UInt32 flags = modifiers.unsignedIntValue;
+        if (flags & ~(shiftKey | rightShiftKey | kEventKeyModifierFnMask)) continue;
+        bool shifted = (flags & (shiftKey | rightShiftKey)) != 0;
+        switch (code.integerValue) {
+            case kVK_F12:
+                if (shifted) keys.shiftF12 = true;
+                else keys.f12 = true;
+                break;
+            case kVK_F15:
+                if (shifted) keys.shiftF15 = true;
+                else keys.f15 = true;
+                break;
+        }
+    }
+    return keys;
+}
+
+bool kbd53_system_shortcuts(SystemShortcuts *out) {
+    __block bool available = false;
+    onMain(^{
+        CFArrayRef entries = NULL;
+        OSStatus status = CopySymbolicHotKeys(&entries);
+        NSArray *bindings = CFBridgingRelease(entries);
+        if (status == noErr && bindings) {
+            *out = symbolicKeys(bindings);
+            available = true;
+        }
+    });
+    return available;
+}
+
 // Shutdown can coincide with AppKit leaving its run loop. Releasing a
 // retained object on the main queue must never stall the service thread.
 static void releaseOnMain(dispatch_block_t operation) {
@@ -362,6 +410,28 @@ bool kbd53_desktop_map(void *handle, size_t index, SourceMap *map) {
 }
 
 #ifdef KBD53_NATIVE_CHECK
+bool kbd53_check_symbolic_shortcuts(void) {
+    if (!NSThread.isMainThread) return false;
+    @autoreleasepool {
+        // System Settings may vary between runners. Use deterministic
+        // fixtures to verify the Carbon modifiers and dictionary format.
+        NSDictionary *(^binding)(int, int, bool) = ^(int key, int flags, bool enabled) {
+            return @{(__bridge id)kHISymbolicHotKeyCode: @(key),
+                     (__bridge id)kHISymbolicHotKeyModifiers: @(flags),
+                     (__bridge id)kHISymbolicHotKeyEnabled: @(enabled)};
+        };
+        SystemShortcuts keys = symbolicKeys(@[
+            binding(kVK_F12, shiftKey | kEventKeyModifierFnMask, true),
+            binding(kVK_F12, 0, false), binding(kVK_F12, controlKey, true),
+            binding(kVK_F15, 0, true), binding(kVK_F15, cmdKey | shiftKey, true),
+            binding(kVK_F15, shiftKey, false), binding(kVK_F11, 0, true), @{}
+        ]);
+        if (keys.f12 || !keys.shiftF12 || !keys.f15 || keys.shiftF15) return false;
+        keys = symbolicKeys(@[binding(kVK_F12, 0, true), binding(kVK_F15, shiftKey, true)]);
+        return keys.f12 && !keys.shiftF12 && !keys.f15 && keys.shiftF15;
+    }
+}
+
 // The main-thread test reads installed Apple layouts without enabling them
 // or selecting a different source in the active user session.
 bool kbd53_reference_map(const char *identifier, UInt32 keyboard, SourceMap *map) {

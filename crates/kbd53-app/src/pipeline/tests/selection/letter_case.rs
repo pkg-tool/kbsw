@@ -75,10 +75,10 @@ fn case_rejects_an_unsafe_range_or_an_edit_it_cannot_undo() {
 
 #[test]
 fn a_failed_reservation_cannot_read_the_highlight_or_change_the_word() {
-    struct Occupied;
+    struct Occupied(Shortcuts);
     impl ActiveAppObserver for Occupied {
-        fn case_key_available(&self, _: u32) -> bool {
-            false
+        fn active_shortcuts(&self, _: Shortcuts) -> Shortcuts {
+            self.0
         }
         fn focus(&mut self) -> Result<Focus, PlatformError> {
             Ok(Focus::default())
@@ -93,9 +93,53 @@ fn a_failed_reservation_cannot_read_the_highlight_or_change_the_word() {
     }
     let mut h = typing();
     h.state.cfg.general.case_hotkey = Hotkey::F12;
-    h.state.window = Box::new(Occupied);
+    let word_only = Shortcuts {
+        word: Some(PAUSE),
+        case: None,
+    };
+    let case_only = Shortcuts {
+        word: None,
+        case: Some(F12),
+    };
+    h.state.window = Box::new(Occupied(word_only));
+    let missing = h.state.unavailable_shortcuts();
+    assert_eq!(missing, case_only);
+    assert_eq!(h.state.status_hint(missing), "case-unavailable");
+    h.state.hint = Some((Instant::now(), "ambiguous"));
+    assert_eq!(h.state.status_hint(missing), "ambiguous");
+    h.state.expire(Instant::now() + Duration::from_secs(8));
+    assert_eq!(h.state.status_hint(missing), "case-unavailable");
     highlight(&mut h);
     h.type_keys(&[F12]);
     assert!(h.calls.lock().unwrap().is_empty());
-    assert_eq!(h.state.hint.unwrap().1, "case-unavailable");
+    // The same F12 is still reported in its previous role during a swap.
+    h.state.window = Box::new(Occupied(case_only));
+    h.state.cfg.general.hotkey = Hotkey::F12;
+    h.state.cfg.general.case_hotkey = Hotkey::Off;
+    let missing = h.state.unavailable_shortcuts();
+    assert_eq!(
+        missing,
+        Shortcuts {
+            word: Some(F12),
+            case: None
+        }
+    );
+    assert_eq!(h.state.status_hint(missing), "word-unavailable");
+    highlight(&mut h);
+    h.type_keys(&[F12]);
+    assert!(h.state.selection_gesture.is_none());
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[F12]);
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert!(!h.state.has_history());
+    h.state.cfg.general.hotkey = Hotkey::DoubleShift;
+    assert_eq!(h.state.status_hint(h.state.unavailable_shortcuts()), "none");
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[42, 42]);
+    assert_eq!(h.state.statistics.corrections, 1);
+    h.state.cfg.general.hotkey = Hotkey::F12;
+    h.key(F12, EventKind::Press, ModState::SHIFT);
+    assert!(h.state.pending.is_none());
+    assert!(!h.state.has_history());
+    assert!(h.state.undo.is_none());
 }

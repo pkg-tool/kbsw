@@ -24,7 +24,9 @@ HINTS = {
     "ru": {
         "excluded": "Исходная раскладка отключена для ручного исправления",
         "ambiguous": "Выберите исходную раскладку и выделите текст снова",
-        "case-unavailable": "Клавишу регистра не удалось зарезервировать",
+        "restricted": "Здесь исправления недоступны",
+        "word-unavailable": "Смените клавишу исправления",
+        "case-unavailable": "Выберите другую клавишу регистра",
         "case-layout": "Выберите раскладку выделенного текста",
         "app-off": "В этом приложении исправления отключены",
         "app-manual": "В этом приложении доступно только ручное исправление",
@@ -34,7 +36,9 @@ HINTS = {
     "en": {
         "excluded": "Source layout is excluded from manual fixes",
         "ambiguous": "Choose the source layout and select the text again",
-        "case-unavailable": "Could not reserve the case-toggle key",
+        "restricted": "Corrections are unavailable here",
+        "word-unavailable": "Choose another word shortcut",
+        "case-unavailable": "Choose another case shortcut",
         "case-layout": "Choose the layout for the selected text",
         "app-off": "Fixes are disabled in this app",
         "app-manual": "Only manual fixes are allowed in this app",
@@ -151,34 +155,53 @@ def main():
 
         def tr(ru, en):
             return en if english else ru
+
+        def available(action):
+            flag = state.get(f"{action}_available")
+            return flag != "false" if flag is not None else state.get("hint") != f"{action}-unavailable"
+
         paused = state.get("paused") == "true"
         automatic = state.get("auto") == "true"
+        app_mode = state.get("mode")
+        hint = state.get("hint")
+        restricted = (not paused and app_mode != "off"
+                      and (hint == "restricted" or state.get("blocked") == "true"
+                           or state.get("shortcuts") == "false"))
+        word_available = available("word")
         mode = tr("Авто", "Auto") if automatic else tr("Вручную", "Manual")
         mode = {
-            "manual": tr("Вручную", "Manual"),
+            "manual": tr("Только вручную", "Manual only"),
             "off": tr("Отключено", "Disabled"),
-        }.get(state.get("mode"), mode)
+        }.get(app_mode, mode)
         if paused:
             mode = tr("Пауза", "Paused")
+            hint = None
+        elif restricted:
+            mode = tr("Ввод ограничен", "Restricted input")
+            hint = "restricted"
+        elif hint in (None, "none", "word-unavailable", "case-unavailable"):
+            hint = None
+            if not word_available:
+                hint = "word-unavailable"
+            elif not available("case"):
+                hint = "case-unavailable"
         count = state.get("corrections", "0")
         title.set_label(
             tr("kbd53 · Не удалось выполнить команду", "kbd53 · Could not run command")
             if failed
             else tr(f"kbd53 · {mode} · Исправлений {count}", f"kbd53 · {mode} · Corrections {count}")
         )
+        show_keys = not paused and not restricted and app_mode != "off" and word_available
         key = {"pause": "Pause", "f12": "F12"}.get(state.get("hotkey", "").lower())
-        off_label = tr("выкл.", "off")
-        word.set_label(
-            tr(
-                f"Последнее слово   {key or off_label}",
-                f"Last word   {key or off_label}",
-            )
-        )
-        undo_key = "Shift+" + key if key else off_label
-        undo.set_label(tr(f"Отмена   {undo_key}", f"Undo   {undo_key}"))
+        undo_key = "Shift+" + key if key else tr("выкл.", "off")
         if state.get("hotkey") == "DoubleShift":
-            word.set_label(tr("Последнее слово   2× левый Shift", "Last word   2× Left Shift"))
-            undo.set_label(tr("Отмена   2× правый Shift", "Undo   2× Right Shift"))
+            key = tr("2× левый Shift", "2× Left Shift")
+            undo_key = tr("2× правый Shift", "2× Right Shift")
+        key = key or tr("выкл.", "off")
+        word.set_label(tr(f"Последнее слово   {key}", f"Last word   {key}") if show_keys else "")
+        undo.set_label(tr(f"Отмена   {undo_key}", f"Undo   {undo_key}") if show_keys else "")
+        word.set_visible(show_keys)
+        undo.set_visible(show_keys)
         password_note.set_label(tr("Поля паролей не распознаются", "Password fields are not detected"))
         pause_note.set_label(
             tr("Перед вводом пароля включайте паузу", "Pause before entering a password")
@@ -199,7 +222,7 @@ def main():
             and 0 < int(raw_offer) <= (1 << 64) - 1
         )
         hints = HINTS["en" if english else "ru"]
-        hint_text = hints.get(state.get("hint", "none"))
+        hint_text = hints.get(hint)
         notice.set_label(hint_text or "")
         notice.set_visible(bool(hint_text))
         settings.set_label(

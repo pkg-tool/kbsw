@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use kbd53_config::{AppMode, AppsConfig};
 
-use super::{Focus, IpcResponse, OrchState};
+use super::{Focus, IpcResponse, OrchState, PlatformError};
 
 impl OrchState {
     pub(super) fn app_id(&self) -> Option<&str> {
@@ -58,6 +58,9 @@ impl OrchState {
         if self.paused {
             return None;
         }
+        if self.focus.restricted {
+            return Some("restricted");
+        }
         match (self.app_mode(), self.app_id().is_some()) {
             (AppMode::Off, true) => Some("app-off"),
             (AppMode::Off, false) => Some("unknown-off"),
@@ -97,8 +100,13 @@ impl OrchState {
     // Desktop activation notifications must be handled even without text
     // history. A newly excluded window should receive its own F12.
     pub(super) fn check_foreground(&mut self) {
-        let focus = match self.window.focus() {
-            Ok(focus) if focus.restricted && self.window.on_panel() => return,
+        let sample = self.window.focus();
+        self.update_foreground(sample);
+    }
+
+    fn update_foreground(&mut self, sample: Result<Focus, PlatformError>) {
+        let focus = match sample {
+            Ok(focus) if focus.restricted && self.window.on_panel(None) => return,
             Ok(focus) => focus,
             Err(_) => Focus {
                 restricted: true,
@@ -120,7 +128,8 @@ impl OrchState {
             || !self.cfg.apps.manual_only.is_empty()
             || !self.cfg.apps.blocklist.is_empty()
         {
-            self.check_foreground();
+            let sample = self.window.idle_focus();
+            self.update_foreground(sample);
         }
     }
 

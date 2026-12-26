@@ -82,22 +82,34 @@ fn check_caret(state: &mut OrchState, expected: Option<LayoutId>) -> Result<(), 
     {
         confirm_layout(state, state.current_layout)?;
     }
-    if !state.held.is_empty() || state.latest.load(Ordering::Acquire) != state.processed {
+    if !state.held.is_empty() {
         return Err(unavailable("input continued during correction"));
+    }
+    if state.latest.load(Ordering::Acquire) != state.processed {
+        return Err(PlatformError::InputQueued);
     }
     Ok(())
 }
 
-fn confirm_layout(state: &mut OrchState, target: LayoutId) -> Result<(), PlatformError> {
+pub(super) fn confirm_layout(state: &mut OrchState, target: LayoutId) -> Result<(), PlatformError> {
     let budget = Duration::from_millis(state.cfg.detection.switch_settle_ms);
+    let window = state.layout_ctl.confirmation_window();
     let start = Instant::now();
+    let mut matched = None;
     loop {
         let current = state.layout_ctl.current();
         if matches!(current, Ok(id) if id == target) {
-            state.last_toggle = None;
-            return Ok(());
+            let now = Instant::now();
+            if now.duration_since(*matched.get_or_insert(now)) >= window {
+                state.last_toggle = None;
+                return Ok(());
+            }
+        } else {
+            // A transient match in a burst of physical switches is not
+            // evidence that the final layout has reached the text field.
+            matched = None;
         }
-        let remaining = budget.saturating_sub(start.elapsed());
+        let remaining = (budget + window).saturating_sub(start.elapsed());
         if remaining.is_zero() {
             current?;
             return Err(unavailable(
@@ -374,7 +386,7 @@ impl LastWord {
         })
     }
 
-    fn selected(state: &OrchState, text: &str) -> Result<Self, SelectionIssue> {
+    fn selected(state: &OrchState, text: &str, keyboard: LayoutId) -> Result<Self, SelectionIssue> {
         if text.chars().count() > MAX_SELECTION_CHARS
             || text.chars().any(char::is_control)
             || !text.chars().any(char::is_alphabetic)
@@ -383,8 +395,7 @@ impl LastWord {
         }
         // A selection may predate this process or use a different alphabet
         // from the active keyboard. Require one source for the entire range.
-        let current = find_layout(&state.layouts, state.current_layout)
-            .map_err(|_| SelectionIssue::Invalid)?;
+        let current = find_layout(&state.layouts, keyboard).map_err(|_| SelectionIssue::Invalid)?;
         let encode = |source: &kbd53_core::Layout| {
             text.chars()
                 .map(|ch| {
@@ -456,6 +467,7 @@ impl LastWord {
         mut self,
         state: &mut OrchState,
         steps: usize,
+        mut keyboard: LayoutId,
         selection: Option<&Selection>,
     ) -> Result<String, PlatformError> {
         let Some((mut target, mut text)) = self.next(state, self.shown)? else {
@@ -466,7 +478,6 @@ impl LastWord {
         };
         // Several complete shortcuts can already be in the input queue.
         // Write once, but undo to the immediately preceding step.
-        let mut keyboard = state.current_layout;
         let mut prior = None;
         for _ in 1..steps {
             let Some(next) = self.next(state, target)? else {
@@ -486,7 +497,16 @@ impl LastWord {
             state.statistics.corrections += u64::from(changed);
             changed
         } else {
-            write_change(state, target, &self.visible, &text)?
+            match write_change(state, target, &self.visible, &text) {
+                Err(PlatformError::InputQueued) => {
+                    // The desktop may already have switched. The word at
+                    // the caret still has its original spelling and keys.
+                    state.clear_sentence();
+                    state.last_word = Some(self);
+                    return Err(PlatformError::InputQueued);
+                }
+                result => result?,
+            }
         };
         let (layout, original) = prior.unwrap_or((self.shown, self.visible));
         state.undo = Some(Undo::new(keyboard, layout, original, &text));
@@ -644,16 +664,25 @@ fn excluded_layout(state: &mut OrchState) -> String {
 }
 
 pub(super) fn apply_word(state: &mut OrchState, steps: usize) -> Result<String, PlatformError> {
+    apply_word_from(state, steps, None)
+}
+
+pub(super) fn apply_word_from(
+    state: &mut OrchState,
+    steps: usize,
+    original_keyboard: Option<LayoutId>,
+) -> Result<String, PlatformError> {
     check_caret(state, None)?;
     state.clear_hint();
+    let keyboard = original_keyboard.unwrap_or(state.current_layout);
     if let Some(gesture) = state.selection_gesture {
         let Some(selection) = state.window.selection(&state.focus, gesture)? else {
             state.clear_history();
             return Ok("nothing to convert".into());
         };
         check_caret(state, Some(state.current_layout))?;
-        return match LastWord::selected(state, &selection.text) {
-            Ok(word) => word.advance(state, steps, Some(&selection)),
+        return match LastWord::selected(state, &selection.text, keyboard) {
+            Ok(word) => word.advance(state, steps, keyboard, Some(&selection)),
             Err(reason) => {
                 state.clear_history();
                 Ok(match reason {
@@ -675,7 +704,7 @@ pub(super) fn apply_word(state: &mut OrchState, steps: usize) -> Result<String, 
     }
     if state.cfg.general.cycle_word {
         return match state.last_word.take().or_else(|| LastWord::capture(state)) {
-            Some(cycle) => cycle.advance(state, steps, None),
+            Some(cycle) => cycle.advance(state, steps, keyboard, None),
             None => Ok("nothing to convert".into()),
         };
     }

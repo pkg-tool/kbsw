@@ -32,6 +32,9 @@ const IBUS: &str = "org.freedesktop.IBus";
 // It can own the global engine while a read-only document has focus.
 const IBUS_FALLBACK_CONTEXT: u32 = 1;
 const TIMEOUT: Duration = Duration::from_millis(150);
+// A menu opening can stall the Shell main loop. Only the background
+// focus poll and click identification can afford to wait through it.
+const PANEL_TIMEOUT: Duration = Duration::from_millis(400);
 const BRIDGE_HELP: &str = "enable the kbd53 GNOME extension and restart kbd53d";
 
 type LayoutSettings = (Vec<(String, String)>, Vec<String>);
@@ -63,7 +66,7 @@ pub fn source_info() -> Result<SourceInfo, PlatformError> {
 
 // GLib and Rust use CLOCK_MONOTONIC on Linux. Send absolute microseconds so
 // a busy Shell or a delayed D-Bus reply cannot change the matching interval.
-fn gesture_times(gesture: SelectionGesture) -> Result<(u64, u64), PlatformError> {
+fn event_times<const N: usize>(events: [Instant; N]) -> Result<[u64; N], PlatformError> {
     let now = Instant::now();
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -77,8 +80,7 @@ fn gesture_times(gesture: SelectionGesture) -> Result<(u64, u64), PlatformError>
         ));
     }
     let micros = ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000;
-    let timestamp = |t| micros.saturating_sub(now.saturating_duration_since(t).as_micros() as u64);
-    Ok((timestamp(gesture.start), timestamp(gesture.end)))
+    Ok(events.map(|t| micros.saturating_sub(now.saturating_duration_since(t).as_micros() as u64)))
 }
 
 impl Shell {
@@ -87,14 +89,14 @@ impl Shell {
             session: SyncConnection::new_session().ok()?,
             xwayland_ibus: OnceLock::new(),
         };
-        shell.context().ok()?;
+        shell.context(TIMEOUT).ok()?;
         Some(shell)
     }
 
-    fn context(&self) -> Result<(String, Focus), PlatformError> {
+    fn context(&self, timeout: Duration) -> Result<(String, Focus), PlatformError> {
         let (source, token, app, allowed): (String, u64, String, bool) = self
             .session
-            .with_proxy(SHELL, PATH, TIMEOUT)
+            .with_proxy(SHELL, PATH, timeout)
             .method_call(BRIDGE, "Context", ())
             .map_err(unavailable)?;
         Ok((
@@ -133,7 +135,7 @@ impl Shell {
         expected: u64,
         gesture: SelectionGesture,
     ) -> Result<Option<Selection>, PlatformError> {
-        let (start, end) = gesture_times(gesture)?;
+        let [start, end] = event_times([gesture.start, gesture.end])?;
         let (x11, token, text): (bool, u64, String) = self
             .session
             .with_proxy(SHELL, PATH, TIMEOUT)
@@ -227,6 +229,20 @@ fn listen(bus: Connection, received: impl Fn(dbus::Message) + Send + 'static) ->
 }
 
 impl Window {
+    fn read_context(&self, timeout: Duration) -> Result<(Focus, Option<String>), PlatformError> {
+        if let Some(session) = &self.session {
+            if !session.active()? {
+                return Ok((anonymous_focus(0), None));
+            }
+        }
+        match &self.control {
+            Control::Shell(shell) => shell
+                .context(timeout)
+                .map(|(source, focus)| (focus, Some(source))),
+            Control::Shortcut { ibus, .. } => Ok((anonymous_focus(ibus.token()), None)),
+        }
+    }
+
     fn connect_primary(&mut self) {
         self.primary = xwayland::Primary::connect().ok();
         self.retry_primary = self
@@ -253,7 +269,7 @@ impl ActiveAppObserver for Window {
         matches!(self.control, Control::Shell(_))
     }
 
-    fn controls_changed(&mut self, _keys: Shortcuts) {
+    fn controls_changed(&mut self, keys: Shortcuts) {
         let Control::Shell(shell) = &self.control else {
             // Only the daemon calls this. CLI and settings probes should
             // never start Xwayland or subscribe to selection changes.
@@ -269,8 +285,15 @@ impl ActiveAppObserver for Window {
             .request_name("org.kbd53.Daemon", false, false, true)
         {
             Ok(RequestNameReply::AlreadyOwner) => {
-                if let Ok(signal) = dbus::Message::new_signal(PATH, BRIDGE, "Changed") {
-                    let _ = shell.session.send(signal);
+                if let Ok(mut signal) = dbus::Message::new_signal(PATH, BRIDGE, "Changed") {
+                    // Send the requested bindings to Shell before answering
+                    // HOTKEY or RESUME. Its next Bindings reply then reflects
+                    // the latest request without waiting for a CLI subprocess.
+                    signal.set_destination(Some(SHELL.into()));
+                    let _ = shell.session.send(
+                        signal
+                            .append2(keys.word.unwrap_or_default(), keys.case.unwrap_or_default()),
+                    );
                 }
             }
             Ok(RequestNameReply::PrimaryOwner) => {}
@@ -278,23 +301,46 @@ impl ActiveAppObserver for Window {
         }
     }
 
-    fn case_key_available(&self, code: u32) -> bool {
+    fn active_shortcuts(&self, requested: Shortcuts) -> Shortcuts {
         let Control::Shell(shell) = &self.control else {
-            return false;
+            // With IBus alone the legacy word key is observed via evdev.
+            // Only Shell can reserve a separate case key on Wayland.
+            return Shortcuts {
+                word: requested.word,
+                case: None,
+            };
         };
-        // Older extensions and failed grabs must leave the key to its owner.
-        let reply: Result<(u32,), _> =
+        let reply =
             shell
                 .session
                 .with_proxy(SHELL, PATH, TIMEOUT)
-                .method_call(BRIDGE, "CaseKey", ());
-        matches!(reply, Ok((actual,)) if actual != 0 && actual == code)
+                .method_call(BRIDGE, "Bindings", ());
+        shell_bindings(reply, requested)
     }
 
-    fn on_panel(&self) -> bool {
+    fn on_panel(&self, event: Option<Instant>) -> bool {
         let Control::Shell(shell) = &self.control else {
             return false;
         };
+        if let Some(event) = event {
+            // Opening the menu can block the Shell main loop for a frame
+            // or longer. Match the original press, not a later hover.
+            let Ok([stamp]) = event_times([event]) else {
+                return false;
+            };
+            let reply: Result<(bool,), _> = shell
+                .session
+                .with_proxy(SHELL, PATH, PANEL_TIMEOUT)
+                .method_call(BRIDGE, "OnPanelAt", (stamp,));
+            match reply {
+                Ok((inside,)) => return inside,
+                // Older extensions can only report the current pointer.
+                Err(e)
+                    if e.name() == Some("org.freedesktop.DBus.Error.UnknownMethod")
+                        && event.elapsed() < Duration::from_millis(50) => {}
+                Err(_) => return false,
+            }
+        }
         let reply: Result<(bool,), _> =
             shell
                 .session
@@ -332,32 +378,40 @@ impl ActiveAppObserver for Window {
         }
     }
 
-    fn context(&mut self) -> Result<(Focus, Option<String>), PlatformError> {
-        if let Some(session) = &self.session {
-            if !session.active()? {
-                return Ok((
-                    Focus {
-                        restricted: true,
-                        ..Focus::default()
-                    },
-                    None,
-                ));
-            }
-        }
+    fn idle_focus(&mut self) -> Result<Focus, PlatformError> {
         match &self.control {
-            Control::Shell(shell) => shell.context().map(|(source, focus)| (focus, Some(source))),
-            Control::Shortcut { ibus, .. } => {
-                let token = ibus.token();
-                Ok((
-                    Focus {
-                        token,
-                        restricted: token == 0,
-                        ..Focus::default()
-                    },
-                    None,
-                ))
-            }
+            Control::Shell(_) => self.read_context(PANEL_TIMEOUT).map(|(focus, _)| focus),
+            Control::Shortcut { .. } => self.focus(),
         }
+    }
+
+    fn context(&mut self) -> Result<(Focus, Option<String>), PlatformError> {
+        self.read_context(TIMEOUT)
+    }
+}
+
+// A locked session or an absent IBus context has no usable focus token.
+fn anonymous_focus(token: u64) -> Focus {
+    Focus {
+        app: None,
+        token,
+        restricted: token == 0,
+    }
+}
+
+fn shell_bindings(reply: Result<(u32, u32), dbus::Error>, requested: Shortcuts) -> Shortcuts {
+    match reply {
+        Ok((word, case)) => Shortcuts {
+            word: (word != 0).then_some(word),
+            case: (case != 0).then_some(case),
+        },
+        // Shell can keep the 9.3 extension in memory until the next login.
+        // It already handles the word key, but has no case binding.
+        Err(e) if e.name() == Some("org.freedesktop.DBus.Error.UnknownMethod") => Shortcuts {
+            word: requested.word,
+            case: None,
+        },
+        Err(_) => Shortcuts::default(),
     }
 }
 
@@ -463,6 +517,15 @@ impl LayoutController for GnomeLayoutController {
         self.monitor.check()
     }
 
+    fn confirmation_window(&self) -> Duration {
+        // IBus can name the target while Mutter is still delivering keys
+        // in the previous group. Observe it across a frame before editing.
+        match self.control {
+            Control::Shortcut { .. } => Duration::from_millis(17),
+            Control::Shell(_) => Duration::ZERO,
+        }
+    }
+
     fn layout_memory(&self) -> LayoutMemory {
         let Control::Shell(shell) = &self.control else {
             return LayoutMemory::Unavailable;
@@ -504,7 +567,7 @@ impl LayoutController for GnomeLayoutController {
 
     fn current(&self) -> Result<LayoutId, PlatformError> {
         let code = match &self.control {
-            Control::Shell(shell) => shell.context()?.0,
+            Control::Shell(shell) => shell.context(TIMEOUT)?.0,
             Control::Shortcut { ibus, .. } => ibus_source(&ibus.bus)?,
         };
         self.layouts
@@ -765,6 +828,38 @@ fn build_layouts(sources: &[(String, String)]) -> Vec<Layout> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_focus_requires_a_live_context_and_retains_its_revision() {
+        let absent = anonymous_focus(0);
+        assert!(absent.restricted && absent.app.is_none());
+        let token = (3 << 32) + 4;
+        let field = anonymous_focus(token);
+        assert!(!field.restricted && field.app.is_none());
+        assert_eq!(field.token, token);
+    }
+
+    #[test]
+    fn only_a_legacy_extension_can_omit_the_bindings_method() {
+        let wanted = Shortcuts {
+            word: Some(88),
+            case: Some(119),
+        };
+        let word_only = Shortcuts {
+            word: Some(88),
+            case: None,
+        };
+        let none = Shortcuts::default();
+        let failure = |name| shell_bindings(Err(dbus::Error::new_custom(name, "test")), wanted);
+        assert_eq!(shell_bindings(Ok((88, 119)), wanted), wanted);
+        assert_eq!(shell_bindings(Ok((88, 0)), wanted), word_only);
+        assert_eq!(shell_bindings(Ok((0, 0)), wanted), none);
+        assert_eq!(
+            failure("org.freedesktop.DBus.Error.UnknownMethod"),
+            word_only
+        );
+        assert_eq!(failure("org.freedesktop.DBus.Error.NoReply"), none);
+    }
 
     #[test]
     fn focus_wake_accepts_only_empty_bridge_broadcasts() {

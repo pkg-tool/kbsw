@@ -8,6 +8,7 @@ use crate::keys::{physical_code, typing_key};
 unsafe extern "C" {
     fn kbd53_reference_map(name: *const c_char, keyboard: u32, map: *mut SourceMap) -> bool;
     fn kbd53_check_secure_fields() -> bool;
+    fn kbd53_check_symbolic_shortcuts() -> bool;
 }
 
 fn reference(keyboard: u32, index: u32, name: &str, language: &str) -> Layout {
@@ -68,6 +69,16 @@ pub fn check_native_layouts() -> [Layout; 3] {
     // SAFETY: local AppKit controls only. The test binary runs on the main thread.
     assert!(unsafe { kbd53_check_secure_fields() });
     println!("PASS Secure and ordinary AppKit fields and their field editors");
+    // SAFETY: this main-thread check only reads shortcuts and creates local fixtures.
+    assert!(unsafe { kbd53_check_symbolic_shortcuts() });
+    println!("PASS System keyboard shortcut filtering");
+    match super::native::system_shortcuts() {
+        Some(keys) => println!(
+            "INFO Enabled system shortcuts F12={} Shift+F12={} F15={} Shift+F15={}",
+            keys.f12, keys.shift_f12, keys.f15, keys.shift_f15
+        ),
+        None => println!("SKIP macOS symbolic shortcut list unavailable"),
+    }
     assert!(!preferred_languages().is_empty());
     let before = source_info().expect("read enabled TIS sources");
     assert!(!before.layouts.is_empty());

@@ -37,8 +37,8 @@ pub struct SourceInfo {
 fn setup_hint(layouts: &[Layout]) -> Option<&'static str> {
     (layouts.len() < 2).then(|| {
         tr(
-            "Добавьте хотя бы две раскладки в настройках клавиатуры macOS, например ABC и Русская.",
-            "Add at least two input sources in macOS Keyboard settings, such as ABC and Russian.",
+            "Добавьте хотя бы две раскладки в настройках клавиатуры macOS, например ABC и Русская. Затем в kbd53 нажмите «Запустить».",
+            "Add at least two input sources in macOS Keyboard settings, such as ABC and Russian. Then click Start in kbd53.",
         )
     })
 }
@@ -206,9 +206,11 @@ mod native {
         decode_languages, read_selection, setup_hint, source_at, string, tr, Layout, LayoutId,
         SourceInfo, SourceMap,
     };
+    use crate::keys::SystemShortcuts;
 
     unsafe extern "C" {
         fn kbd53_preferred_languages(buffer: *mut u8, capacity: usize) -> usize;
+        fn kbd53_system_shortcuts(keys: *mut SystemShortcuts) -> bool;
         fn kbd53_desktop_open(count: *mut usize) -> *mut c_void;
         fn kbd53_desktop_close(handle: *mut c_void);
         fn kbd53_desktop_watch(
@@ -385,6 +387,21 @@ mod native {
         watch: Option<FocusWatch>,
         desktop: Arc<Desktop>,
         shortcut: Arc<AtomicU32>,
+        requested: Shortcuts,
+        foreground: Option<AppId>,
+    }
+
+    pub(super) fn system_shortcuts() -> Option<SystemShortcuts> {
+        let mut system = SystemShortcuts::default();
+        // SAFETY: the synchronous main-queue query borrows the output only for the call.
+        unsafe { kbd53_system_shortcuts(&mut system) }.then_some(system)
+    }
+
+    impl Observer {
+        fn publish_shortcuts(&self) {
+            let active = SystemShortcuts::resolve(self.requested, system_shortcuts);
+            crate::keys::store_shortcuts(&self.shortcut, active);
+        }
     }
 
     impl ActiveAppObserver for Observer {
@@ -431,6 +448,14 @@ mod native {
                 token,
                 restricted: token == 0 || source.is_none(),
             };
+            // Catch changes made in System Settings on returning to an app.
+            // Neither typing nor polling the same app enumerates shortcuts.
+            if focus.app != self.foreground {
+                self.foreground.clone_from(&focus.app);
+                if !focus.restricted && self.requested != Shortcuts::default() {
+                    self.publish_shortcuts();
+                }
+            }
             Ok((focus, source.map(|l| l.display_name.clone())))
         }
 
@@ -457,11 +482,14 @@ mod native {
         }
 
         fn controls_changed(&mut self, keys: Shortcuts) {
-            crate::keys::store_shortcuts(&self.shortcut, keys);
+            if self.requested != keys {
+                self.requested = keys;
+                self.publish_shortcuts();
+            }
         }
 
-        fn case_key_available(&self, code: u32) -> bool {
-            crate::keys::load_shortcuts(&self.shortcut).case == Some(code)
+        fn active_shortcuts(&self, _: Shortcuts) -> Shortcuts {
+            crate::keys::load_shortcuts(&self.shortcut)
         }
     }
 
@@ -521,6 +549,8 @@ mod native {
                 watch: None,
                 desktop,
                 shortcut,
+                requested: Shortcuts::default(),
+                foreground: None,
             }),
         ))
     }

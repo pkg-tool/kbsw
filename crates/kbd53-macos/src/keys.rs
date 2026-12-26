@@ -63,6 +63,38 @@ const CONTROL: u64 = 1 << 18;
 const OPTION: u64 = 1 << 19;
 const COMMAND: u64 = 1 << 20;
 
+/// Enabled macOS symbolic bindings, as reported by HIToolbox. Other event
+/// taps and shortcuts local to individual apps are not part of this list.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+pub(crate) struct SystemShortcuts {
+    pub f12: bool,
+    pub shift_f12: bool,
+    pub f15: bool,
+    pub shift_f15: bool,
+}
+
+impl SystemShortcuts {
+    pub(crate) fn resolve(keys: Shortcuts, read: impl FnOnce() -> Option<Self>) -> Shortcuts {
+        if keys == Shortcuts::default() {
+            return keys;
+        }
+        // An unavailable system list must not disable the user's keys.
+        let Some(system) = read() else {
+            return keys;
+        };
+        let free = |code: &u32, undo| match code {
+            88 => !(system.f12 || undo && system.shift_f12),
+            119 => !(system.f15 || undo && system.shift_f15),
+            _ => false,
+        };
+        Shortcuts {
+            word: keys.word.filter(|code| free(code, true)),
+            case: keys.case.filter(|code| free(code, false)),
+        }
+    }
+}
+
 // Publish both bindings together. The tap must not see an intermediate
 // configuration while the service moves a shortcut between actions.
 pub(crate) fn store_shortcuts(slot: &AtomicU32, keys: Shortcuts) {
@@ -200,6 +232,40 @@ mod tests {
         Shortcuts {
             word: (code != 0).then_some(code),
             case: None,
+        }
+    }
+
+    #[test]
+    fn system_bindings_block_each_word_pair_but_only_bare_case_keys() {
+        let empty = Shortcuts::default();
+        assert_eq!(
+            SystemShortcuts::resolve(empty, || panic!("unnecessary query")),
+            empty
+        );
+        let shift = SystemShortcuts {
+            shift_f12: true,
+            shift_f15: true,
+            ..Default::default()
+        };
+        let bare = SystemShortcuts {
+            f12: true,
+            f15: true,
+            ..Default::default()
+        };
+        for (word, case) in [(88, 119), (119, 88)] {
+            let both = Shortcuts {
+                word: Some(word),
+                case: Some(case),
+            };
+            assert_eq!(SystemShortcuts::resolve(both, || None), both);
+            assert_eq!(SystemShortcuts::resolve(both, || Some(bare)), empty);
+            assert_eq!(
+                SystemShortcuts::resolve(both, || Some(shift)),
+                Shortcuts {
+                    word: None,
+                    case: Some(case)
+                }
+            );
         }
     }
 

@@ -18,7 +18,7 @@ use kbd53_platform::{
 };
 
 use crate::desktop::test_layout;
-use crate::keys::{load_shortcuts, store_shortcuts, Keyboard};
+use crate::keys::{load_shortcuts, store_shortcuts, Keyboard, SystemShortcuts};
 
 const WORD: &[u16] = &[0x05, 0x04, 0x0b, 0x02, 0x11, 0x2d]; // G H B D T N
 const Y: u16 = 0x10;
@@ -66,6 +66,7 @@ impl InputSource for Input {
 #[derive(Default)]
 struct Foreground {
     focus: Focus,
+    system: SystemShortcuts,
     selection: Option<&'static str>,
     activate_on_switch: Option<AppId>,
     notify: Option<Box<dyn Fn() + Send + Sync>>,
@@ -110,11 +111,13 @@ impl ActiveAppObserver for Desktop {
     }
 
     fn controls_changed(&mut self, keys: Shortcuts) {
-        store_shortcuts(&self.shortcut, keys);
+        let active =
+            SystemShortcuts::resolve(keys, || Some(self.foreground.lock().unwrap().system));
+        store_shortcuts(&self.shortcut, active);
     }
 
-    fn case_key_available(&self, code: u32) -> bool {
-        load_shortcuts(&self.shortcut).case == Some(code)
+    fn active_shortcuts(&self, _: Shortcuts) -> Shortcuts {
+        load_shortcuts(&self.shortcut)
     }
 
     fn selection(
@@ -387,12 +390,13 @@ impl Session {
         if modifiers != 0 {
             self.send(0x38, None, 0, false);
         }
-        // STATUS runs on the same thread as the edits. Wait for the release.
+        // STATUS runs on the same thread as the edits. Wait until it has
+        // processed the release and its timer, even for an unchanged word.
         let expected = format!("events={}", self.count);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !ipc::send(&self.socket, "STATUS")
-            .is_ok_and(|s| s.split_whitespace().any(|f| f == expected))
-        {
+        while !ipc::send(&self.socket, "STATUS").is_ok_and(|s| {
+            s.split_whitespace().any(|f| f == expected) && s.contains("scheduled=false")
+        }) {
             assert!(
                 !self.worker.is_finished(),
                 "service exited before {expected}"
@@ -708,6 +712,26 @@ fn all_six_direct_switches_decode_the_first_quartz_key_in_the_target_layout() {
 }
 
 #[test]
+fn rapid_quartz_shortcuts_undo_to_the_intermediate_layout() {
+    for (binding, gestures) in [
+        ("DoubleShift", &[0x38, 0x38, 0x38, 0x38][..]),
+        ("F12", &[F12, F12][..]),
+        ("Pause", &[F15, F15][..]),
+    ] {
+        let mut s = Session::start(three_layouts(), false);
+        assert!(s.command(&format!("HOTKEY {binding}")).starts_with("OK "));
+        s.shifted(&[Y]);
+        s.tap(gestures);
+        assert_eq!(s.edits(), [Backspace(1), Text("Н".into())]);
+        assert_eq!(s.desktop.current().unwrap(), LayoutId(5));
+        assert_eq!(s.command("UNDO"), "OK undone");
+        assert_eq!(s.edits(), [Backspace(1), Text("Z".into())]);
+        assert_eq!(s.desktop.current().unwrap(), LayoutId(2));
+        s.stop();
+    }
+}
+
+#[test]
 fn manual_dictionary_choice_cycle_and_selection_share_three_quartz_layouts() {
     let mut s = Session::start(three_layouts(), false);
     assert_eq!(s.command("HOTKEY F12"), "OK hotkey=F12");
@@ -1008,6 +1032,62 @@ fn case_shortcut_needs_a_fresh_selection_and_word_undo_keeps_the_apple_source() 
     assert!(s.edits().is_empty());
     assert!(s.desktop.controller.switch_log.lock().unwrap().is_empty());
     assert_eq!(s.desktop.current().unwrap(), LayoutId(0));
+    s.stop();
+}
+
+#[test]
+fn symbolic_conflicts_release_the_key_and_veto_edits_until_the_binding_recovers() {
+    let mut s = Session::start(vec![abc(), russian(1)], false);
+    s.desktop.foreground.lock().unwrap().system = SystemShortcuts {
+        shift_f12: true,
+        shift_f15: true,
+        ..Default::default()
+    };
+    assert_eq!(s.command("HOTKEY F12"), "OK hotkey=F12");
+    let pause = Hotkey::Pause.name();
+    assert!(s.command(&format!("CASEKEY {pause}")).starts_with("OK "));
+    assert_eq!(
+        s.shortcuts(),
+        Shortcuts {
+            word: None,
+            case: Some(119)
+        }
+    );
+    assert!(s
+        .command("STATUS")
+        .contains("word_available=false case_available=true"));
+    s.tap(WORD);
+    s.tap(&[F12]);
+    s.shifted(&[F12]);
+    assert!(s.edits().is_empty());
+    s.select(Some("Ghbdtn"));
+    s.tap(&[F15]);
+    assert_eq!(s.edits(), [Text("GHBDTN".into())]);
+    s.select(None);
+
+    // The user freed Shift+F12 and assigned bare F15 in System Settings.
+    assert_eq!(s.command("PAUSE"), "OK paused");
+    s.desktop.foreground.lock().unwrap().system = SystemShortcuts {
+        f15: true,
+        ..Default::default()
+    };
+    assert_eq!(s.command("RESUME"), "OK resumed");
+    assert_eq!(
+        s.shortcuts(),
+        Shortcuts {
+            word: Some(88),
+            case: None
+        }
+    );
+    assert!(s
+        .command("STATUS")
+        .contains("word_available=true case_available=false"));
+    s.shifted(&[0x7b; 6]);
+    s.tap(&[F15]); // An attempted selection read would fail the fixture.
+    assert!(s.edits().is_empty());
+    s.tap(WORD);
+    s.tap(&[F12]);
+    assert_eq!(s.edits(), [Backspace(6), Text("привет".into())]);
     s.stop();
 }
 

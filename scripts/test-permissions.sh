@@ -42,16 +42,30 @@ esac
 SUDO
 chmod 755 mock/*
 configure() { PATH=/tmp/mock /kbd53 configure; }
-configure
+configure >out
 cmp /expected "$rule"
 test "$(stat -c %a "$rule")" = 644
 diff -u <(printf '%s\n' modprobe sh udevadm udevadm usermod) requests
+grep -q '^After signing back in, open /kbd53-ui and click Start\.$' out
 echo "PASS configure requests the module, installs the rule and requests group access"
 
 : > requests
-configure
+configure >out
 diff -u <(printf '%s\n' udevadm udevadm) requests
+grep -q '^After signing back in, open /kbd53-ui and click Start\.$' out
+LANGUAGE=ru configure >out
+grep -q '^После повторного входа откройте /kbd53-ui и нажмите «Запустить»\.$' out
 echo "PASS pending group change is not requested twice"
+
+: > requests
+chmod 666 /dev/uinput
+chmod 644 /dev/input/event0
+configure >out
+test ! -s requests
+grep -q '^Open /kbd53-ui and click Start\.$' out
+echo "PASS ready device access asks to open kbd53 without relogin"
+
+chmod 000 /dev/uinput /dev/input/event0
 
 : > requests
 echo custom > "$rule"

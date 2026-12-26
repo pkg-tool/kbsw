@@ -38,6 +38,9 @@ const TOGGLE_GRACE: Duration = Duration::from_millis(250);
 // A pair of physical toggles may end in the initial group. Give the
 // compositor two frames to process them before accepting the same group.
 const TOGGLE_SETTLE: Duration = Duration::from_millis(34);
+// Several complete shortcuts can arrive before a desktop finishes switching
+// layouts. Wait for a brief gap before editing a word in cycle mode.
+const CYCLE_QUIET: Duration = Duration::from_millis(40);
 const PAUSE: u32 = 119;
 const F12: u32 = 88;
 const CAPS_LOCK: u32 = 58;
@@ -286,6 +289,9 @@ struct Pending {
     action: Action,
     when: Instant,
     ready: Option<Instant>,
+    // A repeat may arrive after a switch but before the first Backspace.
+    // Keep the keyboard used to interpret the original selection and undo.
+    original_keyboard: Option<LayoutId>,
 }
 
 impl Pending {
@@ -294,7 +300,12 @@ impl Pending {
             action,
             when,
             ready: None,
+            original_keyboard: None,
         }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.when) > EDIT_DEADLINE
     }
 
     fn schedule_after_release(&mut self, release: Instant) {
@@ -399,16 +410,45 @@ impl OrchState {
         }
     }
 
-    fn publish_controls(&mut self) {
-        let keys = if self.blocked() {
+    fn shortcut_keys(&self) -> Shortcuts {
+        if self.blocked() {
             Shortcuts::default()
         } else {
             Shortcuts {
                 word: Self::shortcut(self.cfg.general.hotkey),
                 case: Self::shortcut(self.cfg.general.case_hotkey),
             }
-        };
-        self.window.controls_changed(keys);
+        }
+    }
+
+    fn publish_controls(&mut self) {
+        self.window.controls_changed(self.shortcut_keys());
+    }
+
+    fn unavailable_shortcuts(&self) -> Shortcuts {
+        let wanted = self.shortcut_keys();
+        if wanted == Shortcuts::default() {
+            return wanted;
+        }
+        let active = self.window.active_shortcuts(wanted);
+        Shortcuts {
+            word: wanted.word.filter(|&code| active.word != Some(code)),
+            case: wanted.case.filter(|&code| active.case != Some(code)),
+        }
+    }
+
+    fn status_hint(&self, missing: Shortcuts) -> &'static str {
+        // Explain the user's latest action first. The binding warning
+        // remains visible next to its key and returns when the hint expires.
+        if let Some((_, hint)) = self.hint {
+            hint
+        } else if missing.word.is_some() {
+            "word-unavailable"
+        } else if missing.case.is_some() {
+            "case-unavailable"
+        } else {
+            self.app_hint().unwrap_or("none")
+        }
     }
 
     fn cancel_edit(&mut self, error: PlatformError) {
@@ -508,13 +548,17 @@ impl OrchState {
         {
             self.undo = None;
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| now.saturating_duration_since(p.when) > EDIT_DEADLINE)
-        {
+        if self.pending.as_ref().is_some_and(|p| p.expired(now)) {
             self.pending = None;
         }
+    }
+
+    fn confirm_toggle_burst(&self, age: Duration) -> bool {
+        self.toggle_count > 1
+            && age < TOGGLE_GRACE
+            && self.layout_known
+            && self.layouts.len() == 2
+            && !self.layout_ctl.confirmation_window().is_zero()
     }
 
     fn refresh_context(&mut self) -> Result<bool, PlatformError> {
@@ -523,6 +567,11 @@ impl OrchState {
             // continues counting new presses and can still veto a rewrite.
             if let Some(delay) = TOGGLE_SETTLE.checked_sub(when.elapsed()) {
                 std::thread::sleep(delay);
+            }
+            // Two or more toggles can revisit a group. Check the predicted
+            // final group before an intermediate reply can authorize an edit.
+            if self.confirm_toggle_burst(when.elapsed()) {
+                edit::confirm_layout(self, self.current_layout)?;
             }
         }
         let start = Instant::now();
@@ -596,9 +645,11 @@ impl OrchState {
     fn queue_shortcut(&mut self, undo: bool, when: Instant) {
         // Accumulate completed gestures, not key repeats. Undo consumes
         // just the last queued step and ends the cycle.
-        if let Some(pending) = self.pending.as_mut().filter(|p| {
-            self.cfg.general.cycle_word && when.saturating_duration_since(p.when) <= EDIT_DEADLINE
-        }) {
+        if let Some(pending) = self
+            .pending
+            .as_mut()
+            .filter(|p| self.cfg.general.cycle_word && !p.expired(when))
+        {
             match pending.action {
                 Action::Word(steps) => {
                     pending.action = if undo {
@@ -699,7 +750,7 @@ impl OrchState {
                 self.selection_gesture = None;
             } else {
                 self.buffer.reset();
-                if self.has_history() && self.window.on_panel() {
+                if self.has_history() && self.window.on_panel(Some(raw.timestamp)) {
                     self.pointer_down = None;
                     return Ok(());
                 }
@@ -711,12 +762,12 @@ impl OrchState {
             if let Some(start) = self.pointer_down.take() {
                 // Pressing a button can focus a different application.
                 // Bind to the field at the end of the drag.
-                if !self.has_history() || !self.window.on_panel() {
+                if !self.has_history() || !self.window.on_panel(Some(raw.timestamp)) {
                     self.arm_selection(start, raw.timestamp, None)?;
                 }
             } else if raw.raw_code == RawKeyEvent::TOUCHPAD
                 && self.has_history()
-                && !self.window.on_panel()
+                && !self.window.on_panel(Some(raw.timestamp))
             {
                 // A key interrupted a touch. The release may still move
                 // the caret, but no longer identifies a selection gesture.
@@ -743,6 +794,12 @@ impl OrchState {
                 if let Some(pending) = &mut self.pending {
                     if matches!(pending.action, Action::Auto(..)) {
                         pending.schedule_after_release(raw.timestamp);
+                    } else if self.cfg.general.cycle_word
+                        && matches!(pending.action, Action::Word(_))
+                    {
+                        // The first tap of another double Shift must also
+                        // postpone the edit until the next quiet interval.
+                        pending.ready = Some(raw.timestamp + CYCLE_QUIET);
                     } else {
                         self.finish_pending()?;
                     }
@@ -825,12 +882,16 @@ impl OrchState {
             return Ok(());
         }
         self.remember_source();
-        if case {
-            if !self.window.case_key_available(raw.raw_code) {
+        if hotkey || case {
+            let missing = self.unavailable_shortcuts();
+            if missing.word == Some(raw.raw_code) || missing.case == Some(raw.raw_code) {
+                // This key can trigger an unrelated action in the focused app.
+                // A failed grab must also veto Shift+key and selection reads.
                 self.clear_history();
-                self.hint("case-unavailable", "case shortcut unavailable");
                 return Ok(());
             }
+        }
+        if case {
             self.pending = Some(Pending::new(Action::Case, raw.timestamp));
         } else if hotkey {
             self.queue_shortcut(raw.modifiers.contains(ModState::SHIFT), raw.timestamp);
@@ -951,29 +1012,47 @@ impl OrchState {
                     .is_some_and(|p| matches!(p.action, Action::Auto(..)))
             {
                 self.defer_auto_edit();
+            } else if let Some(pending) = &mut self.pending {
+                // A new release will set a fresh deadline. Do not keep
+                // waking the timer while its press is still in the queue.
+                pending.ready = None;
             }
             return Ok(());
         }
-        let Some(Pending { action, when, .. }) = self.pending.take() else {
+        let Some(mut pending) = self.pending.take() else {
             return Ok(());
         };
-        if when.elapsed() > EDIT_DEADLINE {
+        if pending.expired(Instant::now()) {
             debug!("correction cancelled after deadline");
             return Ok(());
         }
-        let result = match action {
+        let when = pending.when;
+        let result = match pending.action {
             Action::Word(steps) => {
                 // A first Shift tap from the next gesture may already be up.
                 let shift = self.shift.take();
-                let result = apply_word(self, steps)?;
+                let keyboard = self.current_layout;
+                let result = edit::apply_word_from(self, steps, pending.original_keyboard);
                 self.shift = shift;
-                result
+                if self.cfg.general.cycle_word && matches!(result, Err(PlatformError::InputQueued))
+                {
+                    // The input loop will combine another shortcut, or
+                    // cancel the request on text, navigation or a click.
+                    // Never replay a partial write or extend the deadline.
+                    pending.original_keyboard.get_or_insert(keyboard);
+                    pending.ready = None;
+                    self.pending = Some(pending);
+                    return Ok(());
+                }
+                result?
             }
             Action::Case => edit::change_case(self)?,
             Action::Undo { queued_words: 0 } => undo(self)?,
             Action::Undo { queued_words } => {
                 if queued_words > 1 {
-                    apply_word(self, queued_words - 1)?;
+                    edit::apply_word_from(self, queued_words - 1, pending.original_keyboard)?;
+                } else if let Some(keyboard) = pending.original_keyboard {
+                    edit::switch(self, keyboard)?;
                 }
                 self.clear_history();
                 "undone".into()
@@ -1111,11 +1190,10 @@ impl OrchState {
                     .iter()
                     .find(|l| Some(l.id) == active)
                     .map(|l| &l.display_name);
-                let hint = self
-                    .hint
-                    .map(|(_, kind)| kind)
-                    .or_else(|| self.app_hint())
-                    .unwrap_or("none");
+                let missing = self.unavailable_shortcuts();
+                let word_available = missing.word.is_none();
+                let case_available = missing.case.is_none();
+                let hint = self.status_hint(missing);
                 let mode = self.mode_name();
                 let shortcuts = !self.blocked();
                 let app_ids = self.window.identifies_apps();
@@ -1126,11 +1204,15 @@ impl OrchState {
                     .map_or(0, |(id, _)| id);
                 let stats = &self.statistics;
                 let (can_word, can_undo) = self.manual_actions();
+                let scheduled = self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|edit| edit.ready.is_some());
                 let case = self.cfg.general.case_hotkey.name();
                 let language = self.cfg.general.language.code();
                 let lang = kbd53_i18n::tr("ru", "en");
                 IpcResponse::Ok(format!(
-                    "paused={} layout={layout:?} app={app:?} events={} words={} switches={} blocked={} auto={} corrections={} hotkey={} can_word={can_word} can_undo={} panel={} cycle_word={} hint={hint} offer={offer} case_key={case} mode={mode} shortcuts={shortcuts} app_ids={app_ids} memory={memory} language={language} lang={lang}",
+                    "paused={} layout={layout:?} app={app:?} events={} words={} switches={} blocked={} auto={} corrections={} hotkey={} can_word={can_word} can_undo={} panel={} cycle_word={} hint={hint} offer={offer} case_key={case} mode={mode} shortcuts={shortcuts} app_ids={app_ids} memory={memory} language={language} lang={lang} word_available={word_available} case_available={case_available} scheduled={scheduled}",
                     self.paused, stats.events_seen, stats.words_seen, stats.switches_done, self.blocked(), self.cfg.general.auto,
                     stats.corrections, self.cfg.general.hotkey.name(), can_undo, self.window.has_panel(), self.cfg.general.cycle_word
                 ))
