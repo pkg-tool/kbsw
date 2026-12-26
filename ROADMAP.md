@@ -270,8 +270,9 @@ Reordering rules or layouts must preserve the outcome.
   fall back to the previous word. Leave the layout and clipboard untouched.
 - Check that the active layout can type both the result and the original for
   undo. Skip an unsafe conversion, including an expansion beyond the limit.
-  For X11 and Xwayland, check the timing of both directions before changing
-  anything. Keep the selection active if a shorter phrase is needed.
+  For X11, Xwayland and older GNOME sessions, check the timing of both
+  directions before editing. Keep the selection active if a shorter
+  phrase is needed.
   Count the replacement's Unicode scalars for undo. Require a fresh
   selection before the next case change. Defer title case.
 

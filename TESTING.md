@@ -119,7 +119,7 @@ calls and drawing the GUI.
 | Exception offers, preview, app policies and layout memory | 256 | 250 | 0 | 6 | 0 |
 | Edit checks, delivery, selection, case, modifier taps, layout changes and history | 158 | 155 | 0 | 3 | 0 |
 | Queued shortcuts, automatic timing and deadlines | 37 | 36 | 0 | 1 | 0 |
-| Physical key press and release handling | 54 | 53 | 0 | 1 | 0 |
+| Physical key press and release handling | 55 | 54 | 0 | 1 | 0 |
 | Keystrokes buffered during startup and reload | 20 | 20 | 0 | 0 | 0 |
 | Shortcut status and layout confirmation | 36 | 35 | 0 | 1 | 0 |
 | Language and system locale | 22 | 22 | 0 | 0 | 0 |
@@ -521,8 +521,8 @@ selections, and checks the AT-SPI timeout with an unresponsive read-only GTK
 process. Other cases change focus without typing, wait beyond the phrase
 timeout or switch documents in one text view.
 
-For Xwayland, compare the final text in the editor even when the reported
-layout and event counts are correct. Older GTK and IBus versions can process
+On older GNOME and Xwayland, compare the final text in the editor even
+when the reported layout and event counts are correct. GTK and IBus can process
 a direct key after a later Unicode commit. In Chromium on Ubuntu 24.04 this
 could move a space or leave part of the old word after undo. Test a long
 selection with many short words and the reverse direction. Both must fit
@@ -537,6 +537,14 @@ separate input relay. Repeating the pair eleven times must leave the
 selection untouched. In a native Wayland window on GNOME 50.1 without the
 extension, a short correction still sends deletion and replacement in one
 write even when Xwayland is running.
+
+On GNOME 46 with IBus, repeat the check in a native GTK 4 entry with
+`GTK_IM_MODULE=wayland` and no X server. Clear it with Ctrl+A and
+Backspace, type `ghbdtn` and press Space. The field must contain
+`привет `, including its trailing space. Verify that undo brings back
+only `ghbdtn `. The Mac scenario uses Command+A and Delete. With a
+partial selection or a field change, an unknown prefix must still block
+automatic replacement.
 
 Each run has its own home, D-Bus, display, input devices and session lock state.
 [The device adapter](tests/desktop/devices.c) handles evdev and uinput requests

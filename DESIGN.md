@@ -15,6 +15,8 @@ A separate reader counts physical presses and clicks while the desktop is busy.
   unfinished word. Deleting across its boundary ends tracking. If the
   beginning of a word is missing after deletion or buffer overflow, tracking
   resumes at the next boundary. Trimming a long phrase preserves whole words.
+  After Select All and Backspace in the same field, tracking resumes at
+  the first new letter. A change of focus invalidates Select All.
 - App rules use the GTK application ID or window class on Linux and the
   bundle ID on macOS. **Global** follows the automatic setting.
   **Manual only** allows explicit commands and undo. **Off** releases
@@ -83,7 +85,7 @@ before Space and the estimated gap after it. A short Space after a held
 letter can otherwise look like a pause. Direct switching waits 130 ms
 when this gap is under 40 ms and starts immediately otherwise. Switching
 with a system shortcut and IBus, or committing non-ASCII text through an
-asynchronous X11 client, waits 180 ms for gaps under 180 ms and 100 ms
+asynchronous input method, waits 180 ms for gaps under 180 ms and 100 ms
 otherwise. These delays apply only to automatic edits.
 Consecutive words can share an edit when the target and
 recorded keys agree. Cycling waits for a 40 ms gap after key release so
@@ -111,11 +113,14 @@ share a write, including Backspaces. Larger writes use batches of up to
 24 events. A separate erase pass longer than 15 characters sends four
 Backspaces per batch with a 3 ms pause between batches.
 
-On X11 and Xwayland, GTK can deliver Unicode text before a previous
-Backspace or space. Before each transition from a direct key to a
-non-ASCII character, kbd53 allows 50 ms for pending events and checks
-the field and layout between words. The GNOME extension identifies the
+On X11, Xwayland and older GNOME Wayland sessions, GTK can deliver
+Unicode text before a previous Backspace or space. Before each transition
+from a direct key to a non-ASCII character, kbd53 allows 50 ms for pending
+events and checks the field and layout between words. The extension identifies the
 active window type. An older extension gets the same delay until sign-in.
+On GNOME 46 with IBus we observed this reordering even in a native GTK 4
+entry without an X server. The service uses the same conservative timing
+when the startup probe cannot confirm that Shell mirrors XKB to IBus.
 With IBus alone, X focus on Mutter's own window identifies a native
 Wayland client for timing purposes only.
 
@@ -127,8 +132,8 @@ suggests selecting less text. This bounds scheduled delays. An X server
 or compositor reply cannot confirm when a busy editor applied a key.
 
 Both platforms check for fresh input between batches of complete
-keystrokes. Once writing starts, an interruption stops
-further output and discards undo. The editor keeps any text already sent.
+keystrokes. Once writing starts, an interruption stops further output
+and discards undo. The editor keeps any text already sent.
 An application can silently move the caret or intercept events after the checks.
 
 ## Desktop integration

@@ -212,7 +212,8 @@ reverse may require an already running AT-SPI service. Stale PRIMARY data
 can cause an edit to be skipped. Linux cannot always detect read-only text.
 Avoid terminal selections and multi-cursor editing.
 
-On X11 and Xwayland, a busy editor can apply Backspace or Space late.
+On X11, Xwayland and older GNOME Wayland sessions, an editor can apply
+Backspace or Space late.
 kbd53 spaces out those edits and checks the time needed in both directions
 before switching. If it asks you to **select less text**, the original
 selection is still highlighted. Try a shorter phrase and let the edit
