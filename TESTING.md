@@ -394,12 +394,12 @@ for the extension. Set `KBD_TEST_PACKAGE` to either package for any suite.
 
 | Suite | What to check |
 | --- | --- |
-| `wayland` | Native Chromium with the extension and no X server. Check rapid typing, overlapping keys, Caps Lock, double Shift, Tab, Shift+Tab, Enter and cycling through the GNOME menu. Also check a protected GTK field, preferences after restart, autostart migration and disabling the extension. |
-| `wayland-ibus` | Two XKB sources in native Chromium with IBus and Xwayland, extension disabled. Check correction, shortcuts and GTK 4 selections in both directions, including AT-SPI when a reverse selection appears empty. |
+| `wayland` | Native Chromium with the extension and no X server. Check rapid typing, overlapping keys, Caps Lock, double Shift, Tab, Shift+Tab, Enter and cycling through the GNOME menu. Check the input test, a protected GTK field, a restart after adding a layout, autostart migration and disabling the extension. |
+| `wayland-ibus` | Two XKB sources in native Chromium with IBus and Xwayland, extension disabled. Check GTK 4 selections in both directions, a change of input purpose without a keystroke, the third-source diagnostic and extension setup. |
 | `wayland-x11` | Chromium through Xwayland with the extension enabled. Check selection and undo on this path. |
 | `wayland-three` | All six switches among `us`, `de` and `ru+mac`. The physical Y key gives `y`, `z` or `н`. Check identical text on a German step, undo, manual subsets, missing IDs and ambiguous selections. |
 | `wayland-four` | All twelve switches among `us`, `de`, `ru` and `ru+mac`. Y followed by Shift+7 gives `y&`, `z/`, `н?` or `н.`. Check that ambiguous `ghbdtn&` survives until a specific Russian variant is allowed. |
-| `wayland-settings` | In the GUI, choose two of three sources, protect a word, assign a separate case key and undo two automatic corrections. Verify that only accepting the suggestion saves it. Check the app picker, Manual only, Off and release of F12 before the first letter. |
+| `wayland-settings` | Choose two of three sources, protect a word, close and recover a draft, assign a separate case key and undo two automatic corrections. Verify that only accepting the suggestion saves it. Check the app picker, Manual only, Off and release of F12 before the first letter. |
 | `wayland-memory` | Learn different layouts in Chromium and GTK. Check the first key after focus, immediate typing, a held key, explicit switches, pause and handover to GNOME. Restoration must inject zero keys and carry no word or undo history. |
 | `x11` | Native XKB in Xvfb with GTK 3. Check focus across three windows, session lock, app modes, StatusNotifierWatcher menu commands, Pause, F12, case binding conflicts, three-group cycling and all twelve switches across `us,de,ru,fr`. |
 

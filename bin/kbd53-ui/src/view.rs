@@ -1,4 +1,5 @@
 mod options;
+mod sample;
 
 use eframe::egui::{
     self, vec2, Align, Button, Color32, CursorIcon, Frame, Layout, Margin, RichText, Sense, Stroke,
@@ -467,10 +468,6 @@ impl Settings {
         let auto = status.map_or(self.state.saved.auto, |s| s.auto);
         let cycle = status.map_or(Some(self.state.saved.cycle_word), |s| s.cycle);
         let selected = self.key();
-        let paused = status.is_some_and(|s| s.paused);
-        let russian = status.is_some_and(|s| {
-            s.code.starts_with("ru") || s.code.starts_with("com.apple.keylayout.Russian")
-        });
         let case_key = status.and_then(|s| s.case_key);
         ui.add_enabled_ui(running && !self.busy, |ui| {
             let title = tr("Автоисправление", "Auto-correct");
@@ -584,50 +581,16 @@ impl Settings {
         });
         ui.separator();
         ui.add_space(2.0);
-        ui.label(RichText::new(tr("Проверка ввода", "Input test")).size(15.0));
-        let example = if russian { "руддщ" } else { "ghbdtn" };
-        let hint = if !running {
-            tr(
-                "Запустите свитчер для проверки",
-                "Start kbd53 to try it here",
-            )
-            .into()
-        } else if paused {
-            tr(
-                "Снимите с паузы для проверки",
-                "Resume kbd53 to try it here",
-            )
-            .into()
-        } else if auto {
-            tr_format!(
-                "Наберите {example} и пробел",
-                "Type {example} and press Space"
-            )
-        } else if selected == Hotkey::Off {
-            tr(
-                "Включите автоисправление или выберите клавишу",
-                "Enable auto-correct or choose a key",
-            )
-            .into()
-        } else {
-            let name = key_name(selected);
-            tr_format!(
-                "Наберите {example} и нажмите {name}",
-                "Type {example} and press {name}"
-            )
-        };
-        ui.add_enabled_ui(running && !paused, |ui| {
-            let field = egui::TextEdit::singleline(&mut self.sample)
-                .hint_text(RichText::new(hint).color(secondary(ui)))
-                .font(egui::FontId::proportional(15.0))
-                .margin(Margin::symmetric(10, 8))
-                .desired_width(f32::INFINITY)
-                .char_limit(512);
-            if ui.add(field).changed() {
-                self.deadline = Some(Instant::now() + Duration::from_millis(250));
-                ui.ctx().request_repaint_after(Duration::from_millis(260));
-            }
-        });
+        let field = sample::show(
+            ui,
+            &mut self.sample,
+            self.state.status.as_ref(),
+            self.focused,
+        );
+        if field.changed() {
+            self.deadline = Some(Instant::now() + Duration::from_millis(250));
+            ui.ctx().request_repaint_after(Duration::from_millis(260));
+        }
         ui.add_space(4.0);
     }
 

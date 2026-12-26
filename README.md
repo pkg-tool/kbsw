@@ -129,6 +129,8 @@ regular keyboard layout first.
    space, with Russian active.
 3. Keep the cursor in the field. Press **Shift+Pause** on Linux or tap
    **right Shift twice** on macOS. Undo restores `ghbdtn` and English.
+   If you changed the shortcut, use the undo hint beside **Input test**.
+   **Clear** empties the field and puts the cursor back for another try.
 
 ## Interface language
 

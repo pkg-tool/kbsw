@@ -118,13 +118,35 @@ mod tests {
     use super::*;
     use dbus::arg::Variant;
 
-    fn signal(context: u32, key: &str) -> Message {
-        let path = format!("/org/freedesktop/IBus/InputContext_{context}");
+    fn with_property(message: Message, key: &str) -> Message {
         let mut changes = PropMap::new();
         changes.insert(key.to_owned(), Variant(Box::new((8u32, 0u32))));
-        Message::new_signal(&path, PROPERTIES, "PropertiesChanged")
-            .unwrap()
-            .append3(IBUS, changes, Vec::<String>::new())
+        message.append3(IBUS, changes, Vec::<String>::new())
+    }
+
+    fn signal(context: u32, key: &str) -> Message {
+        let path = format!("/org/freedesktop/IBus/InputContext_{context}");
+        let message = Message::new_signal(&path, PROPERTIES, "PropertiesChanged").unwrap();
+        with_property(message, key)
+    }
+
+    #[test]
+    fn unrelated_messages_must_not_clear_the_last_word() {
+        let field = Field::default();
+        let initial = field.token(2);
+        let path = "/org/freedesktop/IBus/InputContext_2";
+        for message in [
+            Message::new_signal(path, IBUS, "PropertiesChanged").unwrap(),
+            Message::new_signal(path, PROPERTIES, "Other").unwrap(),
+            Message::new_method_call(IBUS, path, PROPERTIES, "PropertiesChanged").unwrap(),
+        ] {
+            assert!(!field.changed(&with_property(message, "ContentType")));
+        }
+        let mut malformed = PropMap::new();
+        malformed.insert("ContentType".into(), Variant(Box::new(8u32)));
+        let message = Message::new_signal(path, PROPERTIES, "PropertiesChanged").unwrap();
+        assert!(!field.changed(&message.append2(IBUS, malformed)));
+        assert_eq!(field.token(2), initial);
     }
 
     #[test]

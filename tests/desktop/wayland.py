@@ -192,6 +192,18 @@ def check_ui():
     probe.Shot("sample")
     pump(0.2)
     print("PASS settings test field")
+    control(451, 366)  # Clear keeps the test field ready for the next word.
+    wait(lambda: "can_undo=false" in cmd("status"))
+    probe.Shot("sample-empty")
+    pump(0.2)
+    type_keys(HELLO + [SPACE])
+    wait(lambda: ext.Context()[0] == "us" and "corrections=4 " in cmd("status"))
+    type_keys([54, 54])
+    wait(lambda: ext.Context()[0] == "ru+mac" and "can_undo=false" in cmd("status"))
+    pump(0.4)
+    probe.Shot("sample-undo")
+    pump(0.2)
+    print("PASS fresh test after Clear, correction in the other direction and undo")
     assert ui.poll() is None
     ui.terminate()
     ui.wait(timeout=4)
@@ -868,9 +880,7 @@ def check_layout_restart(frame):
     gtk = launch("restart-gtk", ["python3", "/test/gtk_target.py"], GTK_IM_MODULE="wayland")
     try:
         wait(lambda: text() == "", 5)
-        sources = "[('xkb','us'),('xkb','ru+mac'),('xkb','de')]"
-        schema = "org.gnome.desktop.input-sources"
-        subprocess.run(["gsettings", "set", schema, "sources", sources], check=True)
+        probe.AddGerman()
         wait(lambda: len(ext.LayoutSettings()[0]) == 3, 3)
         stale = subprocess.run(["kbd53", "layouts"], capture_output=True, text=True, timeout=4)
         assert stale.returncode == 1 and stale.stderr.startswith("ERR "), stale

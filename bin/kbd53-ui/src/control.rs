@@ -56,6 +56,7 @@ pub struct Status {
     pub case_key: Option<Hotkey>,
     pub code: String,
     pub corrections: u64,
+    pub can_undo: bool,
     pub panel: bool,
     pub offer: Option<u64>,
     pub hint: Option<&'static str>,
@@ -67,7 +68,7 @@ pub struct Status {
 impl Status {
     // STATUS contains a debug-quoted application identifier. Only decode the
     // fixed prefix and the final counters, never treat the identifier as flags.
-    fn parse(reply: &str) -> Option<Self> {
+    pub(super) fn parse(reply: &str) -> Option<Self> {
         let (paused, rest) = reply.strip_prefix("OK paused=")?.split_once(" layout=")?;
         let (code, rest) = rest.split_once(" app=")?;
         let (_, flags) = rest.rsplit_once(" events=")?;
@@ -94,6 +95,7 @@ impl Status {
                 _ => return None,
             },
             corrections: field("corrections")?.parse().ok()?,
+            can_undo: field("can_undo") == Some("true"),
             case_key: match field("case_key") {
                 Some("F12") => Some(Hotkey::F12),
                 Some("Pause" | "F15") => Some(Hotkey::Pause),
@@ -607,6 +609,7 @@ mod tests {
         let s = Status::parse(line).unwrap();
         assert_eq!(s.layout(), "Русская (Mac)");
         assert_eq!(s.corrections, 33);
+        assert!(s.can_undo);
         assert!(s.paused && !s.auto && !s.panel);
         assert_eq!(s.hotkey, Hotkey::DoubleShift);
         assert_eq!(s.cycle, Some(true));
@@ -698,6 +701,7 @@ mod tests {
         assert_eq!((s.case_key, s.language), (None, None));
         assert_eq!(s.memory, LayoutMemory::Unavailable);
         assert!(!s.supports_rules);
+        assert!(!s.can_undo);
         assert_eq!(s.layout(), "Раскладка неизвестна");
         assert!(Status::parse("ERR no service").is_none());
         assert!(Status::parse(&line.replace("off", "Ctrl")).is_none());

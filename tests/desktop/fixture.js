@@ -14,6 +14,7 @@ const iface = `<node><interface name="org.gnome.Shell.Extensions.Kbd53Test">
 <method name="Info"><arg type="s" direction="out"/></method>
 <method name="Panel"><arg type="s" direction="out"/></method>
 <method name="PerWindow"><arg type="b" direction="in"/></method>
+<method name="AddGerman"/>
 <method name="Focus"><arg type="u" direction="in"/></method>
 <method name="Shot"><arg type="s" direction="in"/></method>
 </interface></node>`;
@@ -67,6 +68,16 @@ export default class Fixture extends Extension {
     PerWindow(enabled) {
         const settings = new Gio.Settings({schema_id: 'org.gnome.desktop.input-sources'});
         settings.set_boolean('per-window', enabled);
+    }
+
+    AddGerman() {
+        // Change the list inside Shell. A keyfile backend in an isolated
+        // container can lack the file monitor for external gsettings writes.
+        const settings = new Gio.Settings({schema_id: 'org.gnome.desktop.input-sources'});
+        const sources = settings.get_value('sources').deepUnpack();
+        sources.push(['xkb', 'de']);
+        settings.set_value('sources', new GLib.Variant('a(ss)', sources));
+        Gio.Settings.sync();
     }
 
     Focus(id) {
