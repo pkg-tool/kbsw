@@ -123,7 +123,7 @@ void kbd53_menu_update(bool running, bool paused, bool automatic, bool ready, bo
     @autoreleasepool {
         NSString *title = hint ? ([NSString stringWithUTF8String:hint] ?: @"") : @"";
         NSString *note = notice ? ([NSString stringWithUTF8String:notice] ?: @"") : @"";
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_block_t apply = ^{
             // Worker::new can enqueue an update before install() finishes if setup fails.
             if (!menu) return;
             menu.shortcut.title = title;
@@ -160,8 +160,33 @@ void kbd53_menu_update(bool running, bool paused, bool automatic, bool ready, bo
             if (layoutsChanged) menu.item.button.toolTip = title;
             menu.item.button.appearsDisabled = !running || paused || layoutsChanged;
             if (reveal) [menu show:nil];
-        });
+        };
+        // The worker never waits for AppKit. --check-ui already owns the
+        // main thread and can inspect the resulting menu synchronously.
+        if (NSThread.isMainThread) apply();
+        else dispatch_async(dispatch_get_main_queue(), apply);
     }
+}
+
+// Only --check-ui calls this, with the menu wired to a private test channel.
+// Exercise the actual target and selector without opening a menu or posting input.
+bool kbd53_check_menu(bool changed, bool paused, bool canRestart, bool english) {
+    if (!NSThread.isMainThread || !menu || menu.item.menu.delegate != menu) return false;
+    NSString *power = paused ? (english ? @"Resume" : @"Продолжить") : (english ? @"Pause" : @"Пауза");
+    if (!menu.power.enabled || ![menu.power.title isEqualToString:power] ||
+        menu.restart.hidden == changed || menu.restart.enabled != canRestart)
+        return false;
+    if (!changed)
+        return [menu.shortcut.title containsString:@"Shift"] && [menu.shortcut.title containsString:@"Option"];
+    NSString *title = english ? @"Keyboard layouts changed" : @"Раскладки изменились";
+    if (![menu.shortcut.title isEqualToString:title] || menu.hint.hidden == paused)
+        return false;
+    if (!canRestart) return true;
+    if (menu.restart.target != menu || menu.restart.action != @selector(restartAction:))
+        return false;
+    [menu.item.menu.delegate menuWillOpen:menu.item.menu];
+    return [NSApp sendAction:menu.restart.action to:menu.restart.target from:menu.restart] &&
+        !menu.restart.enabled;
 }
 
 unsigned kbd53_permissions(void) {

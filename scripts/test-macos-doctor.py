@@ -96,6 +96,9 @@ def check(binary, home):
         sys.exit("FAIL kbd53-ui did not finish its native window check")
     if ui.returncode or b"PASS kbd53-ui rendered all settings pages" not in ui.stdout:
         sys.exit(f"FAIL native window check on macOS (exit {ui.returncode})")
+    if b"PASS AppKit menu refresh, pause and restart" not in ui.stdout:
+        sys.exit("FAIL native menu actions were not checked")
+    print("PASS AppKit menu refresh, pause and restart in Russian and English")
     print("PASS kbd53-ui rendered all settings pages on macOS")
 
 

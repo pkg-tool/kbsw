@@ -768,17 +768,31 @@ static bool checkCurrentY(Kbd53Desktop *desktop, NSString *target, NSString *exp
     return false;
 }
 
-static bool checkTransitions(NSArray<NSString *> *route, NSDictionary<NSString *, NSString *> *keyY) {
-    NSMutableArray *order = [NSMutableArray array];
-    NSDictionary *sources = enabledSources(order);
-    Kbd53Desktop *desktop = makeDesktop(order, sources, LMGetKbdType());
+static Kbd53Desktop *layoutSnapshot(void) {
+    size_t count = 0;
+    return (__bridge_transfer Kbd53Desktop *)kbd53_desktop_open(&count);
+}
+
+// Probe an ID which still exists. Selecting a removed ID would fail even
+// without the stale-map guard. The current ID must remain unchanged.
+static bool rejectsStaleSnapshot(Kbd53Desktop *desktop) {
+    if (!desktop) return false;
+    NSInteger index = currentIndex(desktop);
+    desktop.observedSource = index;
+    return index >= 0 && !kbd53_desktop_check_layouts((__bridge void *)desktop) &&
+        !selectSource(desktop, (size_t)index) && currentIndex(desktop) == index;
+}
+
+static bool checkTransitions(Kbd53Desktop *desktop, NSArray<NSString *> *route,
+                             NSDictionary<NSString *, NSString *> *keyY) {
+    if (!desktop) return false;
     desktop.observedSource = currentIndex(desktop);
     // The first selection establishes the starting point. Each subsequent
     // step must use the same snapshot, even if TIS reorders its list.
     for (NSUInteger i = 0; i < route.count; ++i) {
         NSString *from = i ? route[i - 1] : @"initial";
         NSString *target = route[i];
-        NSUInteger index = [order indexOfObject:target];
+        NSUInteger index = [desktop.identifiers indexOfObject:target];
         bool selected = selectSource(desktop, index);
         bool translated = selected && checkCurrentY(desktop, target, keyY[target]);
         NSString *actual = sourceID(CFBridgingRelease(TISCopyCurrentKeyboardInputSource()));
@@ -800,7 +814,8 @@ static bool checkTemporaryLayouts(void) {
     id original = CFBridgingRelease(TISCopyCurrentKeyboardInputSource());
     NSString *initial = sourceID(original);
     NSSet *before = enabledIDs();
-    if (!initial.length || ![before containsObject:initial]) {
+    Kbd53Desktop *baseline = layoutSnapshot();
+    if (!initial.length || ![before containsObject:initial] || !baseline || !checkedSources(baseline)) {
         fprintf(stderr, "FAIL TIS cannot snapshot current and enabled sources\n");
         return false;
     }
@@ -808,6 +823,7 @@ static bool checkTemporaryLayouts(void) {
     NSString *de = @"com.apple.keylayout.German";
     NSString *ru = @"com.apple.keylayout.Russian";
     NSMutableArray *added = [NSMutableArray arrayWithCapacity:3];
+    Kbd53Desktop *expanded = nil;
     bool passed = false;
     @try {
         for (NSString *name in @[abc, de, ru]) {
@@ -820,7 +836,12 @@ static bool checkTemporaryLayouts(void) {
             }
             [added addObject:source];
         }
-        passed = checkTransitions(@[abc, de, ru, abc, ru, de, abc],
+        if (added.count && !rejectsStaleSnapshot(baseline)) {
+            fprintf(stderr, "FAIL TIS stale snapshot after adding layouts\n");
+            return false;
+        }
+        expanded = layoutSnapshot();
+        passed = checkTransitions(expanded, @[abc, de, ru, abc, ru, de, abc],
                                   @{abc: @"yY", de: @"zZ", ru: @"нН"});
     } @finally {
         OSStatus status = TISSelectInputSource((__bridge TISInputSourceRef)original);
@@ -836,11 +857,19 @@ static bool checkTemporaryLayouts(void) {
             }
         }
         NSString *current = sourceID(CFBridgingRelease(TISCopyCurrentKeyboardInputSource()));
-        if (![initial isEqualToString:current] || ![before isEqualToSet:enabledIDs()]) {
+        if (![initial isEqualToString:current] || ![before isEqualToSet:enabledIDs()] ||
+            !checkedSources(baseline)) {
             fprintf(stderr, "FAIL TIS current or enabled sources differ after cleanup\n");
             passed = false;
         } else {
             fprintf(stderr, "PASS TIS restored original current and enabled sources\n");
+        }
+        if (passed && added.count) {
+            passed = rejectsStaleSnapshot(expanded);
+            fprintf(stderr, "%s TIS stale snapshots after adding and removing layouts\n",
+                    passed ? "PASS" : "FAIL");
+        } else if (passed) {
+            fprintf(stderr, "SKIP TIS stale snapshots (all test layouts already enabled)\n");
         }
     }
     return passed;

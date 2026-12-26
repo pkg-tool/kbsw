@@ -17,6 +17,7 @@ use crate::control::{Action, State};
 unsafe extern "C" {
     fn kbd53_running(reveal: bool) -> bool;
     fn kbd53_menu_install(view: *mut c_void, dispatch: extern "C" fn(i32), english: bool);
+    fn kbd53_check_menu(changed: bool, paused: bool, can_restart: bool, english: bool) -> bool;
     fn kbd53_menu_update(
         running: bool,
         paused: bool,
@@ -71,6 +72,55 @@ pub fn install(cc: &eframe::CreationContext<'_>, actions: Sender<Action>) -> Res
     // SAFETY: eframe owns this live view on the main thread. The menu takes
     // a weak reference to its NSWindow. The callback has static lifetime.
     unsafe { kbd53_menu_install(handle.ns_view.as_ptr(), dispatch, is_english()) };
+    Ok(())
+}
+
+/// --check-ui owns a separate channel. No controls worker or service ever
+/// receives these actions, and the permission flags below are synthetic.
+pub fn check_menu(cc: &eframe::CreationContext<'_>) -> Result<(), String> {
+    use kbd53_i18n::Language;
+
+    let (actions, requests) = std::sync::mpsc::channel();
+    install(cc, actions)?;
+    let mut state = State {
+        status: crate::control::Status::parse(
+            "OK paused=false layout=None app=None events=0 auto=true corrections=0 \
+             hotkey=DoubleShift case_key=DoubleRightOption",
+        ),
+        ..State::default()
+    };
+    for language in [Language::Russian, Language::English] {
+        language.apply();
+        for (changed, paused, ready, restart) in [
+            (true, false, false, false),
+            (true, true, true, false),
+            (true, false, true, true),
+            (false, false, true, false),
+        ] {
+            let status = state.status.as_mut().expect("menu fixture");
+            status.layouts_changed = changed;
+            status.paused = paused;
+            state.desktop = Desktop {
+                listen: ready,
+                accessibility: ready,
+                post: ready,
+            };
+            update_menu(&state, false);
+            // SAFETY: the installed menu and this synchronous probe are on
+            // AppKit's main thread. The receiver is local to this function.
+            if !unsafe { kbd53_check_menu(changed, paused, restart, is_english()) } {
+                return Err(format!(
+                    "AppKit menu mismatch ({language:?}, changed={changed}, paused={paused}, ready={ready})"
+                ));
+            }
+            if restart {
+                assert!(matches!(requests.try_recv(), Ok(Action::Refresh)));
+                assert!(matches!(requests.try_recv(), Ok(Action::Restart)));
+            }
+            assert!(requests.try_recv().is_err(), "unexpected menu action");
+        }
+    }
+    println!("PASS AppKit menu refresh, pause and restart in Russian and English");
     Ok(())
 }
 

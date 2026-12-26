@@ -91,7 +91,11 @@ fn main() -> eframe::Result {
                 Client::new(cc.egui_ctx.clone(), args.config)?
             };
             #[cfg(target_os = "macos")]
-            system::install(cc, client.actions.clone())?;
+            if check {
+                system::check_menu(cc)?;
+            } else {
+                system::install(cc, client.actions.clone())?;
+            }
             let logo = cc.egui_ctx.load_texture(
                 "kbd53",
                 egui::ColorImage::from_rgba_unmultiplied(
