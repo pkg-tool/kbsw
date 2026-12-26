@@ -143,6 +143,12 @@ impl KeystrokeBuffer {
         self.discarding = true;
     }
 
+    /// There is no reliable word boundary at the start of new input.
+    #[must_use]
+    pub fn is_discarding(&self) -> bool {
+        self.discarding
+    }
+
     /// Emit one word when a press closes it. Releases have no text effect.
     pub fn push(&mut self, ev: &KeyEvent) -> Option<Word> {
         if ev.kind == EventKind::Release {
@@ -519,11 +525,13 @@ mod tests {
         let w = b.push(&ev(0, 20, Some('t'), ModState::empty(), t)).unwrap();
         assert_eq!(w.text, "aaaa");
         assert!(matches!(w.terminator, Terminator::MaxLength));
+        assert!(b.is_discarding());
         // A suffix after overflow must not be converted on its own.
         b.push(&ev(0, 20, Some('t'), ModState::empty(), t));
         assert!(b
             .push(&ev(0, 57, Some(' '), ModState::empty(), t))
             .is_none());
+        assert!(!b.is_discarding());
         for _ in 0..4 {
             b.push(&ev(0, 30, Some('a'), ModState::empty(), t));
         }

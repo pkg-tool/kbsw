@@ -25,6 +25,9 @@ for name in kbd53-ui kbd53; do
         actual=$("$binary" --version)
         [[ $actual == "$name $version" ]]
         echo "PASS $actual started on $cpu"
+        if [[ $name == kbd53 ]]; then
+            python3 "$root/scripts/test-macos-doctor.py" "$binary"
+        fi
     else
         echo "Skipped startup of $name for a different CPU"
     fi

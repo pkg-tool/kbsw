@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use kbd53_app::ipc;
 #[cfg(target_os = "linux")]
 use kbd53_app::setup;
+use kbd53_i18n::{tr, tr_format};
 #[cfg(target_os = "linux")]
 use kbd53_linux::XdgAutoLaunch as LoginItem;
 #[cfg(target_os = "macos")]
@@ -15,12 +16,12 @@ use kbd53_macos::autolaunch::LoginItem;
 use kbd53_platform::AutoLaunch;
 
 #[derive(Parser)]
-#[command(version, about = "Исправление раскладки клавиатуры")]
+#[command(version, about = tr("Исправление раскладки клавиатуры", "Correct text typed in the wrong keyboard layout"))]
 struct Cli {
-    /// Файл настроек (по умолчанию ~/.config/kbd53/config.toml).
+    #[arg(help = tr("Файл настроек (по умолчанию ~/.config/kbd53/config.toml).", "Service configuration file (default ~/.config/kbd53/config.toml)."))]
     #[arg(long, global = true)]
     config: Option<PathBuf>,
-    /// Путь к сокету работающего kbd53d.
+    #[arg(help = tr("Путь к сокету работающего kbd53d.", "Socket of the running service."))]
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
     #[command(subcommand)]
@@ -42,53 +43,62 @@ enum Startup {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Раскладка, приложение и состояние свитчера.
+    #[command(about = tr("Раскладка, приложение и состояние свитчера.", "Show the layout, application and service status."))]
     Status,
-    /// Исправить выделение или последнее слово у курсора.
+    #[command(about = tr("Исправить выделение или последнее слово у курсора.", "Correct the selection or the last word at the caret."))]
     Word,
-    /// Перевести набранную фразу в подходящую раскладку.
+    #[command(about = tr("Сменить регистр выделения без переключения раскладки.", "Change the case of the selection without switching layouts."))]
+    Case,
+    #[command(about = tr("Клавиша смены регистра выделения — F12, Pause (F15 на Mac) или off.", "Set the case shortcut to F12, Pause (F15 on Mac) or off."))]
+    CaseKey { key: String },
+    #[command(about = tr("Перевести набранную фразу в подходящую раскладку.", "Correct a recently typed phrase."))]
     Convert,
-    /// Вернуть последнее исправление до следующего ввода.
+    #[command(about = tr("Вернуть последнее исправление до следующего ввода.", "Undo the last correction before you type again."))]
     Undo,
-    /// Клавиша исправления — Pause (F15 на Mac), F12, DoubleShift или off.
+    #[command(about = tr("Клавиша исправления — Pause (F15 на Mac), F12, DoubleShift или off.", "Set the correction shortcut to Pause (F15 on Mac), F12, DoubleShift or off."))]
     Hotkey { key: String },
-    /// Включить или выключить автоисправление. Ручной режим остаётся доступен.
+    #[command(about = tr("Включить или выключить автоисправление. Ручной режим остаётся доступен.", "Turn automatic correction on or off. Manual correction stays available."))]
     Auto { mode: Toggle },
-    /// Переключать раскладки по кругу при повторном исправлении слова.
+    #[command(about = tr("Переключать раскладки по кругу при повторном исправлении слова.", "Cycle through layouts each time you correct the same word."))]
     Cycle { mode: Toggle },
-    /// Приостановить обработку ввода и забыть набранное.
+    #[command(about = tr("Приостановить обработку ввода и забыть набранное.", "Pause input processing and forget recent typing."))]
     Pause,
-    /// Продолжить обработку ввода.
+    #[command(about = tr("Продолжить обработку ввода.", "Resume input processing."))]
     Resume,
-    /// Перечитать настройки и словари.
+    #[command(about = tr("Перечитать настройки и словари.", "Reload settings and dictionaries."))]
     Reload,
-    /// Версия работающего kbd53d.
+    #[command(about = tr("Язык интерфейса и меню (auto, ru или en).", "Set the language for Settings and menus to auto, ru or en."))]
+    Language {
+        #[arg(value_parser = ["auto", "en", "ru"])]
+        language: String,
+    },
+    #[command(about = tr("Версия работающего kbd53d.", "Show the version of the running service."))]
     Version,
-    /// Список раскладок с номерами.
+    #[command(about = tr("Список раскладок с номерами.", "List layout IDs and names."))]
     Layouts,
-    /// Переключиться на раскладку с указанным номером.
+    #[command(about = tr("Переключиться на раскладку с указанным номером.", "Select a layout by its numeric ID."))]
     Switch { id: u32 },
-    /// Остановить kbd53d.
+    #[command(about = tr("Остановить kbd53d.", "Stop the service."))]
     Quit,
-    /// Проверить доступ к устройствам, раскладки и словари.
+    #[command(about = tr("Проверить доступ к устройствам, раскладки и словари.", "Check permissions, layouts and dictionaries."))]
     Doctor,
-    /// Открыть настройку доступа к клавиатуре.
+    #[command(about = tr("Открыть настройку доступа к клавиатуре.", "Set up keyboard access."))]
     Configure {
-        /// Оставить терминал открытым для чтения инструкций.
+        #[arg(help = tr("Оставить терминал открытым для чтения инструкций.", "Keep the terminal open to read instructions."))]
         #[arg(long)]
         wait: bool,
     },
-    /// Включить расширение kbd53 для GNOME или изменить его состояние.
+    #[command(about = tr("Включить расширение kbd53 для GNOME или изменить его состояние.", "Set up or manage the kbd53 GNOME extension."))]
     #[cfg(target_os = "linux")]
     Extension {
-        /// Проверить, отвечает ли расширение, без установки и изменения настроек.
+        #[arg(help = tr("Проверить, отвечает ли расширение, без установки и изменения настроек.", "Check whether the extension responds without making any changes."))]
         #[arg(long, conflicts_with = "disable")]
         status: bool,
-        /// Отключить расширение и удалить только установленную kbd53 пользовательскую копию.
+        #[arg(help = tr("Отключить расширение и удалить только установленную kbd53 пользовательскую копию.", "Disable the extension and remove the user copy installed by kbd53."))]
         #[arg(long)]
         disable: bool,
     },
-    /// Управлять запуском kbd53d при входе в сеанс.
+    #[command(about = tr("Управлять запуском kbd53d при входе в сеанс.", "Manage automatic startup at login."))]
     Autostart {
         #[arg(default_value = "status")]
         mode: Startup,
@@ -96,6 +106,10 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    kbd53_i18n::use_system_languages(&kbd53_macos::desktop::preferred_languages());
+    // Resolve CLI help before clap renders the subcommands.
+    kbd53_config::init_language();
     let cli = Cli::parse();
     let wait = matches!(cli.cmd, Cmd::Configure { wait: true });
     let result = match run(cli) {
@@ -107,7 +121,13 @@ fn main() -> ExitCode {
         }
     };
     if wait {
-        println!("Нажмите Enter, чтобы закрыть окно.");
+        println!(
+            "{}",
+            tr(
+                "Нажмите Enter, чтобы закрыть окно.",
+                "Press Enter to close this window."
+            )
+        );
         let _ = std::io::stdin().read_line(&mut String::new());
     }
     result
@@ -124,13 +144,32 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
                 extension::enable()?;
             }
             if LoginItem::new()?.refresh()? {
-                println!("Автозапуск обновлён для текущей установки kbd53.");
+                println!(
+                    "{}",
+                    tr(
+                        "Автозапуск обновлён для текущей установки kbd53.",
+                        "Updated login startup for this installation of kbd53."
+                    )
+                );
             }
             let ui = std::env::current_exe()?.with_file_name("kbd53-ui");
             if ui == std::path::Path::new("/usr/bin/kbd53-ui") {
-                println!("Откройте kbd53 в меню приложений и нажмите «Запустить».");
+                println!(
+                    "{}",
+                    tr(
+                        "Откройте kbd53 в меню приложений и нажмите «Запустить».",
+                        "Open kbd53 in the app launcher and click Start."
+                    )
+                );
             } else {
-                println!("Откройте {} и нажмите «Запустить».", ui.display());
+                println!(
+                    "{}",
+                    tr_format!(
+                        "Откройте {} и нажмите «Запустить».",
+                        "Open {} and click Start.",
+                        ui.display()
+                    )
+                );
             }
             return Ok(true);
         }
@@ -159,15 +198,68 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Cmd::Doctor => {
             let config = kbd53_config::load(cli.config.as_deref())?;
             let socket = cli.socket.unwrap_or_else(|| ipc::socket_path(&config));
-            println!("Конфигурация kbd53 корректна. Разрешения проверяются в окне приложения.");
-            if let Ok(layouts) = ipc::send(&socket, "LAYOUTS") {
-                if let Some(names) = layouts.strip_prefix("OK ") {
-                    println!("Доступные источники ввода — {names}");
-                    return Ok(true);
+            println!(
+                "{}",
+                tr(
+                    "Конфигурация kbd53 корректна. Разрешения проверяются в окне приложения.",
+                    "The kbd53 configuration is valid. Check permissions in the app."
+                )
+            );
+            // TIS enumeration runs synchronously on the CLI main thread and
+            // does not require Input Monitoring or Accessibility permissions.
+            let tis_ok = match kbd53_macos::desktop::source_info() {
+                Ok(info) => {
+                    let sources =
+                        kbd53_app::sources::describe(&info.layouts, info.current, &config);
+                    println!("{}", kbd53_app::sources::summary(&sources, &config));
+                    if let Some(message) = info.setup_hint {
+                        println!("{message}");
+                    }
+                    info.setup_hint.is_none() && info.current.is_some()
                 }
-            }
-            println!("Служба не отвечает. Откройте kbd53.app и проверьте разрешения «Универсальный доступ» и «Мониторинг ввода».");
-            return Ok(false);
+                Err(error) => {
+                    println!(
+                        "{}",
+                        tr_format!(
+                            "Не удалось получить раскладки macOS — {error}.",
+                            "Could not read the macOS keyboard layouts. {error}"
+                        )
+                    );
+                    false
+                }
+            };
+            let daemon_ok = match ipc::send(&socket, "LAYOUTS") {
+                Ok(reply) => {
+                    if let Some(names) = reply.strip_prefix("OK ") {
+                        println!(
+                            "{}",
+                            tr_format!(
+                                "Служба отвечает ({}). Доступные источники ввода — {names}",
+                                "Service online ({}). Available input sources — {names}",
+                                socket.display()
+                            )
+                        );
+                        true
+                    } else {
+                        println!(
+                            "{}",
+                            tr_format!(
+                                "Служба ответила ошибкой ({}): {reply}",
+                                "Service error ({}) — {reply}",
+                                socket.display()
+                            )
+                        );
+                        false
+                    }
+                }
+                Err(error) => {
+                    println!("{}",tr_format!("Служба не отвечает ({}): {error}. Откройте kbd53.app и проверьте разрешения «Универсальный доступ» и «Мониторинг ввода».", "Service unavailable ({}) — {error}. Open kbd53.app and check Accessibility and Input Monitoring permissions.",
+                        socket.display()
+                    ));
+                    false
+                }
+            };
+            return Ok(tis_ok && daemon_ok);
         }
         Cmd::Autostart { mode } => {
             let launcher = LoginItem::new()?.with_config(cli.config.as_deref())?;
@@ -181,6 +273,8 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         }
         Cmd::Status => "STATUS".into(),
         Cmd::Word => "WORD".into(),
+        Cmd::Case => "CASE".into(),
+        Cmd::CaseKey { key } => format!("CASEKEY {key}"),
         Cmd::Hotkey { key } => format!("HOTKEY {key}"),
         Cmd::Convert => "CONVERT".into(),
         Cmd::Undo => "UNDO".into(),
@@ -191,6 +285,7 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         Cmd::Pause => "PAUSE".into(),
         Cmd::Resume => "RESUME".into(),
         Cmd::Reload => "RELOAD".into(),
+        Cmd::Language { language } => format!("LANGUAGE {language}"),
         Cmd::Version => "VERSION".into(),
         Cmd::Layouts => "LAYOUTS".into(),
         Cmd::Switch { id } => format!("SWITCH {id}"),
@@ -201,8 +296,9 @@ fn run(cli: Cli) -> Result<bool, Box<dyn std::error::Error>> {
         None => ipc::socket_path(&kbd53_config::load(cli.config.as_deref())?),
     };
     let result = ipc::send(&socket, &line).map_err(|e| {
-        format!(
+        tr_format!(
             "Нет ответа от kbd53d ({}). Откройте kbd53 и запустите службу. {e}",
+            "No response from kbd53d ({}). Open kbd53 and start the service. {e}",
             socket.display()
         )
     })?;

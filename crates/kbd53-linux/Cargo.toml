@@ -13,6 +13,7 @@ all = "warn"
 style = "warn"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+kbd53-i18n.workspace = true
 kbd53-core = { workspace = true }
 kbd53-platform = { workspace = true }
 libc = { workspace = true }

@@ -6,6 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use kbd53_i18n::{tr, tr_format};
 use kbd53_platform::{AutoLaunch, PlatformError};
 
 const LABEL: &str = "io.github.kbd53.ui";
@@ -23,7 +24,11 @@ impl LoginItem {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
-            .ok_or_else(|| PlatformError::Unavailable("Missing absolute HOME".into()))?;
+            .ok_or_else(|| {
+                PlatformError::Unavailable(
+                    tr("Не задан абсолютный путь HOME", "Missing absolute HOME").into(),
+                )
+            })?;
         let ui = std::env::current_exe()
             .map_err(|e| PlatformError::io("resolve kbd53-ui", e))?
             .with_file_name(UI);
@@ -68,8 +73,11 @@ fn owned(meta: &fs::Metadata) -> bool {
 
 fn unmanaged() -> PlatformError {
     PlatformError::PermissionDenied(
-        "Файл или каталог автозапуска macOS не принадлежит пользователю либо был изменён вручную"
-            .into(),
+        tr(
+            "Файл или каталог автозапуска macOS не принадлежит пользователю либо был изменён вручную",
+            "The macOS login item file or folder is not owned by this user or was modified manually",
+        )
+        .into(),
     )
 }
 
@@ -82,7 +90,11 @@ fn xml_path(path: &Path) -> Result<String, PlatformError> {
                     .chars()
                     .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
         })
-        .ok_or_else(|| PlatformError::Malformed("invalid LaunchAgent path".into()))?;
+        .ok_or_else(|| {
+            PlatformError::Malformed(
+                tr("Недопустимый путь LaunchAgent", "Invalid LaunchAgent path").into(),
+            )
+        })?;
     // These are element contents, never shell commands or XML attributes.
     Ok(text
         .replace('&', "&amp;")
@@ -118,7 +130,13 @@ fn plist(ui: &Path, config: Option<&Path>) -> Result<String, PlatformError> {
 "#
     );
     if body.len() as u64 > MAX_PLIST {
-        return Err(PlatformError::Malformed("LaunchAgent path too long".into()));
+        return Err(PlatformError::Malformed(
+            tr(
+                "Путь LaunchAgent слишком длинный",
+                "LaunchAgent path is too long",
+            )
+            .into(),
+        ));
     }
     Ok(body)
 }
@@ -179,14 +197,19 @@ impl AutoLaunch for LoginItem {
             .any(|part| part.as_os_str() == "AppTranslocation")
         {
             return Err(PlatformError::Unavailable(
-                "Перенесите kbd53.app в «Программы» и откройте оттуда перед включением автозапуска.".into(),
+                tr(
+                    "Перенесите kbd53.app в «Программы» и откройте оттуда перед включением автозапуска.",
+                    "Move kbd53.app to Applications and open it from there before enabling launch at login.",
+                )
+                .into(),
             ));
         }
         let body = plist(&self.ui, self.config.as_deref())?;
         if !fs::metadata(&self.ui).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0) {
-            return Err(PlatformError::Unavailable(format!(
-                "{} не найден или не исполняемый",
-                self.ui.display()
+            let ui = self.ui.display();
+            return Err(PlatformError::Unavailable(tr_format!(
+                "{ui} не найден или не исполняемый",
+                "{ui} was not found or is not executable"
             )));
         }
         let path = self.path()?;

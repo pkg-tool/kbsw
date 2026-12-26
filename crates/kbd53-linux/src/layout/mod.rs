@@ -3,6 +3,7 @@
 mod atspi;
 pub mod gnome;
 pub(super) mod primary;
+mod watch;
 mod x11;
 
 use kbd53_platform::{ActiveAppObserver, AppId, LayoutController, PlatformError};

@@ -56,9 +56,9 @@ jobs:
 
   macos:
     name: macOS Apple Silicon and Universal
-    # Intel hosts can cross-compile arm64 with Xcode even when GitHub
-    # cannot allocate an Apple Silicon runner.
-    runs-on: macos-26-intel
+    # Test Apple Silicon directly on candidate branches. Keep publication
+    # independent of arm64 runner availability and test Universal on Intel.
+    runs-on: ${{ github.ref == 'refs/heads/master' && 'macos-26-intel' || 'macos-15' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,7 +73,9 @@ jobs:
             --target aarch64-apple-darwin,x86_64-apple-darwin
           cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
       - name: Run native tests
-        run: cargo test --locked --workspace --exclude kbd53-linux
+        env:
+          KBD53_REQUIRE_QUARTZ: '1'
+        run: cargo test --locked --workspace --exclude kbd53-linux --features kbd53-macos/native-check
       - name: Build, mount and verify both disk images
         run: |
           export SOURCE_DATE_EPOCH=$(git show -s --format=%ct HEAD)

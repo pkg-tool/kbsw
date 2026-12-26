@@ -1,5 +1,10 @@
 //! Select a layout and validate the edit before it can affect the keyboard.
 
+mod word_rules;
+
+use word_rules::RuleMatch;
+pub use word_rules::{RuleAction, TargetError, WordRules};
+
 use crate::buffer::{Terminator, Word};
 use crate::layout::{Layout, LayoutId};
 use crate::replacement::{readings, ConversionPlan, ReplacementUnit};
@@ -24,6 +29,7 @@ pub enum Decision {
 pub struct Detector {
     dicts: Dictionaries,
     min_word_len: usize,
+    rules: WordRules,
 }
 
 impl Detector {
@@ -32,7 +38,23 @@ impl Detector {
         Self {
             dicts,
             min_word_len,
+            rules: WordRules::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_rules(mut self, rules: WordRules) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    #[must_use]
+    pub fn rules(&self) -> &WordRules {
+        &self.rules
+    }
+
+    pub fn set_rules(&mut self, rules: WordRules) {
+        self.rules = rules;
     }
 
     /// Only a visible separator is a safe place to correct a completed word.
@@ -47,35 +69,101 @@ impl Detector {
         word: &Word,
         layouts: impl Iterator<Item = &'a Layout>,
     ) -> Decision {
+        self.decide_with_spelling(word, layouts).0
+    }
+
+    /// Also return the typed source spelling without the chosen separators.
+    /// The spelling is private undo context and must never be logged.
+    pub fn decide_with_spelling<'a>(
+        &self,
+        word: &Word,
+        layouts: impl Iterator<Item = &'a Layout>,
+    ) -> (Decision, Option<String>) {
         if !matches!(
             word.terminator,
             Terminator::Whitespace(' ') | Terminator::Punctuation(_)
         ) || word.text.chars().any(|c| c.is_numeric() || c.is_control())
-            || self.dicts.contains(word.layout, &word.text)
         {
-            return Decision::Keep;
+            return (Decision::Keep, None);
         }
 
-        let Some((target, plan)) = self.match_word(word, layouts) else {
-            return Decision::Keep;
+        let rule = self.rules.at_boundary(&word.text);
+        let exact = rule.as_ref().is_some_and(|r| !r.prefix);
+        let selected = match rule {
+            Some(rule) => self.rule_plan(word, layouts, rule),
+            None if self.dicts.contains(word.layout, &word.text) => return (Decision::Keep, None),
+            None => self.match_word(word, layouts),
         };
-        // Apply the minimum length to the word itself, excluding any
-        // punctuation retained by the chosen reading.
-        if plan.target_core.chars().count() < self.min_word_len
+        let Some((target, plan)) = selected else {
+            return (Decision::Keep, None);
+        };
+        // A winning dictionary reading may reveal additional punctuation,
+        // e.g. the final б in `Руддщб` is the comma in `Hello,`. Such a reading
+        // can veto the edit, but must never force one by dropping a letter.
+        if plan.source_core != word.text
+            && self
+                .rules
+                .resolve(&plan.source_core)
+                .is_some_and(|action| action != RuleAction::Use(target.id))
+        {
+            return (Decision::Keep, None);
+        }
+        // Only a user-specified exact spelling can opt a short word in.
+        // Prefix and dictionary matches still need the configured length.
+        if (!exact && plan.target_core.chars().count() < self.min_word_len)
             || looks_like_identifier(&plan.target_core)
             || !matches!(
                 word.separator_in(target),
                 Some(' ' | ',' | '.' | '!' | '?' | ':' | ';')
             )
         {
-            return Decision::Keep;
+            return (Decision::Keep, None);
         }
-        Decision::Switch {
+        let decision = Decision::Switch {
             from: word.layout,
             to: target.id,
             retype: plan.text,
             backspaces: plan.backspaces,
+        };
+        (decision, Some(plan.source_core))
+    }
+
+    // A configured target overrides dictionaries, never the caller's pair
+    // filter. Do not silently substitute another layout or an unmapped key.
+    fn rule_plan<'a>(
+        &self,
+        word: &Word,
+        layouts: impl Iterator<Item = &'a Layout>,
+        rule: RuleMatch<'_>,
+    ) -> Option<(&'a Layout, ConversionPlan)> {
+        let RuleAction::Use(id) = rule.action else {
+            return None;
+        };
+        if id == word.layout || looks_like_identifier(rule.core) {
+            return None;
         }
+        let mut candidates = layouts.filter(|layout| layout.id == id);
+        let target = candidates.next()?;
+        if candidates.next().is_some()
+            || word
+                .keystrokes
+                .iter()
+                .any(|&(code, shift)| target.map.decode(code, shift).is_none())
+        {
+            return None;
+        }
+        let units = ReplacementUnit::from_word(word)?;
+        // A prefix can leave the final key ambiguous, e.g. ю and a period
+        // in `k.,k..`. Prefer a confirmed longer word in the chosen layout.
+        let plan = readings(&units, target).find(|plan| {
+            plan.source_core == rule.core
+                || (rule.allows_longer(&plan.source_core)
+                    && self.dicts.contains(id, &plan.target_core))
+        })?;
+        if !plan.target_core.chars().all(char::is_alphabetic) {
+            return None;
+        }
+        Some((target, plan))
     }
 
     fn match_word<'a>(
@@ -148,6 +236,7 @@ mod tests {
             (49, 'n', 'т'),
             (24, 'o', 'щ'),
             (47, 'v', 'м'),
+            (37, 'k', 'л'),
         ];
         let mut us = LayoutMap::new();
         let mut ru = LayoutMap::new();
@@ -159,6 +248,12 @@ mod tests {
         ru.insert(51, 'б', 'Б');
         us.insert(52, '.', '>');
         ru.insert(52, 'ю', 'Ю');
+        us.insert(26, '[', '{');
+        ru.insert(26, 'х', 'Х');
+        us.insert(27, ']', '}');
+        ru.insert(27, 'ъ', 'Ъ');
+        us.insert(8, '7', '&');
+        ru.insert(8, '7', '?');
         [
             Layout {
                 id: LayoutId(0),
@@ -195,6 +290,178 @@ mod tests {
         dicts.insert(LayoutId(0), en.iter().map(|w| String::from(*w)).collect());
         dicts.insert(LayoutId(1), ru.iter().map(|w| String::from(*w)).collect());
         dicts
+    }
+
+    fn one_rule(pattern: &str, prefix: bool, action: RuleAction) -> WordRules {
+        let mut rules = WordRules::default();
+        rules.insert(pattern, prefix, action);
+        rules
+    }
+
+    #[test]
+    fn protection_is_case_insensitive_and_stops_at_real_boundaries() {
+        let layouts = layouts();
+        let detector = Detector::new(dictionaries(&[], &["привет", "хпривет", "приветбт"]), 3)
+            .with_rules(one_rule("ghbdtn", false, RuleAction::Keep));
+        for input in ["Ghbdtn", "GHBDTN,", "[Ghbdtn]."] {
+            let mut word = typed(input, &layouts[0]);
+            word.terminator = Terminator::Punctuation('!');
+            assert_eq!(
+                detector.decide_with_spelling(&word, layouts.iter()),
+                (Decision::Keep, None)
+            );
+        }
+        for input in ["[ghbdtn", "ghbdtn,n"] {
+            assert!(matches!(
+                detector.decide(&typed(input, &layouts[0]), &layouts),
+                Decision::Switch { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_letter_that_becomes_a_separator_can_veto_but_never_force_a_switch() {
+        let layouts = layouts();
+        let word = typed("Приветб", &layouts[1]);
+        let detector = Detector::new(dictionaries(&["ghbdtn"], &[]), 3);
+        let (decision, spelling) = detector.decide_with_spelling(&word, layouts.iter());
+        assert!(matches!(decision, Decision::Switch { retype, .. } if retype == "Ghbdtn,"));
+        assert_eq!(spelling.as_deref(), Some("Привет"));
+        let keep = detector.with_rules(one_rule("привет", false, RuleAction::Keep));
+        assert_eq!(keep.decide(&word, &layouts), Decision::Keep);
+        let use_us = Detector::new(dictionaries(&["ghbdtn"], &["приветб"]), 3)
+            .with_rules(one_rule("привет", false, RuleAction::Use(layouts[0].id)));
+        assert_eq!(use_us.decide(&word, &layouts), Decision::Keep);
+    }
+
+    #[test]
+    fn explicit_target_beats_dictionaries_only_when_unique_and_allowed() {
+        let [us, ru] = layouts();
+        let mut other = ru.clone();
+        other.id = LayoutId(2);
+        let word = typed("[Ghbdtn],", &us);
+        let detector = Detector::new(dictionaries(&["[ghbdtn],", "ghbdtn"], &[]), 3)
+            .with_rules(one_rule("ghbdtn", false, RuleAction::Use(ru.id)));
+        for order in [[&other, &ru], [&ru, &other]] {
+            let (decision, spelling) = detector.decide_with_spelling(&word, order.into_iter());
+            assert_eq!(
+                decision,
+                Decision::Switch {
+                    from: us.id,
+                    to: ru.id,
+                    retype: "Привет],".into(),
+                    backspaces: 8,
+                }
+            );
+            assert_eq!(spelling.as_deref(), Some("Ghbdtn"));
+        }
+        for order in [[&us, &other], [&ru, &ru]] {
+            assert_eq!(detector.decide_in(&word, order.into_iter()), Decision::Keep);
+        }
+        for id in [us.id, LayoutId(8)] {
+            let detector = Detector::new(dictionaries(&[], &["привет"]), 3).with_rules(one_rule(
+                "ghbdtn",
+                false,
+                RuleAction::Use(id),
+            ));
+            assert_eq!(
+                detector.decide_in(&word, [&us, &ru].into_iter()),
+                Decision::Keep
+            );
+        }
+    }
+
+    #[test]
+    fn prefix_rules_respect_minimum_length_identifiers_separators_and_mapping() {
+        let [us, mut ru] = layouts();
+        let detector = Detector::new(Dictionaries::new(), 3).with_rules(one_rule(
+            "gh",
+            true,
+            RuleAction::Use(ru.id),
+        ));
+        for input in ["gh.", "gh7", "ghBdtn"] {
+            assert_eq!(
+                detector.decide_in(&typed(input, &us), [&ru].into_iter()),
+                Decision::Keep
+            );
+        }
+        let mut word = typed("Ghbdtn.", &us);
+        for terminator in [
+            Terminator::MaxLength,
+            Terminator::CommandModifier,
+            Terminator::NonText,
+            Terminator::Whitespace('\t'),
+            Terminator::Punctuation('/'),
+        ] {
+            word.terminator = terminator;
+            assert_eq!(detector.decide_in(&word, [&ru].into_iter()), Decision::Keep);
+        }
+        word.terminator = Terminator::Punctuation('&');
+        word.terminator_stroke = Some((8, true));
+        assert!(matches!(detector.decide_in(&word, [&ru].into_iter()),
+            Decision::Switch { retype, .. } if retype == "Привет."));
+        ru.map.insert_levels(35, None, None);
+        assert_eq!(detector.decide_in(&word, [&ru].into_iter()), Decision::Keep);
+    }
+
+    #[test]
+    fn a_prefix_keeps_the_closing_bracket_even_if_its_key_completes_a_known_word() {
+        let layouts = layouts();
+        let word = typed("[ghbdtn]", &layouts[0]);
+        let detector = Detector::new(dictionaries(&[], &["приветъ"]), 3).with_rules(one_rule(
+            "ghb",
+            true,
+            RuleAction::Use(layouts[1].id),
+        ));
+        let (decision, spelling) = detector.decide_with_spelling(&word, layouts.iter());
+        assert_eq!(spelling.as_deref(), Some("ghbdtn"));
+        assert_eq!(
+            decision,
+            Decision::Switch {
+                from: layouts[0].id,
+                to: layouts[1].id,
+                retype: "привет]".into(),
+                backspaces: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn reloading_rules_updates_both_short_word_decisions_and_preview() {
+        let layouts = layouts();
+        let word = typed("gh", &layouts[0]);
+        let target = RuleAction::Use(layouts[1].id);
+        let mut detector = Detector::new(Dictionaries::new(), 3);
+        for (prefix, action, changes) in [
+            (true, target, false),
+            (false, target, true),
+            (false, RuleAction::Keep, false),
+        ] {
+            detector.set_rules(one_rule("gh", prefix, action));
+            assert_eq!(detector.rules().resolve_at_boundary("Gh!"), Some(action));
+            assert_eq!(
+                matches!(detector.decide(&word, &layouts), Decision::Switch { .. }),
+                changes
+            );
+        }
+        detector.set_rules(WordRules::default());
+        assert_eq!(detector.rules().resolve("gh"), None);
+        assert_eq!(detector.decide(&word, &layouts), Decision::Keep);
+    }
+
+    #[test]
+    fn a_prefix_uses_the_dictionary_to_distinguish_a_final_letter_from_a_period() {
+        let layouts = layouts();
+        let word = typed("k.,k..", &layouts[0]);
+        let use_ru = RuleAction::Use(layouts[1].id);
+        let mut detector = Detector::new(dictionaries(&["k.,k."], &["люблю"]), 3)
+            .with_rules(one_rule("k.", true, use_ru));
+        let (decision, spelling) = detector.decide_with_spelling(&word, layouts.iter());
+        assert!(matches!(decision, Decision::Switch { retype, .. } if retype == "люблю."));
+        assert_eq!(spelling.as_deref(), Some("k.,k."));
+        detector.set_rules(one_rule("k.,k", false, use_ru));
+        assert!(matches!(detector.decide(&word, &layouts),
+            Decision::Switch { retype, .. } if retype == "любл.."));
     }
 
     #[test]

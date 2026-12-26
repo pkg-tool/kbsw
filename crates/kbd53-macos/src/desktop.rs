@@ -4,19 +4,71 @@
 use std::ffi::CStr;
 
 use kbd53_core::{Layout, LayoutId, LayoutMap};
+use kbd53_i18n::tr;
 use kbd53_platform::window::{Focus, Selection, MAX_SELECTION_CHARS};
 use kbd53_platform::PlatformError;
 
 use crate::keys::{is_typing_code, physical_code};
 
 #[cfg(target_os = "macos")]
-pub use native::connect;
+pub use native::{connect, preferred_languages, source_info};
+
+#[cfg(all(target_os = "macos", feature = "native-check"))]
+mod reference;
+#[cfg(all(target_os = "macos", feature = "native-check"))]
+pub use reference::check_native_layouts;
+
+#[cfg(any(test, target_os = "macos"))]
+fn decode_languages(buffer: &[u8], length: usize) -> String {
+    buffer
+        .get(..length)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Diagnostics can show the current keyboard even before a second one is enabled.
+pub struct SourceInfo {
+    pub layouts: Vec<Layout>,
+    pub current: Option<LayoutId>,
+    pub setup_hint: Option<&'static str>,
+}
+
+fn setup_hint(layouts: &[Layout]) -> Option<&'static str> {
+    (layouts.len() < 2).then(|| {
+        tr(
+            "Добавьте хотя бы две раскладки в настройках клавиатуры macOS, например ABC и Русская.",
+            "Add at least two input sources in macOS Keyboard settings, such as ABC and Russian.",
+        )
+    })
+}
+
+// TIS may include an unsupported layout between two usable keyboards.
+fn source_at(layouts: &[Layout], index: isize) -> Option<&Layout> {
+    layouts.iter().find(|l| l.id.0 as isize == index)
+}
+
+impl SourceInfo {
+    fn new(layouts: Vec<Layout>, index: isize) -> Self {
+        Self {
+            current: source_at(&layouts, index).map(|layout| layout.id),
+            setup_hint: setup_hint(&layouts),
+            layouts,
+        }
+    }
+}
 
 // AX indexes NSString in UTF-16 units. One Unicode scalar can occupy two.
 const MAX_SELECTION_UNITS: usize = 2 * MAX_SELECTION_CHARS;
 
 fn selection_error() -> PlatformError {
-    PlatformError::Unavailable("Не удалось подтвердить выделение в текущем поле".into())
+    PlatformError::Unavailable(
+        tr(
+            "Не удалось подтвердить выделение в текущем поле",
+            "Could not verify selection in the current field",
+        )
+        .into(),
+    )
 }
 
 // Keep the focus check ahead of the AX call. A protected field must never
@@ -119,24 +171,54 @@ impl SourceMap {
     }
 }
 
+// Exercise the same TIS identifier, language and Quartz key conversion as
+// the native adapter when the service test runs without a macOS desktop.
+#[cfg(test)]
+pub(super) fn test_layout(
+    index: u32,
+    identifier: &str,
+    language: &str,
+    levels: impl IntoIterator<Item = (u16, char)>,
+) -> Layout {
+    let mut source = SourceMap::new();
+    source.identifier[..identifier.len()].copy_from_slice(identifier.as_bytes());
+    source.language[..language.len()].copy_from_slice(language.as_bytes());
+    source.levels[0x31] = [32, 32];
+    for (mac, ch) in levels {
+        source.levels[usize::from(mac)] = [ch as u32, ch.to_uppercase().next().unwrap() as u32];
+    }
+    source.layout(LayoutId(index)).unwrap()
+}
+
 #[cfg(target_os = "macos")]
 mod native {
     use std::ffi::c_void;
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
     use std::sync::Arc;
 
-    use kbd53_platform::window::{Focus, Selection};
+    use kbd53_platform::window::{Focus, Selection, Shortcuts};
     use kbd53_platform::{
         ActiveAppObserver, AppId, InputInjector, LayoutController, PlatformError,
     };
 
-    use super::{read_selection, string, Layout, LayoutId, SourceMap};
+    use super::{
+        decode_languages, read_selection, setup_hint, source_at, string, tr, Layout, LayoutId,
+        SourceInfo, SourceMap,
+    };
 
     unsafe extern "C" {
+        fn kbd53_preferred_languages(buffer: *mut u8, capacity: usize) -> usize;
         fn kbd53_desktop_open(count: *mut usize) -> *mut c_void;
         fn kbd53_desktop_close(handle: *mut c_void);
+        fn kbd53_desktop_watch(
+            handle: *mut c_void,
+            context: *const c_void,
+            notify: unsafe extern "C" fn(*const c_void),
+        ) -> *mut c_void;
+        fn kbd53_desktop_unwatch(subscription: *mut c_void);
         fn kbd53_desktop_map(handle: *mut c_void, index: usize, map: *mut SourceMap) -> bool;
+        fn kbd53_desktop_check_layouts(handle: *mut c_void) -> bool;
         fn kbd53_desktop_current(handle: *mut c_void) -> isize;
         fn kbd53_desktop_select(handle: *mut c_void, index: usize, expected: u64) -> bool;
         fn kbd53_desktop_focus(
@@ -160,8 +242,40 @@ mod native {
     }
 
     impl Desktop {
-        fn source(&self, index: isize) -> Option<&Layout> {
-            self.layouts.iter().find(|l| l.id.0 as isize == index)
+        fn open() -> Result<Self, PlatformError> {
+            let mut count = 0;
+            // SAFETY: count is a writable size_t. The returned handle is retained
+            // exactly once and immediately wrapped for automatic release.
+            let handle =
+                NonNull::new(unsafe { kbd53_desktop_open(&mut count) }).ok_or_else(|| {
+                    PlatformError::Unavailable(
+                        tr(
+                            "Нет доступа к раскладкам macOS",
+                            "Cannot access macOS input sources",
+                        )
+                        .into(),
+                    )
+                })?;
+            let mut desktop = Self {
+                handle,
+                layouts: Vec::new(),
+            };
+            for index in 0..count {
+                let mut source = SourceMap::new();
+                // SAFETY: SourceMap has the C representation used by the bridge.
+                // Keep the original index even when skipping an unsupported map.
+                if unsafe { kbd53_desktop_map(handle.as_ptr(), index, &mut source) } {
+                    desktop
+                        .layouts
+                        .extend(source.layout(LayoutId(index as u32)));
+                }
+            }
+            Ok(desktop)
+        }
+
+        fn current_index(&self) -> isize {
+            // SAFETY: The retained desktop outlives this call.
+            unsafe { kbd53_desktop_current(self.handle.as_ptr()) }
         }
     }
 
@@ -186,13 +300,32 @@ mod native {
         }
 
         fn current(&self) -> Result<LayoutId, PlatformError> {
-            // SAFETY: The retained desktop outlives this call.
-            let index = unsafe { kbd53_desktop_current(self.0.handle.as_ptr()) };
-            self.0.source(index)
+            source_at(&self.0.layouts, self.0.current_index())
                 .map(|l| l.id)
-                .ok_or_else(|| PlatformError::Unavailable(
-                    "Выберите обычную раскладку клавиатуры. После изменения списка источников перезапустите kbd53.".into()
+                .ok_or_else(|| {
+                    PlatformError::Unavailable(
+                        tr(
+                            "Выберите обычную раскладку клавиатуры. После изменения списка источников перезапустите kbd53.",
+                            "Select a standard keyboard layout. Restart kbd53 after changing input sources.",
+                        )
+                        .into(),
+                    )
+                })
+        }
+
+        fn check_layouts(&self) -> Result<(), PlatformError> {
+            // SAFETY: The retained desktop owns the snapshot being checked.
+            if unsafe { kbd53_desktop_check_layouts(self.0.handle.as_ptr()) } {
+                Ok(())
+            } else {
+                Err(PlatformError::Unavailable(
+                    tr(
+                        "Изменились раскладки или тип клавиатуры macOS. Перезапустите службу kbd53.",
+                        "macOS input sources or keyboard type changed. Restart the kbd53 service.",
+                    )
+                    .into(),
                 ))
+            }
         }
 
         fn switch_to(
@@ -201,9 +334,9 @@ mod native {
             window: u64,
             _: &mut dyn InputInjector,
         ) -> Result<(), PlatformError> {
-            if self.0.source(id.0 as isize).is_none() {
+            if source_at(&self.0.layouts, id.0 as isize).is_none() {
                 return Err(PlatformError::Unsupported(
-                    "Неизвестная раскладка macOS".into(),
+                    tr("Неизвестная раскладка macOS", "Unknown macOS input source").into(),
                 ));
             }
             // SAFETY: The handle is live and the selected index belongs to
@@ -211,19 +344,69 @@ mod native {
             if unsafe { kbd53_desktop_select(self.0.handle.as_ptr(), id.0 as usize, window) } {
                 Ok(())
             } else {
+                self.check_layouts()?;
                 Err(PlatformError::Unavailable(
-                    "Сменился фокус или macOS не приняла выбор раскладки".into(),
+                    tr(
+                        "Сменился фокус или macOS не приняла выбор раскладки",
+                        "Focus changed or macOS rejected the layout switch",
+                    )
+                    .into(),
                 ))
             }
         }
     }
 
+    struct Wake(Box<dyn Fn() + Send + Sync>);
+
+    unsafe extern "C" fn activated(context: *const c_void) {
+        // SAFETY: FocusWatch keeps the allocation alive until unwatch has
+        // excluded queued callbacks and completed any in-flight call.
+        let wake = unsafe { &*context.cast::<Wake>() };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (wake.0)()));
+    }
+
+    struct FocusWatch {
+        handle: NonNull<c_void>,
+        _wake: Arc<Wake>,
+    }
+
+    // SAFETY: The native cancellation gate can be closed from any thread.
+    unsafe impl Send for FocusWatch {}
+
+    impl Drop for FocusWatch {
+        fn drop(&mut self) {
+            // SAFETY: This registration owns the sole retained subscription.
+            // After the call returns the native side cannot reach _wake.
+            unsafe { kbd53_desktop_unwatch(self.handle.as_ptr()) };
+        }
+    }
+
     struct Observer {
+        watch: Option<FocusWatch>,
         desktop: Arc<Desktop>,
         shortcut: Arc<AtomicU32>,
     }
 
     impl ActiveAppObserver for Observer {
+        fn watch_focus(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
+            self.watch = None;
+            let wake = Arc::new(Wake(notify));
+            // SAFETY: The desktop is live and the callback address remains
+            // stable while this observer owns the returned subscription.
+            let handle = unsafe {
+                kbd53_desktop_watch(
+                    self.desktop.handle.as_ptr(),
+                    Arc::as_ptr(&wake).cast(),
+                    activated,
+                )
+            };
+            self.watch = NonNull::new(handle).map(|handle| FocusWatch {
+                handle,
+                _wake: wake,
+            });
+            self.watch.is_some()
+        }
+
         fn focus(&mut self) -> Result<Focus, PlatformError> {
             self.context().map(|(focus, _)| focus)
         }
@@ -242,7 +425,7 @@ mod native {
                     &mut index,
                 )
             };
-            let source = self.desktop.source(index);
+            let source = source_at(&self.desktop.layouts, index);
             let focus = Focus {
                 app: string(&bundle).map(|id| AppId(id.to_owned())),
                 token,
@@ -273,44 +456,72 @@ mod native {
             true
         }
 
-        fn controls_changed(&mut self, shortcut: Option<u32>) {
-            self.shortcut
-                .store(shortcut.unwrap_or(0), Ordering::Release);
+        fn controls_changed(&mut self, keys: Shortcuts) {
+            crate::keys::store_shortcuts(&self.shortcut, keys);
+        }
+
+        fn case_key_available(&self, code: u32) -> bool {
+            crate::keys::load_shortcuts(&self.shortcut).case == Some(code)
         }
     }
 
     type Controllers = (Box<dyn LayoutController>, Box<dyn ActiveAppObserver>);
 
+    /// Return macOS preferred languages as a bounded colon-separated list.
+    /// Safe on any thread without Accessibility or WindowServer access.
+    pub fn preferred_languages() -> String {
+        let mut buffer = [0u8; 512];
+        // SAFETY: buffer is writable for buffer.len() bytes and the bridge
+        // writes a bounded UTF-8/ASCII list returning its length without NUL.
+        let length = unsafe { kbd53_preferred_languages(buffer.as_mut_ptr(), buffer.len()) };
+        decode_languages(&buffer, length)
+    }
+
+    /// Read all usable TIS layouts, even on a Mac with a single input source.
+    /// No Accessibility query, event tap, change of source or subscription.
+    /// Call on the process main thread or with an active AppKit run loop.
+    ///
+    /// ```standalone_crate
+    /// if objc2_core_graphics::CGSessionCopyCurrentDictionary().is_none() {
+    ///     return;
+    /// }
+    /// let info = kbd53_macos::desktop::source_info().unwrap();
+    /// assert!(!info.layouts.is_empty());
+    /// assert_eq!(info.setup_hint.is_some(), info.layouts.len() < 2);
+    /// if let Some(active) = info.current {
+    ///     assert!(info.layouts.iter().any(|layout| layout.id == active));
+    /// }
+    /// for layout in info.layouts {
+    ///     assert_eq!(layout.map.decode(57, false), Some(' '));
+    ///     if layout.display_name == "com.apple.keylayout.ABC" {
+    ///         assert_eq!(layout.map.decode(21, false), Some('y'));
+    ///         assert_eq!(layout.map.decode(21, true), Some('Y'));
+    ///     }
+    /// }
+    /// ```
+    pub fn source_info() -> Result<SourceInfo, PlatformError> {
+        let mut desktop = Desktop::open()?;
+        let current = desktop.current_index();
+        Ok(SourceInfo::new(
+            std::mem::take(&mut desktop.layouts),
+            current,
+        ))
+    }
+
     /// Call from a service thread while the main AppKit run loop is running.
     pub fn connect(shortcut: Arc<AtomicU32>) -> Result<Controllers, PlatformError> {
-        let mut count = 0;
-        // SAFETY: count is a writable size_t. The returned handle is retained
-        // exactly once and immediately wrapped for automatic release.
-        let handle = NonNull::new(unsafe { kbd53_desktop_open(&mut count) })
-            .ok_or_else(|| PlatformError::Unavailable("Нет доступа к раскладкам macOS".into()))?;
-        let mut desktop = Desktop {
-            handle,
-            layouts: Vec::new(),
-        };
-        for index in 0..count {
-            let mut source = SourceMap::new();
-            // SAFETY: SourceMap has the C representation used by the bridge.
-            // Keep the original index even when skipping an unsupported map.
-            if unsafe { kbd53_desktop_map(handle.as_ptr(), index, &mut source) } {
-                desktop
-                    .layouts
-                    .extend(source.layout(LayoutId(index as u32)));
-            }
-        }
-        if desktop.layouts.len() < 2 {
-            return Err(PlatformError::Unavailable(
-                "Добавьте хотя бы две раскладки в настройках клавиатуры macOS, например ABC и Русская.".into(),
-            ));
+        let desktop = Desktop::open()?;
+        if let Some(message) = setup_hint(&desktop.layouts) {
+            return Err(PlatformError::Unavailable(message.into()));
         }
         let desktop = Arc::new(desktop);
         Ok((
             Box::new(Sources(desktop.clone())),
-            Box::new(Observer { desktop, shortcut }),
+            Box::new(Observer {
+                watch: None,
+                desktop,
+                shortcut,
+            }),
         ))
     }
 }
@@ -318,6 +529,32 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_languages_decoder_rejects_out_of_bounds_and_invalid_utf8() {
+        let sample = b"ru-RU:en-US";
+        assert_eq!(decode_languages(sample, sample.len()), "ru-RU:en-US");
+        assert_eq!(decode_languages(sample, 0), "");
+        assert_eq!(decode_languages(sample, sample.len() + 1), "");
+        assert_eq!(decode_languages(&[0xff, 0xfe], 2), "");
+    }
+
+    #[test]
+    fn diagnostics_keep_the_only_usable_keyboard_without_guessing_an_ime() {
+        let abc = test_layout(2, "com.apple.keylayout.ABC", "en", [(0x10, 'y')]);
+        let info = SourceInfo::new(vec![abc.clone()], 2);
+        assert_eq!(info.current, Some(LayoutId(2)));
+        assert_eq!(info.layouts[0].display_name, "com.apple.keylayout.ABC");
+        assert!(info.setup_hint.is_some());
+        for index in [-1, 0, 3] {
+            assert!(SourceInfo::new(vec![abc.clone()], index).current.is_none());
+        }
+        let ru = test_layout(4, "com.apple.keylayout.Russian", "ru", [(0x10, 'н')]);
+        let pair = SourceInfo::new(vec![abc, ru], 4);
+        assert_eq!(pair.current, Some(LayoutId(4)));
+        assert!(pair.setup_hint.is_none());
+        assert!(SourceInfo::new(vec![], -1).setup_hint.is_some());
+    }
 
     #[test]
     fn query_only_the_verified_field_and_keep_its_range() {
@@ -387,16 +624,8 @@ mod tests {
 
     #[test]
     fn ghbdtn_round_trip_preserves_quartz_keys_and_case() {
-        let mut source = SourceMap::new();
-        source.identifier[..2].copy_from_slice(b"ru");
-        source.language[..2].copy_from_slice(b"ru");
-        source.levels[0x31] = [32, 32];
         let mac = [0x05_u16, 0x04, 0x0b, 0x02, 0x11, 0x2d];
-        for ((key, lower), upper) in mac.into_iter().zip("привет".chars()).zip("ПРИВЕТ".chars())
-        {
-            source.levels[usize::from(key)] = [lower as u32, upper as u32];
-        }
-        let layout = source.layout(LayoutId(1)).unwrap();
+        let layout = test_layout(1, "ru", "ru", mac.into_iter().zip("привет".chars()));
         let strokes = [
             (34, true),
             (35, false),

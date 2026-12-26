@@ -1,8 +1,10 @@
 //! Quartz positions shared between the event tap and UCKeyTranslate.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use kbd53_core::{EventKind, LayoutMap, ModState, RawKeyEvent};
+use kbd53_platform::window::Shortcuts;
 
 // HIToolbox/Events.h kVK_* -> Linux input-event-codes.h KEY_*.
 // The engine uses evdev positions even on Mac. Code 0 is a reset there,
@@ -61,13 +63,50 @@ const CONTROL: u64 = 1 << 18;
 const OPTION: u64 = 1 << 19;
 const COMMAND: u64 = 1 << 20;
 
+// Publish both bindings together. The tap must not see an intermediate
+// configuration while the service moves a shortcut between actions.
+pub(crate) fn store_shortcuts(slot: &AtomicU32, keys: Shortcuts) {
+    let encode = |key: Option<u32>| key.filter(|k| matches!(k, 88 | 119)).unwrap_or(0);
+    let word = encode(keys.word);
+    let case = encode(keys.case.filter(|code| Some(*code) != keys.word));
+    slot.store(word | (case << 16), Ordering::Release);
+}
+
+pub(crate) fn load_shortcuts(slot: &AtomicU32) -> Shortcuts {
+    let bits = slot.load(Ordering::Acquire);
+    let decode = |key| (key != 0).then_some(key);
+    Shortcuts {
+        word: decode(bits & 0xffff),
+        case: decode(bits >> 16),
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Keyboard {
     sides: u64,
-    reserved: Option<u32>,
+    reserved: [bool; 2],
 }
 
 impl Keyboard {
+    fn reserve(&mut self, code: u32, kind: EventKind, flags: u64, keys: Shortcuts) -> bool {
+        let held = match code {
+            88 => &mut self.reserved[0],
+            119 => &mut self.reserved[1],
+            _ => return false,
+        };
+        // Only the word shortcut reserves its Shift combination for undo.
+        // Repeats and releases follow the press even across pause or reload.
+        match kind {
+            EventKind::Press => {
+                *held = flags & (CAPS_LOCK | CONTROL | OPTION | COMMAND) == 0
+                    && (keys.word == Some(code) || (keys.case == Some(code) && flags & SHIFT == 0));
+                *held
+            }
+            EventKind::Repeat => *held,
+            EventKind::Release => std::mem::take(held),
+        }
+    }
+
     fn modifier(&mut self, mac: u16, flags: u64) -> Option<EventKind> {
         let (side, pair, aggregate) = match mac {
             0x38 => (0x02, 0x06, SHIFT),
@@ -103,7 +142,7 @@ impl Keyboard {
         mac: u16,
         phase: Option<EventKind>,
         flags: u64,
-        shortcut: u32,
+        shortcuts: Shortcuts,
         timestamp: Instant,
     ) -> (RawKeyEvent, bool) {
         // Quartz sends one flagsChanged per Caps Lock transition. Keep the
@@ -120,10 +159,15 @@ impl Keyboard {
         let kind = phase.or_else(|| self.modifier(mac, flags));
         // The text model has two levels. A latched Caps Lock or unknown
         // modifier must never leave a stale word available for replacement.
-        let (Some(raw_code), Some(kind), 0) = (code, kind, flags & CAPS_LOCK) else {
-            *self = Self::default();
+        let (Some(raw_code), Some(kind)) = (code, kind) else {
+            self.sides = 0;
             return (RawKeyEvent::reset(timestamp), false);
         };
+        let swallow = self.reserve(raw_code, kind, flags, shortcuts);
+        if flags & CAPS_LOCK != 0 {
+            self.sides = 0;
+            return (RawKeyEvent::reset(timestamp), swallow);
+        }
         let mut modifiers = ModState::empty();
         for (flag, bit) in [
             (SHIFT, ModState::SHIFT),
@@ -134,17 +178,6 @@ impl Keyboard {
             if flags & flag != 0 {
                 modifiers |= bit;
             }
-        }
-        if kind == EventKind::Press
-            && matches!(raw_code, 88 | 119)
-            && raw_code == shortcut
-            && !modifiers.has_command()
-        {
-            self.reserved = Some(raw_code);
-        }
-        let swallow = self.reserved == Some(raw_code);
-        if swallow && kind == EventKind::Release {
-            self.reserved = None;
         }
         (
             RawKeyEvent {
@@ -162,6 +195,13 @@ impl Keyboard {
 mod tests {
     use super::*;
     use EventKind::{Press, Release, Repeat};
+
+    fn word(code: u32) -> Shortcuts {
+        Shortcuts {
+            word: (code != 0).then_some(code),
+            case: None,
+        }
+    }
 
     #[test]
     fn quartz_keys_and_layout_share_physical_positions() {
@@ -211,9 +251,23 @@ mod tests {
             (0x05, Some(Press), CAPS_LOCK, 0, Press),
             (0x39, None, 0, 58, Release),
         ] {
-            let (event, swallowed) = keys.key(mac, phase, flags, 0, Instant::now());
+            let (event, swallowed) =
+                keys.key(mac, phase, flags, Shortcuts::default(), Instant::now());
             assert!(!swallowed);
             assert_eq!((event.raw_code, event.kind), (code, kind));
+        }
+    }
+
+    #[test]
+    fn caps_shortcuts_cannot_be_mistaken_for_a_pair_of_plain_caps_taps() {
+        for modifier in [COMMAND, CONTROL, OPTION, SHIFT] {
+            let mut keys = Keyboard::default();
+            for flags in [modifier | CAPS_LOCK, modifier] {
+                let (event, swallowed) =
+                    keys.key(0x39, None, flags, Shortcuts::default(), Instant::now());
+                assert_eq!(event.raw_code, 0);
+                assert!(!swallowed);
+            }
         }
     }
 
@@ -228,7 +282,8 @@ mod tests {
                 (0x3c, 54, 0, Release),
             ] {
                 let bits = if device_bits { flags } else { flags & SHIFT };
-                let (event, swallowed) = keys.key(mac, None, bits, 0, Instant::now());
+                let (event, swallowed) =
+                    keys.key(mac, None, bits, Shortcuts::default(), Instant::now());
                 assert!(!swallowed);
                 assert_eq!((event.raw_code, event.kind), (raw_code, expected));
                 assert_eq!(event.modifiers.is_empty(), flags == 0);
@@ -252,7 +307,8 @@ mod tests {
             (0x3c, SHIFT, Release),
             (0x38, 0, Release),
         ] {
-            let (event, swallowed) = keys.key(mac, None, flags, 0, Instant::now());
+            let (event, swallowed) =
+                keys.key(mac, None, flags, Shortcuts::default(), Instant::now());
             assert!(!swallowed);
             assert_eq!(event.kind, expected);
         }
@@ -269,14 +325,14 @@ mod tests {
             (0x37, 125, COMMAND | 0x08, ModState::META),
             (0x36, 126, COMMAND | 0x10, ModState::META),
         ] {
-            let (event, _) = keys.key(mac, None, flags, 88, Instant::now());
+            let (event, _) = keys.key(mac, None, flags, word(88), Instant::now());
             assert_eq!(
                 (event.raw_code, event.kind, event.modifiers),
                 (raw_code, Press, modifier)
             );
-            let (_, swallowed) = keys.key(0x6f, Some(Press), flags, 88, Instant::now());
+            let (_, swallowed) = keys.key(0x6f, Some(Press), flags, word(88), Instant::now());
             assert!(!swallowed);
-            let (event, _) = keys.key(mac, None, 0, 88, Instant::now());
+            let (event, _) = keys.key(mac, None, 0, word(88), Instant::now());
             assert_eq!((event.raw_code, event.kind), (raw_code, Release));
         }
     }
@@ -293,18 +349,78 @@ mod tests {
             (Press, 0, 0, false),
             (Release, 0, 88, false),
         ] {
-            let (event, swallowed) = keys.key(0x6f, Some(kind), flags, shortcut, Instant::now());
+            let (event, swallowed) =
+                keys.key(0x6f, Some(kind), flags, word(shortcut), Instant::now());
             assert_eq!(swallowed, expected);
             assert_eq!((event.raw_code, event.kind), (88, kind));
         }
         for (mac, flags) in [(0, CAPS_LOCK), (0xffff, 0)] {
-            let (event, swallowed) = keys.key(mac, Some(Press), flags, 0, Instant::now());
+            let (event, swallowed) = keys.key(
+                mac,
+                Some(Press),
+                flags,
+                Shortcuts::default(),
+                Instant::now(),
+            );
             assert!(!swallowed);
             assert_eq!(event.raw_code, 0);
         }
-        let (_, swallow) = keys.key(0x71, Some(Press), 0, 119, Instant::now());
+        let (_, swallow) = keys.key(0x71, Some(Press), 0, word(119), Instant::now());
         assert!(swallow);
-        let (_, swallow) = keys.key(0x00, Some(Press), 0, 30, Instant::now());
+        let (_, swallow) = keys.key(0x00, Some(Press), 0, word(30), Instant::now());
         assert!(!swallow);
+    }
+
+    #[test]
+    fn case_shortcut_only_reserves_bare_presses_and_their_releases() {
+        let mut keyboard = Keyboard::default();
+        let binding = Shortcuts {
+            word: None,
+            case: Some(119),
+        };
+        for flags in [SHIFT, CONTROL, COMMAND, OPTION, CAPS_LOCK] {
+            for (kind, flags) in [(Press, flags), (Repeat, 0), (Release, 0)] {
+                assert!(
+                    !keyboard
+                        .key(0x71, Some(kind), flags, binding, Instant::now())
+                        .1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simultaneous_shortcuts_keep_their_own_releases_after_disabling_both() {
+        let slot = AtomicU32::new(0);
+        let mut keyboard = Keyboard::default();
+        let mut send = |mac, kind, flags| {
+            keyboard
+                .key(
+                    mac,
+                    Some(kind),
+                    flags,
+                    load_shortcuts(&slot),
+                    Instant::now(),
+                )
+                .1
+        };
+        assert!(!send(0x71, Press, 0));
+        store_shortcuts(
+            &slot,
+            Shortcuts {
+                word: Some(88),
+                case: Some(119),
+            },
+        );
+        assert!(!send(0x71, Release, 0));
+        assert!(send(0x6f, Press, SHIFT));
+        assert!(send(0x71, Press, 0));
+        store_shortcuts(&slot, Shortcuts::default());
+        assert!(send(0x6f, Repeat, 0));
+        assert!(send(0x71, Repeat, SHIFT));
+        assert!(send(0x6f, Release, COMMAND));
+        assert!(send(0x71, Release, SHIFT));
+        assert!(!send(0x71, Press, 0));
+        assert!(!send(0x6f, Press, 0));
     }
 }

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use kbd53_core::{EventKind, Layout, LayoutId, LayoutMap, RawKeyEvent};
+use kbd53_i18n::tr;
 use kbd53_platform::{InputInjector, InputSource, PlatformError};
 use objc2_core_foundation::{
     kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop, CFRunLoopRunResult,
@@ -21,7 +22,12 @@ use objc2_core_graphics::{
     CGPreflightListenEventAccess, CGPreflightPostEventAccess,
 };
 
-use crate::keys::{typing_key, Keyboard};
+use crate::keys::{load_shortcuts, typing_key, Keyboard};
+
+#[cfg(feature = "native-check")]
+mod appkit;
+#[cfg(feature = "native-check")]
+pub use appkit::check_text_view;
 
 const SESSION: CGEventTapLocation = CGEventTapLocation::SessionEventTap;
 const OWN_EVENT: i64 = i64::from_be_bytes(*b"kbd53mac");
@@ -33,7 +39,11 @@ fn unavailable(reason: &str) -> PlatformError {
 fn check_access() -> Result<(), PlatformError> {
     if !CGPreflightListenEventAccess() || !CGPreflightPostEventAccess() {
         return Err(PlatformError::PermissionDenied(
-            "macOS Input Monitoring and Accessibility required".into(),
+            tr(
+                "Нужны разрешения macOS «Мониторинг ввода» и «Универсальный доступ»",
+                "macOS Input Monitoring and Accessibility permissions are required",
+            )
+            .into(),
         ));
     }
     Ok(())
@@ -92,7 +102,7 @@ impl Tap {
                     mac,
                     phase,
                     CGEvent::flags(Some(event)).bits(),
-                    self.shortcut.load(Ordering::Acquire),
+                    load_shortcuts(&self.shortcut),
                     now,
                 );
                 self.keyboard.set(keyboard);
@@ -129,7 +139,9 @@ impl Tap {
         ]
         .into_iter()
         .fold(0_u64, |mask, ty| mask | (1 << ty.0));
-        let run_loop = CFRunLoop::current().ok_or_else(|| unavailable("no Quartz run loop"))?;
+        let run_loop = CFRunLoop::current().ok_or_else(|| {
+            unavailable(tr("Цикл событий Quartz недоступен", "No Quartz run loop"))
+        })?;
         // SAFETY: this tap's only source runs on this thread. The borrow of
         // self outlives source removal and Mach port invalidation below.
         let port = unsafe {
@@ -142,9 +154,18 @@ impl Tap {
                 ptr::from_ref(self).cast_mut().cast(),
             )
         }
-        .ok_or_else(|| unavailable("cannot create Quartz event tap"))?;
-        let source = CFMachPort::new_run_loop_source(None, Some(&port), 0)
-            .ok_or_else(|| unavailable("cannot schedule Quartz event tap"))?;
+        .ok_or_else(|| {
+            unavailable(tr(
+                "Не удалось создать перехватчик событий Quartz",
+                "Cannot create Quartz event tap",
+            ))
+        })?;
+        let source = CFMachPort::new_run_loop_source(None, Some(&port), 0).ok_or_else(|| {
+            unavailable(tr(
+                "Не удалось подключить перехватчик событий Quartz",
+                "Cannot schedule Quartz event tap",
+            ))
+        })?;
         // SAFETY: CoreFoundation provides this immutable process-lifetime constant.
         let mode = unsafe { kCFRunLoopDefaultMode };
         run_loop.add_source(Some(&source), mode);
@@ -164,7 +185,12 @@ impl Tap {
                         }
                         CGEvent::tap_enable(&port, true);
                     }
-                    Some(_) => break Err(unavailable("Quartz event tap disabled by user")),
+                    Some(_) => {
+                        break Err(unavailable(tr(
+                            "Перехватчик событий Quartz отключён системой или пользователем",
+                            "Quartz event tap disabled by user",
+                        )));
+                    }
                     None if status == CFRunLoopRunResult::HandledSource => continue,
                     None => {}
                 }
@@ -173,11 +199,17 @@ impl Tap {
                     CFRunLoopRunResult::Finished | CFRunLoopRunResult::Stopped
                 ) || !CGEvent::tap_is_enabled(&port)
                 {
-                    break Err(unavailable("Quartz event tap stopped"));
+                    break Err(unavailable(tr(
+                        "Перехватчик событий Quartz остановлен",
+                        "Quartz event tap stopped",
+                    )));
                 }
             }
         } else {
-            Err(unavailable("cannot enable Quartz event tap"))
+            Err(unavailable(tr(
+                "Не удалось включить перехватчик событий Quartz",
+                "Cannot enable Quartz event tap",
+            )))
         };
         run_loop.remove_source(Some(&source), mode);
         port.invalidate();
@@ -226,7 +258,15 @@ impl MacInput {
         let worker = thread::Builder::new()
             .name("kbd53-quartz".into())
             .spawn(move || tap.run(&stopping, ready))
-            .map_err(|e| PlatformError::io("start Quartz event tap", e))?;
+            .map_err(|e| {
+                PlatformError::io(
+                    tr(
+                        "запуск перехватчика событий Quartz",
+                        "start Quartz event tap",
+                    ),
+                    e,
+                )
+            })?;
         let mut input = Self {
             events,
             stop,
@@ -244,7 +284,10 @@ impl MacInput {
                 return error;
             }
         }
-        unavailable("Quartz event thread exited")
+        unavailable(tr(
+            "Поток событий Quartz завершился",
+            "Quartz event thread exited",
+        ))
     }
 }
 
@@ -291,8 +334,12 @@ fn key_pair(
         CGEventFlags::empty()
     };
     for down in [true, false] {
-        let event = CGEvent::new_keyboard_event(Some(source), code, down)
-            .ok_or_else(|| unavailable("cannot allocate Quartz keyboard event"))?;
+        let event = CGEvent::new_keyboard_event(Some(source), code, down).ok_or_else(|| {
+            unavailable(tr(
+                "Не удалось создать событие клавиатуры Quartz",
+                "Cannot allocate Quartz keyboard event",
+            ))
+        })?;
         CGEvent::set_flags(Some(&event), flags);
         CGEvent::set_integer_value_field(
             Some(&event),
@@ -325,15 +372,19 @@ fn replacement_events(
     text: &str,
 ) -> Result<Vec<CFRetained<CGEvent>>, PlatformError> {
     if text.is_empty() {
-        return Err(unavailable("empty correction"));
+        return Err(unavailable(tr("Пустое исправление", "Empty correction")));
     }
     let mut events = Vec::new();
     for _ in 0..count {
         key_pair(&mut events, source, 0x33, false, None)?;
     }
     for ch in text.chars() {
-        let (code, shift) =
-            typing_key(map, ch).ok_or_else(|| unavailable("keyboard layout changed"))?;
+        let (code, shift) = typing_key(map, ch).ok_or_else(|| {
+            unavailable(tr(
+                "Раскладка клавиатуры изменилась",
+                "Keyboard layout changed",
+            ))
+        })?;
         key_pair(&mut events, source, code, shift, Some(ch))?;
     }
     Ok(events)
@@ -350,7 +401,11 @@ impl InputInjector for MacInjector {
     fn validate_text(&self, layout: &Layout, text: &str) -> Result<(), PlatformError> {
         if text.is_empty() || !text.chars().all(|ch| typing_key(&layout.map, ch).is_some()) {
             return Err(PlatformError::Unsupported(
-                "text outside keyboard layout".into(),
+                tr(
+                    "Символы отсутствуют в раскладке клавиатуры",
+                    "Text outside keyboard layout",
+                )
+                .into(),
             ));
         }
         Ok(())
@@ -362,12 +417,18 @@ impl InputInjector for MacInjector {
         text: &str,
         check_input: &dyn Fn() -> Result<(), PlatformError>,
     ) -> Result<(), PlatformError> {
-        let map = self
-            .map
-            .as_ref()
-            .ok_or_else(|| unavailable("no keyboard layout"))?;
-        let source = CGEventSource::new(CGEventSourceStateID::Private)
-            .ok_or_else(|| unavailable("cannot create Quartz keyboard source"))?;
+        let map = self.map.as_ref().ok_or_else(|| {
+            unavailable(tr(
+                "Раскладка клавиатуры не определена",
+                "No keyboard layout",
+            ))
+        })?;
+        let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
+            unavailable(tr(
+                "Не удалось создать источник событий Quartz",
+                "Cannot create Quartz keyboard source",
+            ))
+        })?;
         CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
         let events = replacement_events(&source, map, count, text)?;
         check_access()?;
@@ -379,7 +440,10 @@ impl InputInjector for MacInjector {
                 | CGEventFlags::MaskAlternate
                 | CGEventFlags::MaskCommand,
         ) {
-            return Err(unavailable("modifier held during correction"));
+            return Err(unavailable(tr(
+                "Во время исправления удерживалась клавиша-модификатор",
+                "Modifier held during correction",
+            )));
         }
         // Give the receiving app time to drain long replacements. Never split
         // a key pair or delay short corrections on the normal typing path.
@@ -397,62 +461,4 @@ impl InputInjector for MacInjector {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selection_is_replaced_by_typing_without_backspace() {
-        if objc2_core_graphics::CGSessionCopyCurrentDictionary().is_none() {
-            return;
-        }
-        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
-        let mut map = LayoutMap::new();
-        map.insert(34, 'п', 'П');
-        let codes = |count| {
-            replacement_events(&source, &map, count, "П")
-                .unwrap()
-                .iter()
-                .map(|event| {
-                    CGEvent::integer_value_field(Some(event), CGEventField::KeyboardEventKeycode)
-                })
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(codes(0), [0x05, 0x05]);
-        assert_eq!(codes(1), [0x33, 0x33, 0x05, 0x05]);
-        assert!(replacement_events(&source, &map, 0, "").is_err());
-        assert!(replacement_events(&source, &map, 0, "П?").is_err());
-    }
-
-    // Exercise real Quartz event fields in memory, without installing a tap
-    // or posting any events to the user's session.
-    #[test]
-    fn own_events_are_ignored_and_overflow_cancels_the_edit() {
-        if objc2_core_graphics::CGSessionCopyCurrentDictionary().is_none() {
-            eprintln!("Quartz events require a macOS window server session");
-            return;
-        }
-        let tap = Tap::new(Arc::new(AtomicU32::new(88)), 1);
-        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
-        let mut batch = Vec::new();
-        key_pair(&mut batch, &source, 0x33, false, None).unwrap();
-        key_pair(&mut batch, &source, 0x05, true, Some('П')).unwrap();
-        assert_eq!(batch.len(), 4);
-        for event in &batch {
-            assert!(!tap.handle(CGEvent::r#type(Some(event)), event));
-        }
-        assert!(tap.backlog.is_empty());
-
-        let f12 = CGEvent::new_keyboard_event(Some(&source), 0x6f, true).unwrap();
-        CGEvent::set_flags(Some(&f12), CGEventFlags::empty());
-        CGEvent::set_integer_value_field(Some(&f12), CGEventField::EventSourceUserData, 0);
-        assert!(tap.handle(CGEventType::KeyDown, &f12));
-        assert!(!tap.handle(CGEventType::KeyDown, &f12));
-        assert_eq!(tap.backlog.try_recv().unwrap().raw_code, 0);
-        assert!(tap.backlog.is_empty());
-        assert!(!tap.handle(CGEventType::ScrollWheel, &f12));
-        assert_eq!(
-            tap.backlog.try_recv().unwrap().raw_code,
-            RawKeyEvent::POINTER
-        );
-    }
-}
+pub(crate) mod tests;

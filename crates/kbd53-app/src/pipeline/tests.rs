@@ -1,3 +1,8 @@
+mod apps;
+mod layouts;
+#[path = "tests/memory.rs"]
+mod memory_tests;
+mod rules;
 mod selection;
 
 use std::collections::HashSet;
@@ -78,15 +83,17 @@ fn test_harness(
         ..Default::default()
     };
     let detector = Detector::new(dicts.clone(), cfg.detection.min_word_len);
-    let buffer = build_buffer(&cfg, &layouts);
+    let buffer = build_buffer(&cfg, &layouts, current_layout);
     TestHarness {
         state: OrchState {
+            memory: memory::AppLayouts::default(),
             cfg,
             layouts,
             current_layout,
             focus: Focus::default(),
             window: Box::new(MockActiveAppObserver { next: None }),
             latest: Arc::new(AtomicU64::new(0)),
+            focus_events: Arc::new(AtomicU64::new(0)),
             processed: 0,
             held: HashSet::new(),
             wait_release: false,
@@ -95,6 +102,7 @@ fn test_harness(
             overlap: None,
             undo: None,
             paused: false,
+            editing: None,
             statistics: Statistics::default(),
             buffer,
             detector,
@@ -103,11 +111,14 @@ fn test_harness(
             config_path: None,
             version: "test",
             last_toggle: None,
+            toggle_count: 0,
             layout_known: true,
             layout_toggle_keys: Vec::new(),
             last_word: None,
             pointer_down: None,
             selection_gesture: None,
+            hint: None,
+            suggestions: suggestions::Suggestions::default(),
             caps_interrupted: false,
             sentence_units: Vec::new(),
             sentence_last_event: None,
@@ -275,7 +286,7 @@ fn partial_replacement_erases_only_the_converted_tail() {
 #[test]
 fn physical_toggle_precedes_desktop_update_but_expires() {
     let mut h = test_harness(vec![us_layout(), de_layout()], US, Dictionaries::new());
-    h.state.observe_toggle();
+    h.state.observe_toggle(Instant::now());
     h.state.refresh_context().unwrap();
     assert_eq!(h.state.current_layout, DE);
     let boundary = h.state.last_toggle.unwrap() + TOGGLE_GRACE;
@@ -457,13 +468,149 @@ fn caps_cycle_uses_the_typed_layout_even_after_two_toggles_across_three_layouts(
     h.state.layout_toggle_keys = vec![CAPS];
     h.type_keys(&[21, CAPS, CAPS]); // Y in US, Z in DE. The keyboard is now Russian.
     for delayed in [US, LayoutId(8)] {
-        h.state.observe_layout(delayed, Instant::now());
-        assert_eq!(h.state.current_layout, RU);
+        assert!(!h.state.observe_layout(delayed, Instant::now()));
+        assert_eq!(h.state.current_layout, US, "wait for the actual group");
     }
     *h.active.lock().unwrap() = RU;
     h.type_keys(&[PAUSE]);
     assert_eq!(*h.calls.lock().unwrap(), [Backspace(1), Text("z".into())]);
     assert_eq!(h.state.current_layout, LayoutId(8));
+}
+
+#[test]
+fn a_hardware_switch_can_skip_a_layout_without_corrupting_the_next_word() {
+    let mut h = typing_with_german();
+    h.state.layout_toggle_keys = vec![CAPS];
+    h.type_keys(&[CAPS]);
+    assert_eq!(h.state.current_layout, US);
+    *h.active.lock().unwrap() = RU;
+    h.type_keys(&GHBDTN);
+    assert_eq!(h.state.current_layout, RU);
+    assert_eq!(
+        h.state
+            .sentence_units
+            .iter()
+            .map(|u| u.original)
+            .collect::<String>(),
+        "привет"
+    );
+    assert!(!h.contexts.lock().unwrap().contains(&LayoutId(8)));
+}
+
+#[test]
+fn a_full_group_cycle_can_return_to_the_same_source_immediately() {
+    let mut h = typing_with_german();
+    h.state.layout_toggle_keys = vec![CAPS];
+    h.type_keys(&[21, CAPS, CAPS, CAPS]);
+    *h.active.lock().unwrap() = US;
+    h.type_keys(&[PAUSE]);
+    assert_eq!(*h.calls.lock().unwrap(), [Backspace(1), Text("z".into())]);
+    assert_eq!(h.state.current_layout, LayoutId(8));
+}
+
+#[test]
+fn independent_hardware_toggles_do_not_accumulate_stale_replies() {
+    let mut h = typing_with_german();
+    let now = Instant::now();
+    h.state.observe_toggle(now - TOGGLE_GRACE);
+    h.state.observe_toggle(now);
+    assert_eq!(h.state.toggle_count, 1);
+    assert!(h.state.observe_layout(LayoutId(8), Instant::now()));
+    assert!(h.state.last_toggle.is_none());
+}
+
+#[test]
+fn double_shift_gap_starts_at_the_release_of_the_first_tap() {
+    let mut h = typing();
+    h.state.cfg.general.hotkey = Hotkey::DoubleShift;
+    h.type_keys(&GHBDTN);
+    let start = Instant::now();
+    for (ms, kind) in [
+        (0, EventKind::Press),
+        (190, EventKind::Release),
+        (500, EventKind::Press),
+        (580, EventKind::Release),
+    ] {
+        h.state
+            .on_key(RawKeyEvent {
+                raw_code: 42,
+                kind,
+                modifiers: if kind == EventKind::Press {
+                    ModState::SHIFT
+                } else {
+                    ModState::NONE
+                },
+                timestamp: start + Duration::from_millis(ms),
+            })
+            .unwrap();
+    }
+    assert_eq!(h.state.current_layout, RU);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(6), Text("привет".into())]
+    );
+}
+
+#[test]
+fn configured_maximum_word_can_end_exactly_at_the_history_boundary() {
+    let mut h = typing();
+    h.state.cfg.detection.max_word_len = MAX_SENTENCE;
+    h.state.buffer = build_buffer(&h.state.cfg, &h.state.layouts, US);
+    let rule = kbd53_config::Rule {
+        target: Some("ru+mac".into()),
+        ..kbd53_config::Rule::keep("a".repeat(MAX_SENTENCE))
+    };
+    h.state.cfg.rules.entries.push(rule);
+    h.state.detector.set_rules(crate::sources::word_rules(
+        &h.state.cfg.rules,
+        &h.state.layouts,
+    ));
+    h.type_keys(&[30; MAX_SENTENCE]);
+    h.type_keys(&[57]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(257), Text("ф".repeat(MAX_SENTENCE) + " ")]
+    );
+}
+
+#[test]
+fn deleting_an_unknown_separator_and_toggling_twice_does_not_make_a_suffix_editable() {
+    let mut h = typing();
+    h.state.cfg.layouts.pairs = vec![["us".into(), "ru".into()]];
+    h.state.layout_toggle_keys = vec![CAPS];
+    h.type_keys(&[30, 30, 57, 14, CAPS, CAPS, 44, 57]);
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[57]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(7), Text("привет ".into())]
+    );
+}
+
+#[test]
+fn manual_correction_never_replaces_just_a_history_fragment() {
+    let mut h = typing();
+    h.state.cfg.general.auto = false;
+    h.type_keys(&vec![57; MAX_SENTENCE - 2]);
+    h.type_keys(&GHBDTN);
+    assert_eq!(h.state.sentence_units.len(), MAX_SENTENCE);
+    h.type_keys(&[PAUSE]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(6), Text("привет".into())]
+    );
+
+    let mut h = typing();
+    h.type_keys(&vec![30; MAX_SENTENCE]);
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[PAUSE, 57]);
+    assert!(h.calls.lock().unwrap().is_empty());
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[57]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(7), Text("привет ".into())]
+    );
 }
 
 #[test]
@@ -1247,6 +1394,37 @@ fn cycle_after_an_automatic_punctuation_boundary_keeps_the_separator() {
             Text("ghbdtn!".into()),
         ]
     );
+}
+
+#[test]
+fn mismatched_shift_sides_and_pressed_chords_never_queue_correction_or_undo() {
+    let mut h = typing();
+    h.state.cfg.general.hotkey = Hotkey::DoubleShift;
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[54, 42]);
+    assert!(h.calls.lock().unwrap().is_empty());
+    h.type_keys(&[42]);
+    assert_eq!(h.state.current_layout, RU);
+    h.type_keys(&[42, 54]);
+    assert_eq!(h.state.current_layout, RU);
+    assert!(h.state.undo.is_some());
+
+    // The tap can start while Ctrl was already down on a different
+    // keyboard. The flags on Shift are the only evidence of the chord.
+    h.state.track_shift(&RawKeyEvent {
+        raw_code: 54,
+        kind: EventKind::Press,
+        modifiers: ModState::SHIFT | ModState::CTRL,
+        timestamp: Instant::now(),
+    });
+    assert!(h.state.shift.is_none());
+    h.key(30, EventKind::Press, ModState::NONE);
+    h.key(42, EventKind::Press, ModState::SHIFT);
+    assert!(h.state.shift.is_none());
+    h.key(42, EventKind::Release, ModState::NONE);
+    h.key(30, EventKind::Release, ModState::NONE);
+    h.type_keys(&[42]);
+    assert_eq!(h.state.current_layout, RU);
 }
 
 #[test]

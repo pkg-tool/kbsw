@@ -7,6 +7,8 @@ import re
 import socket
 import time
 from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Thread
 
 try:
     import gi
@@ -16,6 +18,30 @@ try:
     from gi.repository import AyatanaAppIndicator3 as AppIndicator, Gio, GLib, Gtk
 except (ImportError, ValueError, OSError, AssertionError):
     raise SystemExit(0)
+
+
+HINTS = {
+    "ru": {
+        "excluded": "Исходная раскладка отключена для ручного исправления",
+        "ambiguous": "Выберите исходную раскладку и выделите текст снова",
+        "case-unavailable": "Клавишу регистра не удалось зарезервировать",
+        "case-layout": "Выберите раскладку выделенного текста",
+        "app-off": "В этом приложении исправления отключены",
+        "app-manual": "В этом приложении доступно только ручное исправление",
+        "unknown-off": "Приложение не определено. Исправления отключены",
+        "unknown-manual": "Приложение не определено. Доступно ручное исправление",
+    },
+    "en": {
+        "excluded": "Source layout is excluded from manual fixes",
+        "ambiguous": "Choose the source layout and select the text again",
+        "case-unavailable": "Could not reserve the case-toggle key",
+        "case-layout": "Choose the layout for the selected text",
+        "app-off": "Fixes are disabled in this app",
+        "app-manual": "Only manual fixes are allowed in this app",
+        "unknown-off": "App not identified. Fixes are disabled",
+        "unknown-manual": "App not identified. Manual fixes only",
+    },
+}
 
 
 def needs_indicator(bus):
@@ -83,6 +109,7 @@ def main():
 
     menu = Gtk.Menu()
     paused = automatic = False
+    commands = SimpleQueue()
 
     def item(label="", action=None):
         entry = Gtk.MenuItem(label=label)
@@ -93,69 +120,122 @@ def main():
         menu.append(entry)
         return entry
 
-    def refresh():
-        if os.getppid() != parent or not needs_indicator(bus):
-            Gtk.main_quit()
-            return False
+    def serve():
+        # During a selection check the daemon can query this GTK process
+        # through AT-SPI. Its main loop must be free to answer even when a
+        # status request is waiting for that very check to finish.
+        command = None
         try:
-            update()
-        except (OSError, UnicodeError):
-            Gtk.main_quit()
-            return False
-        return True
+            while os.getppid() == parent and needs_indicator(bus):
+                failed = False
+                if command is not None:
+                    failed = not request(path, command).startswith("OK ")
+                    if command == "QUIT" and not failed:
+                        return
+                reply = request(path, "STATUS")
+                if not reply.startswith("OK "):
+                    return
+                GLib.idle_add(update, fields(reply), failed)
+                try:
+                    command = commands.get(timeout=2)
+                except Empty:
+                    command = None
+        except (GLib.Error, OSError, UnicodeError):
+            pass
+        finally:
+            GLib.idle_add(Gtk.main_quit)
 
-    def update():
+    def update(state, failed):
         nonlocal paused, automatic
-        reply = request(path, "STATUS")
-        if not reply.startswith("OK "):
-            raise OSError("Missing status")
-        state = fields(reply)
+        english = state.get("lang") == "en"
+
+        def tr(ru, en):
+            return en if english else ru
         paused = state.get("paused") == "true"
         automatic = state.get("auto") == "true"
-        mode = "Пауза" if paused else ("Авто" if automatic else "Вручную")
-        title.set_label(f"kbd53 · {mode} · Исправлений {state.get('corrections', '0')}")
+        mode = tr("Авто", "Auto") if automatic else tr("Вручную", "Manual")
+        mode = {
+            "manual": tr("Вручную", "Manual"),
+            "off": tr("Отключено", "Disabled"),
+        }.get(state.get("mode"), mode)
+        if paused:
+            mode = tr("Пауза", "Paused")
+        count = state.get("corrections", "0")
+        title.set_label(
+            tr("kbd53 · Не удалось выполнить команду", "kbd53 · Could not run command")
+            if failed
+            else tr(f"kbd53 · {mode} · Исправлений {count}", f"kbd53 · {mode} · Corrections {count}")
+        )
         key = {"pause": "Pause", "f12": "F12"}.get(state.get("hotkey", "").lower())
-        word.set_label(f"Последнее слово   {key or 'выкл.'}")
-        undo.set_label(f"Отмена   {'Shift+' + key if key else 'выкл.'}")
+        off_label = tr("выкл.", "off")
+        word.set_label(
+            tr(
+                f"Последнее слово   {key or off_label}",
+                f"Last word   {key or off_label}",
+            )
+        )
+        undo_key = "Shift+" + key if key else off_label
+        undo.set_label(tr(f"Отмена   {undo_key}", f"Undo   {undo_key}"))
         if state.get("hotkey") == "DoubleShift":
-            word.set_label("Последнее слово   2× левый Shift")
-            undo.set_label("Отмена   2× правый Shift")
-        auto.set_label("Отключить автоисправление" if automatic else "Включить автоисправление")
-        pause.set_label("Продолжить" if paused else "Приостановить")
-
-    def activate(command):
-        try:
-            reply = request(path, command)
-        except (OSError, UnicodeError):
-            Gtk.main_quit()
-            return
-        if not reply.startswith("OK "):
-            title.set_label("kbd53 · Не удалось выполнить команду")
-        elif command == "QUIT":
-            Gtk.main_quit()
-        else:
-            refresh()
+            word.set_label(tr("Последнее слово   2× левый Shift", "Last word   2× Left Shift"))
+            undo.set_label(tr("Отмена   2× правый Shift", "Undo   2× Right Shift"))
+        password_note.set_label(tr("Поля паролей не распознаются", "Password fields are not detected"))
+        pause_note.set_label(
+            tr("Перед вводом пароля включайте паузу", "Pause before entering a password")
+        )
+        auto.set_label(
+            tr("Отключить автоисправление", "Disable auto-correct")
+            if automatic
+            else tr("Включить автоисправление", "Enable auto-correct")
+        )
+        pause.set_label(
+            tr("Продолжить", "Resume") if paused else tr("Приостановить", "Pause")
+        )
+        raw_offer = state.get("offer", "0")
+        has_offer = (
+            len(raw_offer) <= 20
+            and raw_offer.isascii()
+            and raw_offer.isdigit()
+            and 0 < int(raw_offer) <= (1 << 64) - 1
+        )
+        hints = HINTS["en" if english else "ru"]
+        hint_text = hints.get(state.get("hint", "none"))
+        notice.set_label(hint_text or "")
+        notice.set_visible(bool(hint_text))
+        settings.set_label(
+            tr(
+                "Открыть kbd53 · есть предложение в «Правила»",
+                "Open kbd53 · suggestion in Rules",
+            )
+            if has_offer
+            else tr("Открыть kbd53", "Open kbd53")
+        )
+        quit_item.set_label(tr("Завершить kbd53", "Quit kbd53"))
+        indicator.set_icon_full(
+            "dialog-information-symbolic" if has_offer else "input-keyboard-symbolic",
+            tr("Есть предложение в «Правила»", "Suggestion in Rules") if has_offer else "kbd53",
+        )
+        indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
 
     title = item()
     word = item()
     undo = item()
     menu.append(Gtk.SeparatorMenuItem())
-    item("Поля паролей не распознаются")
-    item("Перед вводом пароля включайте паузу")
-    auto = item(action=lambda _: activate("AUTO OFF" if automatic else "AUTO ON"))
-    pause = item(action=lambda _: activate("RESUME" if paused else "PAUSE"))
-    item("Открыть kbd53", open_settings)
+    password_note = item("Поля паролей не распознаются")
+    pause_note = item("Перед вводом пароля включайте паузу")
+    auto = item(action=lambda _: commands.put("AUTO OFF" if automatic else "AUTO ON"))
+    pause = item(action=lambda _: commands.put("RESUME" if paused else "PAUSE"))
+    notice = item()
+    settings = item("Открыть kbd53", open_settings)
     menu.append(Gtk.SeparatorMenuItem())
-    item("Завершить kbd53", lambda _: activate("QUIT"))
-    update()
+    quit_item = item("Завершить kbd53", lambda _: commands.put("QUIT"))
     menu.show_all()
     indicator = AppIndicator.Indicator.new(
         "kbd53", "input-keyboard-symbolic", AppIndicator.IndicatorCategory.APPLICATION_STATUS
     )
     indicator.set_title("kbd53")
     indicator.set_menu(menu)
-    indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
-    GLib.timeout_add_seconds(2, refresh)
+    Thread(target=serve, name="kbd53-status", daemon=True).start()
     Gtk.main()
 
 

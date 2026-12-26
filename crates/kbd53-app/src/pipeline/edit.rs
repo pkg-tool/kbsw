@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use kbd53_core::buffer::Terminator;
 use kbd53_core::rules::{
     best_layout_for_replacement_units, cycle_word_text, cycle_word_units, previous_word_plan,
-    sentence_plan, short_prefix,
+    sentence_plan, short_prefix_with_rules,
 };
 use kbd53_core::{LayoutId, ReplacementUnit, Word};
 use kbd53_platform::window::{Selection, MAX_SELECTION_CHARS};
@@ -19,6 +19,8 @@ pub(super) struct Undo {
     layout: LayoutId,
     // Two layouts may render exactly the same word. Undo just the switch then.
     replacement: Option<RestoreText>,
+    // Populated only for a single-word automatic rewrite with offers enabled.
+    automatic: Option<(LayoutId, String)>,
 }
 
 struct RestoreText {
@@ -43,6 +45,7 @@ impl Undo {
         Self {
             when: Instant::now(),
             layout,
+            automatic: None,
             replacement: (original != text).then(|| RestoreText {
                 layout: text_layout,
                 original,
@@ -109,6 +112,7 @@ fn confirm_layout(state: &mut OrchState, target: LayoutId) -> Result<(), Platfor
 /// injector together only when the desktop has actually changed groups.
 pub(super) fn switch(state: &mut OrchState, target: LayoutId) -> Result<(), PlatformError> {
     find_layout(&state.layouts, target)?;
+    state.layout_ctl.check_layouts()?;
     check_caret(state, Some(state.current_layout))?;
     let request = target != state.current_layout;
     if !request && state.last_toggle.is_none() {
@@ -144,6 +148,10 @@ pub(super) fn guarded_edit(
     state.injector.validate_text(layout, text)?;
     let original_layout = state.current_layout;
     switch(state, target)?;
+    // Platform map validation can involve several desktop calls. Recheck
+    // the field and the selected range after these calls have completed.
+    state.layout_ctl.check_layouts()?;
+    let focus_events = state.focus_events.load(Ordering::Acquire);
     check_caret(state, Some(target))?;
 
     let count = match range {
@@ -173,11 +181,15 @@ pub(super) fn guarded_edit(
     // A long selection can span multiple writes. If a click or another
     // key arrives, don't send the rest to a potentially different field.
     let check_input = || {
+        if state.focus_events.load(Ordering::Acquire) != focus_events {
+            return Err(unavailable("focus changed during correction"));
+        }
         if state.latest.load(Ordering::Acquire) != state.processed {
             return Err(unavailable("input continued during correction"));
         }
         Ok(())
     };
+    check_input()?;
     state.injector.replace(count, text, &check_input)?;
     check_input()
 }
@@ -232,9 +244,16 @@ pub(super) struct AutoEdit {
     to: LayoutId,
     original: String,
     text: String,
+    spelling: Option<String>,
 }
 
 impl AutoEdit {
+    pub(super) fn remember_word(&mut self, spelling: Option<String>) {
+        if !self.original.trim_end().contains(char::is_whitespace) {
+            self.spelling = spelling;
+        }
+    }
+
     fn last_word(&self, history: &[ReplacementUnit]) -> Option<LastWord> {
         let count = self.original.chars().count();
         let units = &history[history.len().checked_sub(count)?..];
@@ -282,6 +301,7 @@ fn automatic_cycle_requires_matching_keystrokes_and_visible_length() {
         to: LayoutId(1),
         original: "z ".into(),
         text: "я ".into(),
+        spelling: None,
     };
     assert!(edit.last_word(&keys).is_some());
     edit.text = "мы ".into();
@@ -291,7 +311,18 @@ fn automatic_cycle_requires_matching_keystrokes_and_visible_length() {
     assert!(edit.last_word(&keys).is_none());
 }
 
+enum SelectionIssue {
+    Invalid,
+    Excluded,
+    Ambiguous,
+}
+
 impl LastWord {
+    pub(super) fn eligible(&self, state: &OrchState) -> bool {
+        state.manual_enabled(self.source)
+            && (self.shown == self.source || state.manual_enabled(self.shown))
+    }
+
     // Spaces and punctuation after a pause or a cycle still belong to the
     // edit. They must be replayed exactly, including their original case.
     pub(super) fn append_separator(&mut self, unit: ReplacementUnit) -> bool {
@@ -332,7 +363,7 @@ impl LastWord {
         let keys = cycle_word_units(
             &state.sentence_units,
             state.current_layout,
-            &state.layouts,
+            state.manual_layouts(),
             &state.dicts,
         )?;
         Some(Self {
@@ -343,36 +374,59 @@ impl LastWord {
         })
     }
 
-    fn selected(state: &OrchState, text: &str) -> Option<Self> {
+    fn selected(state: &OrchState, text: &str) -> Result<Self, SelectionIssue> {
         if text.chars().count() > MAX_SELECTION_CHARS
             || text.chars().any(char::is_control)
             || !text.chars().any(char::is_alphabetic)
         {
-            return None;
+            return Err(SelectionIssue::Invalid);
         }
         // A selection may predate this process or use a different alphabet
         // from the active keyboard. Require one source for the entire range.
-        let current = state
-            .layouts
-            .iter()
-            .find(|l| l.id == state.current_layout)?;
-        std::iter::once(current)
-            .chain(state.layouts.iter().filter(|l| l.id != current.id))
-            .find_map(|source| {
-                let keys = text
-                    .chars()
-                    .map(|ch| {
-                        let (code, shift) = source.map.encode(ch)?;
-                        Some(ReplacementUnit::new(code, shift, ch))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                Some(Self {
-                    keys,
-                    source: source.id,
-                    shown: source.id,
-                    visible: text.to_owned(),
+        let current = find_layout(&state.layouts, state.current_layout)
+            .map_err(|_| SelectionIssue::Invalid)?;
+        let encode = |source: &kbd53_core::Layout| {
+            text.chars()
+                .map(|ch| {
+                    let (code, shift) = source.map.encode(ch)?;
+                    Some(ReplacementUnit::new(code, shift, ch))
                 })
-            })
+                .collect::<Option<Vec<_>>>()
+        };
+        let (source, keys) = if let Some(keys) = encode(current) {
+            (current.id, keys)
+        } else {
+            // With a Cyrillic keyboard active, "Y" may refer to two different
+            // keys on US and German. Order alone cannot resolve the conflict.
+            let mut candidates = state
+                .manual_layouts()
+                .filter(|l| l.id != current.id)
+                .filter_map(|l| encode(l).map(|keys| (l.id, keys)));
+            let Some(first) = candidates.next() else {
+                return Err(
+                    if !state.cfg.layouts.manual.is_empty()
+                        && state.layouts.iter().any(|l| encode(l).is_some())
+                    {
+                        SelectionIssue::Excluded
+                    } else {
+                        SelectionIssue::Invalid
+                    },
+                );
+            };
+            if candidates.any(|(_, keys)| keys != first.1) {
+                return Err(SelectionIssue::Ambiguous);
+            }
+            first
+        };
+        if !state.manual_enabled(source) {
+            return Err(SelectionIssue::Excluded);
+        }
+        Ok(Self {
+            keys,
+            source,
+            shown: source,
+            visible: text.to_owned(),
+        })
     }
 
     fn next(
@@ -380,15 +434,12 @@ impl LastWord {
         state: &OrchState,
         after: LayoutId,
     ) -> Result<Option<(LayoutId, String)>, PlatformError> {
-        let index = state
-            .layouts
-            .iter()
+        let layouts = state.manual_layouts();
+        let index = layouts
+            .clone()
             .position(|layout| layout.id == after)
             .ok_or_else(|| unavailable("word layout is no longer available"))?;
-        for next in state.layouts[index + 1..]
-            .iter()
-            .chain(&state.layouts[..index])
-        {
+        for next in layouts.clone().skip(index + 1).chain(layouts.take(index)) {
             let text = cycle_word_text(&self.keys, self.source, next, &state.dicts);
             // Some XKB variants have dead keys or cannot type the preserved
             // punctuation. Try the next group without touching the editor.
@@ -472,11 +523,13 @@ pub(super) fn continue_at_space(state: &mut OrchState) -> Option<AutoEdit> {
         }
         let source = find_layout(&state.layouts, prev.from).ok()?;
         let target = find_layout(&state.layouts, prev.to).ok()?;
-        let part = short_prefix(tail, source, target, &state.dicts)?;
+        let part =
+            short_prefix_with_rules(tail, source, target, &state.dicts, state.detector.rules())?;
         if part.backspaces != tail.len() {
             return None;
         }
         prev.text.push_str(&part.text);
+        prev.spelling = None;
     }
     prev.original.extend(tail.iter().map(|u| u.original));
     Some(prev)
@@ -511,30 +564,40 @@ pub(super) fn plan_switch(
     // The entire edit, including adjacent words, must match a contiguous
     // suffix of the live history. The cursor is checked again after switching.
     let history = &state.sentence_units;
-    if skip == 0 && history.len() > backspaces + 1 {
-        let start = history.len() - backspaces - 1;
+    if let Some(start) = history
+        .len()
+        .checked_sub(backspaces + 1)
+        .filter(|_| skip == 0)
+    {
         if original
             .chars()
             .eq(history[start..].iter().map(|u| u.original))
         {
             let source = find_layout(&state.layouts, from)?;
+            // A deferred edit may already include a short word at its end.
+            // Only inspect the gap so that word is never counted twice.
+            let previous = state.overlap.as_ref().filter(|(pos, prev)| {
+                *pos <= start
+                    && prev.to == to
+                    && prev.original.ends_with(' ')
+                    && prev.matches_history(state, *pos)
+            });
+            let floor = previous.map_or(0, |(pos, _)| *pos);
             let mut end = start;
-            if let Some(prefix) = short_prefix(&history[..end], source, layout, &state.dicts) {
+            if let Some(prefix) = short_prefix_with_rules(
+                &history[floor..end],
+                source,
+                layout,
+                &state.dicts,
+                state.detector.rules(),
+            ) {
                 end -= prefix.backspaces;
                 original = history[end..].iter().map(|u| u.original).collect();
                 text.insert_str(0, &prefix.text);
             }
-            // The previous correction was interrupted by a fast next key.
-            // Combine only if both words independently chose the same target.
-            if let Some((pos, prev)) = &state.overlap {
-                if *pos == end
-                    && prev.to == to
-                    && prev.original.ends_with(' ')
-                    && prev.matches_history(state, end)
-                {
-                    original.insert_str(0, &prev.original);
-                    text.insert_str(0, &prev.text);
-                }
+            if let Some((_, prev)) = previous.filter(|(pos, _)| *pos == end) {
+                original.insert_str(0, &prev.original);
+                text.insert_str(0, &prev.text);
             }
         }
     }
@@ -543,6 +606,7 @@ pub(super) fn plan_switch(
         to,
         original,
         text,
+        spelling: None,
     }))
 }
 
@@ -566,22 +630,48 @@ pub(super) fn apply_switch(state: &mut OrchState, edit: AutoEdit) -> Result<(), 
     if changed && state.cfg.detection.return_layout_after_retype {
         restore_keyboard(state, edit.from)?;
     }
+    if let Some(undo) = state.undo.as_mut().filter(|_| changed) {
+        undo.automatic = edit.spelling.map(|word| (edit.to, word));
+    }
     Ok(())
+}
+
+fn excluded_layout(state: &mut OrchState) -> String {
+    state.hint(
+        "excluded",
+        "source layout is outside the available manual pair",
+    )
 }
 
 pub(super) fn apply_word(state: &mut OrchState, steps: usize) -> Result<String, PlatformError> {
     check_caret(state, None)?;
+    state.clear_hint();
     if let Some(gesture) = state.selection_gesture {
         let Some(selection) = state.window.selection(&state.focus, gesture)? else {
             state.clear_history();
             return Ok("nothing to convert".into());
         };
         check_caret(state, Some(state.current_layout))?;
-        let Some(word) = LastWord::selected(state, &selection.text) else {
-            state.clear_history();
-            return Ok("nothing to convert".into());
+        return match LastWord::selected(state, &selection.text) {
+            Ok(word) => word.advance(state, steps, Some(&selection)),
+            Err(reason) => {
+                state.clear_history();
+                Ok(match reason {
+                    SelectionIssue::Invalid => "nothing to convert".into(),
+                    SelectionIssue::Excluded => excluded_layout(state),
+                    SelectionIssue::Ambiguous => state.hint(
+                        "ambiguous",
+                        "choose the source layout and select the text again",
+                    ),
+                })
+            }
         };
-        return word.advance(state, steps, Some(&selection));
+    }
+    if state.last_word.as_ref().map_or_else(
+        || !state.sentence_units.is_empty() && !state.manual_enabled(state.current_layout),
+        |word| !word.eligible(state),
+    ) {
+        return Ok(excluded_layout(state));
     }
     if state.cfg.general.cycle_word {
         return match state.last_word.take().or_else(|| LastWord::capture(state)) {
@@ -593,7 +683,7 @@ pub(super) fn apply_word(state: &mut OrchState, steps: usize) -> Result<String, 
         Some(word) => (&word.keys, word.source),
         None => (&state.sentence_units, state.current_layout),
     };
-    let Some(plan) = previous_word_plan(keys, source, &state.layouts, &state.dicts) else {
+    let Some(plan) = previous_word_plan(keys, source, state.manual_layouts(), &state.dicts) else {
         return Ok("nothing to convert".into());
     };
     let start = keys
@@ -602,6 +692,64 @@ pub(super) fn apply_word(state: &mut OrchState, steps: usize) -> Result<String, 
         .ok_or_else(|| unavailable("correction exceeds input history"))?;
     let original = keys[start..].iter().map(|u| u.original).collect();
     replace(state, source, plan.target, original, &plan.text, None).map(word_result)
+}
+
+fn toggle_case(text: &str) -> Option<String> {
+    if text.chars().count() > MAX_SELECTION_CHARS || text.chars().any(char::is_control) {
+        return None;
+    }
+    let upper = text.to_uppercase();
+    let result = if upper == text {
+        text.to_lowercase()
+    } else {
+        upper
+    };
+    (result != text && result.chars().count() <= MAX_SELECTION_CHARS).then_some(result)
+}
+
+/// A selection-only operation. Require both the change and its undo to be
+/// typeable on the current keyboard, without a clipboard or layout switch.
+pub(super) fn change_case(state: &mut OrchState) -> Result<String, PlatformError> {
+    check_caret(state, None)?;
+    state.clear_hint();
+    let Some(gesture) = state.selection_gesture else {
+        return Ok("nothing selected".into());
+    };
+    let id = state.current_layout;
+    let Some(selection) = state.window.selection(&state.focus, gesture)? else {
+        state.clear_history();
+        return Ok("nothing selected".into());
+    };
+    check_caret(state, Some(id))?;
+    let Some(text) = toggle_case(&selection.text) else {
+        state.clear_history();
+        return Ok("nothing to change".into());
+    };
+    let layout = find_layout(&state.layouts, id)?;
+    if selection
+        .text
+        .chars()
+        .chain(text.chars())
+        .any(|ch| layout.map.encode(ch).is_none())
+    {
+        state.clear_history();
+        return Ok(state.hint("case-layout", "current layout cannot type both cases"));
+    }
+    // Some characters need an extra modifier or a dead key. A glyph in
+    // the map alone does not guarantee a safe sequence on this platform.
+    for candidate in [&selection.text, &text] {
+        match state.injector.validate_text(layout, candidate) {
+            Err(PlatformError::Unsupported(_)) => {
+                state.clear_history();
+                return Ok(state.hint("case-layout", "current layout cannot type both cases"));
+            }
+            other => other?,
+        }
+    }
+    guarded_edit(state, id, EditRange::Selected(&selection), &text)?;
+    state.undo = Some(Undo::new(id, id, selection.text, &text));
+    state.statistics.corrections += 1;
+    Ok("changed case".into())
 }
 
 pub(super) fn apply_convert(state: &mut OrchState) -> Result<String, PlatformError> {
@@ -655,6 +803,13 @@ pub(super) fn undo(state: &mut OrchState) -> Result<String, PlatformError> {
             &text.original,
         )?;
         restore_keyboard(state, edit.layout)?;
+        if let Some((to, word)) = edit.automatic {
+            let now = Instant::now();
+            state.suggestions.note(&word, text.layout, to, now);
+            if state.suggestions.pending(now).is_some() {
+                state.publish_controls();
+            }
+        }
     } else {
         switch(state, edit.layout)?;
         state.clear_history();

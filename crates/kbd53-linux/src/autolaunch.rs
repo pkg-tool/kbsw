@@ -93,8 +93,9 @@ fn daemon_path() -> Result<PathBuf, PlatformError> {
         .map_err(|e| PlatformError::io("resolve kbd53", e))?
         .with_file_name("kbd53d");
     if !exe.is_file() {
-        return Err(PlatformError::Unavailable(format!(
+        return Err(PlatformError::Unavailable(kbd53_i18n::tr_format!(
             "{} не найден",
+            "{} was not found",
             exe.display()
         )));
     }

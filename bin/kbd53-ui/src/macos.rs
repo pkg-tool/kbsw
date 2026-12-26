@@ -5,6 +5,7 @@ use std::thread::JoinHandle;
 
 use kbd53_app::{ipc, singleton, Dependencies};
 use kbd53_config::{Config, Hotkey};
+use kbd53_i18n::{is_english, tr, tr_format};
 use kbd53_macos::{
     desktop,
     input::{MacInjector, MacInput},
@@ -15,19 +16,22 @@ use crate::control::{Action, State};
 
 unsafe extern "C" {
     fn kbd53_running(reveal: bool) -> bool;
-    fn kbd53_menu_install(view: *mut c_void, dispatch: extern "C" fn(i32));
+    fn kbd53_menu_install(view: *mut c_void, dispatch: extern "C" fn(i32), english: bool);
     fn kbd53_menu_update(
         running: bool,
         paused: bool,
         auto: bool,
         ready: bool,
         hint: *const c_char,
+        notice: *const c_char,
+        has_offer: bool,
+        english: bool,
         reveal: bool,
     );
     fn kbd53_hide();
     fn kbd53_quit();
     fn kbd53_permissions() -> u32;
-    fn kbd53_request(listen: bool, open_settings: bool);
+    fn kbd53_request(permission: u32, open_settings: bool);
 }
 
 static ACTIONS: OnceLock<Sender<Action>> = OnceLock::new();
@@ -52,12 +56,18 @@ extern "C" fn dispatch(number: i32) {
 pub fn install(cc: &eframe::CreationContext<'_>, actions: Sender<Action>) -> Result<(), String> {
     let RawWindowHandle::AppKit(handle) = cc.window_handle().map_err(|e| e.to_string())?.as_raw()
     else {
-        return Err("Не удалось открыть окно AppKit".into());
+        return Err(tr(
+            "Не удалось открыть окно AppKit",
+            "Could not open AppKit window",
+        )
+        .into());
     };
-    ACTIONS.set(actions).map_err(|_| "Меню уже создано")?;
+    ACTIONS
+        .set(actions)
+        .map_err(|_| tr("Меню уже создано", "Menu is already created"))?;
     // SAFETY: eframe owns this live view on the main thread. The menu takes
     // a weak reference to its NSWindow. The callback has static lifetime.
-    unsafe { kbd53_menu_install(handle.ns_view.as_ptr(), dispatch) };
+    unsafe { kbd53_menu_install(handle.ns_view.as_ptr(), dispatch, is_english()) };
     Ok(())
 }
 
@@ -73,15 +83,28 @@ pub fn quit() {
 
 pub fn update_menu(state: &State, reveal: bool) {
     let active = state.status.as_ref();
+    let english = is_english();
     let hint = match active.map(|s| s.hotkey) {
-        Some(Hotkey::DoubleShift) => "2× левый Shift · отмена 2× правый",
-        Some(Hotkey::F12) => "F12 · отмена Shift+F12",
-        Some(Hotkey::Pause) => "F15 · отмена Shift+F15",
-        Some(Hotkey::Off) => "Горячие клавиши отключены",
-        None => "Служба остановлена",
+        Some(Hotkey::DoubleShift) => tr(
+            "2× левый Shift · отмена 2× правый",
+            "2× Left Shift · undo 2× Right",
+        ),
+        Some(Hotkey::F12) => tr("F12 · отмена Shift+F12", "F12 · undo Shift+F12"),
+        Some(Hotkey::Pause) => tr("F15 · отмена Shift+F15", "F15 · undo Shift+F15"),
+        Some(Hotkey::Off) => tr("Клавиша слова отключена", "Word shortcut disabled"),
+        None => tr("Служба остановлена", "Service stopped"),
+    };
+    let hint = match active.and_then(|s| s.case_key) {
+        Some(key @ (Hotkey::Pause | Hotkey::F12)) => {
+            let name = key.name();
+            tr_format!("{hint} · регистр {name}", "{hint} · case {name}")
+        }
+        _ => hint.to_owned(),
     };
     let title = CString::new(hint).expect("constant menu strings");
-    // SAFETY: The bridge copies title before asynchronously updating AppKit.
+    let has_offer = active.is_some_and(|s| s.offer.is_some_and(|id| id > 0));
+    let notice = CString::new(active.and_then(|s| s.hint).unwrap_or_default()).unwrap_or_default();
+    // SAFETY: The bridge copies both strings before asynchronously updating AppKit.
     unsafe {
         kbd53_menu_update(
             active.is_some(),
@@ -89,6 +112,9 @@ pub fn update_menu(state: &State, reveal: bool) {
             active.is_some_and(|s| s.auto),
             !state.starting && state.desktop.ready(),
             title.as_ptr(),
+            notice.as_ptr(),
+            has_offer,
+            english,
             reveal,
         );
     }
@@ -98,6 +124,15 @@ pub fn update_menu(state: &State, reveal: bool) {
 pub struct Desktop {
     pub listen: bool,
     pub accessibility: bool,
+    pub post: bool,
+}
+
+#[derive(Clone, Copy)]
+#[repr(u32)]
+pub enum Permission {
+    Listen = 0,
+    Accessibility = 1,
+    Post = 2,
 }
 
 impl Desktop {
@@ -106,6 +141,7 @@ impl Desktop {
         let flags = unsafe { kbd53_permissions() };
         self.listen = flags & 1 != 0;
         self.accessibility = flags & 2 != 0;
+        self.post = flags & 4 != 0;
     }
 
     pub fn permissions_granted() -> bool {
@@ -115,17 +151,22 @@ impl Desktop {
     }
 
     pub fn ready(&self) -> bool {
-        self.listen && self.accessibility
+        self.listen && self.accessibility && self.post
     }
 
     pub fn warning(&self, _: &State) -> Option<&'static str> {
-        (!self.ready()).then_some("Разрешите kbd53 видеть нажатия и исправлять текст. После выдачи прав может понадобиться перезапуск.")
+        (!self.ready()).then(|| {
+            tr(
+                "Разрешите kbd53 видеть нажатия и исправлять текст. Если доступ уже включён, выберите «Завершить kbd53» в меню и откройте приложение снова.",
+                "Allow kbd53 to read keystrokes and correct text. If permissions are already on, choose Quit kbd53 in the menu bar and reopen the app.",
+            )
+        })
     }
 }
 
-pub fn request(listen: bool, open_settings: bool) {
+pub fn request(permission: Permission, open_settings: bool) {
     // SAFETY: Triggered by an explicit click on the main thread.
-    unsafe { kbd53_request(listen, open_settings) }
+    unsafe { kbd53_request(permission as u32, open_settings) }
 }
 
 #[derive(Default)]
@@ -138,7 +179,7 @@ impl Service {
 
     pub fn start(&mut self, config: Option<PathBuf>, cfg: Config) -> Result<(), String> {
         if self.running() {
-            return Err("Служба уже запущена".into());
+            return Err(tr("Служба уже запущена", "Service is already running").into());
         }
         let _ = tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
@@ -165,7 +206,7 @@ impl Service {
             self.0
                 .take()?
                 .join()
-                .unwrap_or_else(|_| Err("Ошибка службы".into())),
+                .unwrap_or_else(|_| Err(tr("Ошибка службы", "Service error").into())),
         )
     }
 }
@@ -194,13 +235,27 @@ pub fn doctor(config: Option<&Path>) -> Result<String, String> {
     access.refresh();
     let label = |ok| {
         if ok {
-            "разрешено"
+            tr("разрешено", "allowed")
         } else {
-            "нет доступа"
+            tr("нет доступа", "not granted")
         }
     };
-    let layouts = ipc::send(&ipc::socket_path(&cfg), "LAYOUTS")
-        .ok().and_then(|line| line.strip_prefix("OK ").map(|s| s.replace(',', "\n")))
-        .unwrap_or_else(|| "Служба остановлена. Добавьте две раскладки в настройках клавиатуры, например ABC и Русская.".into());
-    Ok(format!("Мониторинг ввода — {}\nУниверсальный доступ — {}\n\nИсточники ввода\n{layouts}\n\nЗащищённые поля пропускаются. При Caps Lock и в режиме композиции исправление приостановлено.", label(access.listen), label(access.accessibility)))
+    let registry = crate::editor::Registry::read();
+    let sources = kbd53_app::sources::describe(&registry.layouts, registry.current, &cfg);
+    let mut layouts = kbd53_app::sources::summary(&sources, &cfg);
+    if let Some(note) = registry.note {
+        layouts.push_str(&format!("\n{note}"));
+    }
+    match ipc::send(&ipc::socket_path(&cfg), "LAYOUTS") {
+        Err(_) => layouts.push_str(tr("\nСлужба остановлена.", "\nService is stopped.")),
+        Ok(line) if line.starts_with("ERR ") => layouts.push_str(&format!("\n{line}")),
+        _ => {}
+    }
+    let listen = label(access.listen);
+    let accessibility = label(access.accessibility);
+    let post = label(access.post);
+    Ok(tr_format!(
+        "Мониторинг ввода — {listen}\nУниверсальный доступ — {accessibility}\nОтправка исправлений — {post}\n\nИсточники ввода\n{layouts}\n\nЕсли после обновления права не действуют, удалите старую запись в системных настройках, заново добавьте kbd53.app и перезапустите приложение через «Завершить kbd53».\nПереключением раскладки для каждого документа управляет macOS. Исправления приостанавливаются в известных защищённых полях, при Caps Lock и в режиме композиции.",
+        "Input Monitoring — {listen}\nAccessibility — {accessibility}\nSending corrections — {post}\n\nInput sources\n{layouts}\n\nIf access stops working after an update, remove the old entry in System Settings and add kbd53.app again. Choose Quit kbd53, then reopen the app.\nmacOS manages per-document layout switching. Corrections pause in detected secure fields, during Caps Lock and while composing text."
+    ))
 }

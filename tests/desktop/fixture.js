@@ -13,6 +13,8 @@ const iface = `<node><interface name="org.gnome.Shell.Extensions.Kbd53Test">
 <method name="Click"><arg type="b" direction="in"/></method>
 <method name="Info"><arg type="s" direction="out"/></method>
 <method name="Panel"><arg type="s" direction="out"/></method>
+<method name="PerWindow"><arg type="b" direction="in"/></method>
+<method name="Focus"><arg type="u" direction="in"/></method>
 <method name="Shot"><arg type="s" direction="in"/></method>
 </interface></node>`;
 
@@ -62,13 +64,32 @@ export default class Fixture extends Extension {
         this.ptr.notify_button(GLib.get_monotonic_time(), 1, state);
     }
 
+    PerWindow(enabled) {
+        const settings = new Gio.Settings({schema_id: 'org.gnome.desktop.input-sources'});
+        settings.set_boolean('per-window', enabled);
+    }
+
+    Focus(id) {
+        for (const actor of global.get_window_actors()) {
+            const window = actor.meta_window;
+            if (window.get_stable_sequence() === id) {
+                window.activate(global.get_current_time());
+                return;
+            }
+        }
+        throw Error('missing test window');
+    }
+
     Info() {
         const window = global.display.focus_window;
         const rect = window?.get_frame_rect();
         const focus = global.stage.get_key_focus();
         return JSON.stringify({title: window?.get_title(), wm: window?.get_wm_class(),
+            id: window?.get_stable_sequence(),
             display: GLib.getenv('DISPLAY'), auth: GLib.getenv('XAUTHORITY'),
             layout: Keyboard.getInputSourceManager().currentSource?.id,
+            inputReady: !GLib.find_program_in_path('ibus-daemon') ||
+                Keyboard.getInputSourceManager()._ibusReady !== false,
             x: rect?.x, y: rect?.y, overview: Main.overview.visible, modal: Main.modalCount,
             focus: focus?.constructor.name, stageOwnsFocus: focus === global.stage,
             locked: Main.sessionMode.isLocked, greeter: Main.sessionMode.isGreeter,
@@ -80,9 +101,12 @@ export default class Fixture extends Extension {
         const b = e?._button;
         if (!b)
             return 'null';
-        return JSON.stringify({open: b.menu.isOpen, bindings: e._actions.length, key: e._boundKey,
+        const bindings = [...e._bindings.values()].reduce((n, item) => n + item.actions.length, 0);
+        return JSON.stringify({open: b.menu.isOpen, bindings,
+            key: e._bindings.get('word')?.key ?? '', caseKey: e._bindings.get('case')?.key ?? '',
             button: center(b), word: center(e._word), undo: center(e._undo), auto: center(e._auto),
             pause: center(e._pause), title: e._title.label.text,
+            settings: e._settings.label.text, correction: e._word.label.text, autoLabel: e._auto.label.text,
             wordOn: e._word.sensitive, undoOn: e._undo.sensitive, active: e._auto.state});
     }
 

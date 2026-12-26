@@ -1,6 +1,7 @@
 //! GNOME owns the active XKB group. IBus observes it, but setting an IBus
 //! engine alone does not change Mutter's keyboard map on Wayland.
 
+mod monitor;
 mod xwayland;
 
 use std::process::Command;
@@ -9,13 +10,15 @@ use std::time::{Duration, Instant};
 
 use dbus::arg::{ArgType, RefArg};
 use dbus::blocking::stdintf::org_freedesktop_dbus::{Properties, RequestNameReply};
-use dbus::blocking::SyncConnection;
-use dbus::channel::Sender;
+use dbus::blocking::{Connection, SyncConnection};
+use dbus::channel::{BusType, Channel, Sender};
 use kbd53_core::{Layout, LayoutId};
-use kbd53_platform::window::{Focus, Selection, SelectionGesture};
+use kbd53_i18n::{tr, tr_format};
+use kbd53_platform::layout::LayoutMemory;
+use kbd53_platform::window::{Focus, Selection, SelectionGesture, Shortcuts};
 use kbd53_platform::{ActiveAppObserver, AppId, InputInjector, LayoutController, PlatformError};
 
-use super::{language_for_xkb_layout, Desktop};
+use super::{language_for_xkb_layout, watch::Watch, Desktop};
 use crate::ioc::{KEY_LEFTMETA, KEY_SPACE};
 use crate::{keymap, window::Session};
 
@@ -30,6 +33,8 @@ const IBUS_FALLBACK_CONTEXT: u64 = 1;
 const TIMEOUT: Duration = Duration::from_millis(150);
 const BRIDGE_HELP: &str = "enable the kbd53 GNOME extension and restart kbd53d";
 
+type LayoutSettings = (Vec<(String, String)>, Vec<String>);
+
 struct Shell {
     session: SyncConnection,
     xwayland_ibus: OnceLock<SyncConnection>,
@@ -37,6 +42,22 @@ struct Shell {
 
 pub fn extension_active() -> bool {
     Shell::connect().is_some()
+}
+
+/// Desktop settings for diagnostics, even if the daemon cannot start.
+pub struct SourceInfo {
+    pub total: usize,
+    pub layouts: Vec<Layout>,
+    pub extension_active: bool,
+}
+
+pub fn source_info() -> Result<SourceInfo, PlatformError> {
+    let sources = parse_sources(&gsettings_get(SCHEMA, "sources")?)?;
+    Ok(SourceInfo {
+        total: sources.len(),
+        layouts: build_layouts(&sources),
+        extension_active: extension_active(),
+    })
 }
 
 // GLib and Rust use CLOCK_MONOTONIC on Linux. Send absolute microseconds so
@@ -83,6 +104,13 @@ impl Shell {
                 restricted: !allowed,
             },
         ))
+    }
+
+    fn layout_settings(&self) -> Result<LayoutSettings, PlatformError> {
+        self.session
+            .with_proxy(SHELL, PATH, TIMEOUT)
+            .method_call(BRIDGE, "LayoutSettings", ())
+            .map_err(unavailable)
     }
 
     fn activate(&self, code: &str, window: u64) -> Result<(), PlatformError> {
@@ -150,9 +178,43 @@ fn unavailable(e: dbus::Error) -> PlatformError {
 
 struct Window {
     control: Control,
+    focus_watch: Option<Watch>,
     session: Option<Session>,
     primary: Option<xwayland::Primary>,
     retry_primary: Option<Instant>,
+}
+
+fn focus_signal(message: &dbus::Message) -> bool {
+    // The session bus enforces the sender match on broadcasts. Unicast
+    // messages bypass match rules, so don't accept them as notifications.
+    message.msg_type() == dbus::MessageType::Signal
+        && message.destination().is_none()
+        && message.interface().as_deref() == Some(BRIDGE)
+        && message.path().as_deref() == Some(PATH)
+        && message.member().as_deref() == Some("FocusChanged")
+        && message.iter_init().arg_type() == ArgType::Invalid
+}
+
+fn subscribe_focus(notify: Box<dyn Fn() + Send + Sync>) -> Option<Watch> {
+    // Never consume replies on the Context/Selection connection.
+    let mut channel = Channel::get_private(BusType::Session).ok()?;
+    channel.set_watch_enabled(true);
+    let bus = Connection::from(channel);
+    bus.add_match_no_cb(&format!(
+        "type='signal',sender='{SHELL}',interface='{BRIDGE}',path='{PATH}',member='FocusChanged'"
+    ))
+    .ok()?;
+    Watch::start(bus.channel().watch().fd, move || {
+        if bus.channel().read_write(Some(Duration::ZERO)).is_err() {
+            return false;
+        }
+        while let Some(message) = bus.channel().pop_message() {
+            if focus_signal(&message) {
+                notify();
+            }
+        }
+        true
+    })
 }
 
 impl Window {
@@ -166,11 +228,23 @@ impl Window {
 }
 
 impl ActiveAppObserver for Window {
+    fn identifies_apps(&self) -> bool {
+        matches!(self.control, Control::Shell(_))
+    }
+
+    fn watch_focus(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
+        if !self.identifies_apps() {
+            return false;
+        }
+        self.focus_watch = subscribe_focus(notify);
+        self.focus_watch.is_some()
+    }
+
     fn has_panel(&self) -> bool {
         matches!(self.control, Control::Shell(_))
     }
 
-    fn controls_changed(&mut self, _shortcut: Option<u32>) {
+    fn controls_changed(&mut self, _keys: Shortcuts) {
         let Control::Shell(shell) = &self.control else {
             // Only the daemon calls this. CLI and settings probes should
             // never start Xwayland or subscribe to selection changes.
@@ -193,6 +267,19 @@ impl ActiveAppObserver for Window {
             Ok(RequestNameReply::PrimaryOwner) => {}
             other => tracing::warn!(?other, "cannot publish panel status"),
         }
+    }
+
+    fn case_key_available(&self, code: u32) -> bool {
+        let Control::Shell(shell) = &self.control else {
+            return false;
+        };
+        // Older extensions and failed grabs must leave the key to its owner.
+        let reply: Result<(u32,), _> =
+            shell
+                .session
+                .with_proxy(SHELL, PATH, TIMEOUT)
+                .method_call(BRIDGE, "CaseKey", ());
+        matches!(reply, Ok((actual,)) if actual != 0 && actual == code)
     }
 
     fn on_panel(&self) -> bool {
@@ -273,6 +360,7 @@ enum Control {
 struct GnomeLayoutController {
     layouts: Vec<Layout>,
     control: Control,
+    monitor: monitor::Monitor,
 }
 
 /// Inspect the desktop without changing the layout or opening any input device.
@@ -285,26 +373,18 @@ pub(super) fn with_extension() -> Option<Desktop> {
 }
 
 fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
-    let sources = parse_sources(&gsettings_get(SCHEMA, "sources")?)?;
+    let shell = shell.map(Arc::new);
+    let (monitor, (sources, options)) = monitor::Monitor::start(shell.as_ref())?;
     let layouts = build_layouts(&sources);
-    if layouts.len() < 2 {
-        return Err(PlatformError::Unavailable(
-            "add at least two usable XKB input sources in GNOME Settings → Keyboard".into(),
-        ));
-    }
-    let toggle_keys = toggle_keycodes_from_options(&gsettings_get(SCHEMA, "xkb-options")?);
+    validate_sources(sources.len(), layouts.len(), shell.is_some())?;
+    let toggle_keys = toggle_keycodes_from_options(&options);
     let session = Session::open();
     let (control, method) = if let Some(bridge) = shell {
-        (Control::Shell(Arc::new(bridge)), "GNOME Shell")
+        (Control::Shell(bridge), "GNOME Shell")
     } else {
         if session.is_none() {
             return Err(PlatformError::Unavailable(format!(
                 "cannot verify active session; {BRIDGE_HELP}"
-            )));
-        }
-        if sources.len() != 2 {
-            return Err(PlatformError::Unavailable(format!(
-                "multiple or mixed sources; {BRIDGE_HELP}"
             )));
         }
         let bindings = gsettings_get("org.gnome.desktop.wm.keybindings", "switch-input-source")?;
@@ -316,22 +396,97 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
         let ibus = Arc::new(connect_ibus()?);
         (Control::Shortcut { ibus, keys }, "GNOME shortcut + IBus")
     };
+    monitor.check()?;
     Ok(Desktop {
         window: Box::new(Window {
             control: control.clone(),
+            focus_watch: None,
             session,
             primary: None,
             retry_primary: None,
         }),
-        layout: Box::new(GnomeLayoutController { layouts, control }),
+        layout: Box::new(GnomeLayoutController {
+            layouts,
+            control,
+            monitor,
+        }),
         toggle_keys,
         method,
     })
 }
 
+fn validate_sources(total: usize, usable: usize, extension: bool) -> Result<(), PlatformError> {
+    if !extension && (total != 2 || usable != 2) {
+        let help = if usable >= 2 {
+            tr(
+                "Включите расширение командой kbd53 extension и перезапустите kbd53d.",
+                "Run kbd53 extension and restart kbd53d.",
+            )
+        } else {
+            tr(
+                "Настройте две поддерживаемые раскладки XKB в параметрах клавиатуры GNOME.",
+                "Add two supported XKB layouts in GNOME Settings → Keyboard.",
+            )
+        };
+        return Err(PlatformError::Unavailable(tr_format!(
+            "GNOME без расширения требует ровно две раскладки XKB. Всего источников — {total}, доступно XKB — {usable}. IBus не подтверждает переключение на произвольную раскладку. {help}",
+            "GNOME without the extension requires exactly two XKB layouts. Found {usable} usable XKB layouts among {total} input sources. IBus alone cannot confirm the selected layout. {help}"
+        )));
+    }
+    if usable < 2 {
+        return Err(PlatformError::Unavailable(
+            "add at least two usable XKB input sources in GNOME Settings → Keyboard".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl LayoutController for GnomeLayoutController {
     fn list(&self) -> Result<Vec<Layout>, PlatformError> {
         Ok(self.layouts.clone())
+    }
+
+    fn check_layouts(&self) -> Result<(), PlatformError> {
+        self.monitor.check()
+    }
+
+    fn layout_memory(&self) -> LayoutMemory {
+        let Control::Shell(shell) = &self.control else {
+            return LayoutMemory::Unavailable;
+        };
+        let result: Result<(String,), _> = shell
+            .session
+            .with_proxy(SHELL, PATH, TIMEOUT)
+            .method_call(BRIDGE, "LayoutMemory", ());
+        match result {
+            Ok((mode,)) if mode == "available" => LayoutMemory::Available,
+            Ok((mode,)) if mode == "system" => LayoutMemory::SystemManaged,
+            // Older extensions cannot reject an activation after user input.
+            _ => LayoutMemory::Unavailable,
+        }
+    }
+
+    fn restore_layout(
+        &mut self,
+        window: u64,
+        expected: &str,
+        target: &str,
+    ) -> Result<bool, PlatformError> {
+        let Control::Shell(shell) = &self.control else {
+            return Ok(false);
+        };
+        if window == 0 || !can_restore(&self.layouts, expected, target) {
+            return Ok(false);
+        }
+        // The caller already checked the maps before its final input check.
+        // Go straight to Shell, which verifies the focus interval and source
+        // at activation. Never fall back to Activate or a keyboard shortcut.
+        let (accepted,): (bool,) = shell
+            .session
+            .with_proxy(SHELL, PATH, TIMEOUT)
+            .method_call(BRIDGE, "Restore", (window, expected, target))
+            .map_err(unavailable)?;
+        Ok(accepted)
     }
 
     fn current(&self) -> Result<LayoutId, PlatformError> {
@@ -376,6 +531,17 @@ impl LayoutController for GnomeLayoutController {
             }
         }
     }
+}
+
+fn can_restore(layouts: &[Layout], expected: &str, target: &str) -> bool {
+    expected != target
+        && [expected, target].into_iter().all(|id| {
+            layouts
+                .iter()
+                .filter(|layout| layout.display_name == id)
+                .count()
+                == 1
+        })
 }
 
 fn connect_ibus() -> Result<SyncConnection, PlatformError> {
@@ -441,9 +607,10 @@ fn settings_items(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(['\'', '"']).skip(1).step_by(2)
 }
 
-fn toggle_keycodes_from_options(raw: &str) -> Vec<u32> {
-    settings_items(raw)
-        .filter_map(super::toggle_keycode)
+fn toggle_keycodes_from_options(options: &[String]) -> Vec<u32> {
+    options
+        .iter()
+        .filter_map(|option| super::toggle_keycode(option))
         .collect()
 }
 
@@ -593,6 +760,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn focus_wake_accepts_only_empty_bridge_broadcasts() {
+        let signal = || dbus::Message::new_signal(PATH, BRIDGE, "FocusChanged").unwrap();
+        assert!(focus_signal(&signal()));
+        assert!(!focus_signal(&signal().append1(42u32)));
+        let mut unicast = signal();
+        unicast.set_destination(Some(":1.23".into()));
+        assert!(!focus_signal(&unicast));
+        for (path, interface, member) in [
+            (PATH, BRIDGE, "Changed"),
+            (PATH, SHELL, "FocusChanged"),
+            ("/", BRIDGE, "FocusChanged"),
+        ] {
+            let other = dbus::Message::new_signal(path, interface, member).unwrap();
+            assert!(!focus_signal(&other));
+        }
+    }
+
+    #[test]
     fn parses_two_xkb_sources() {
         let raw = "[('xkb', 'us'), ('xkb', 'ru')]";
         let v = parse_sources(raw).unwrap();
@@ -608,6 +793,54 @@ mod tests {
         let v = parse_sources(raw).unwrap();
         assert_eq!(v.len(), 2);
         assert_eq!(v[0], ("xkb".into(), "us+intl".into()));
+    }
+
+    #[test]
+    fn only_a_pair_of_usable_xkb_sources_can_use_ibus() {
+        validate_sources(2, 2, false).unwrap();
+        for (total, usable) in [(1, 1), (2, 1), (3, 2), (3, 3), (4, 4)] {
+            let error = validate_sources(total, usable, false)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&total.to_string()));
+            assert!(error.contains("IBus"));
+            if usable >= 2 {
+                assert!(error.contains("kbd53 extension"));
+                validate_sources(total, usable, true).unwrap();
+            } else {
+                assert!(validate_sources(total, usable, true).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn extension_preserves_source_order_variants_and_gaps() {
+        let sources = parse_sources(
+            "[('xkb','us'),('ibus','mozc-jp'),('xkb','ru+mac'),('xkb','de'),('xkb','ru')]",
+        )
+        .unwrap();
+        let layouts = build_layouts(&sources);
+        assert_eq!(
+            layouts
+                .iter()
+                .map(|l| (l.id.0, l.display_name.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "us"), (2, "ru+mac"), (3, "de"), (4, "ru")]
+        );
+    }
+
+    #[test]
+    fn restore_needs_two_distinct_unambiguous_full_source_ids() {
+        let sources = parse_sources("[('xkb','us'),('xkb','ru+mac'),('xkb','de')]").unwrap();
+        let mut layouts = build_layouts(&sources);
+        assert!(can_restore(&layouts, "us", "ru+mac"));
+        assert!(can_restore(&layouts, "ru+mac", "de"));
+        assert!(!can_restore(&layouts, "us", "us"));
+        assert!(!can_restore(&layouts, "us", "ru"));
+        assert!(!can_restore(&layouts, "ru", "us"));
+        layouts.push(layouts[1].clone());
+        assert!(!can_restore(&layouts, "us", "ru+mac"));
+        assert!(!can_restore(&layouts, "ru+mac", "de"));
     }
 
     #[test]
@@ -633,9 +866,9 @@ mod tests {
 
     #[test]
     fn only_a_configured_shortcut_can_be_sent() {
-        let caps = toggle_keycodes_from_options("['grp:caps_toggle', 'compose:ralt']");
+        let caps = toggle_keycodes_from_options(&["grp:caps_toggle".into(), "compose:ralt".into()]);
         assert_eq!(shortcut(&caps, "[]"), Some(vec![58]));
-        let empty = toggle_keycodes_from_options("['grp:caps_toggle_extra']");
+        let empty = toggle_keycodes_from_options(&["grp:caps_toggle_extra".into()]);
         assert_eq!(
             shortcut(&empty, "['<Super>space', 'XF86Keyboard']"),
             Some(vec![125, 57])

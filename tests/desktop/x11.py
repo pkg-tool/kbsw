@@ -4,6 +4,7 @@ import ctypes as C
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import time
 
@@ -22,7 +23,7 @@ if not __debug__ or not (
 ):
     raise SystemExit("Run via scripts/test-desktop.sh in its isolated X11 namespace")
 
-# Only this isolated editor uses the accessibility bridge.
+# This editor and the GTK tray process participate in accessibility queries.
 os.environ.pop("NO_AT_BRIDGE", None)
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
@@ -44,7 +45,7 @@ class Tray(dbus.service.Object):
     def RegisterStatusNotifierItem(self, address, sender=None):
         self.item = (sender, address) if address.startswith("/") else (address, "/StatusNotifierItem")
 
-    def check(self, keyboard):
+    def menu(self, keyboard):
         for _ in range(60):
             if self.item:
                 break
@@ -54,8 +55,25 @@ class Tray(dbus.service.Object):
         props = dbus.Interface(self.bus.get_object(service, path), "org.freedesktop.DBus.Properties")
         status = props.GetAll("org.kde.StatusNotifierItem")
         assert status["Status"] == "Active" and status["Title"] == "kbd53", status
-        menu = dbus.Interface(self.bus.get_object(service, status["Menu"]), "com.canonical.dbusmenu")
+        return dbus.Interface(self.bus.get_object(service, status["Menu"]), "com.canonical.dbusmenu")
+
+    def check(self, keyboard):
+        menu = self.menu(keyboard)
         print("PASS X11 indicator registered with the panel")
+        for pref, label, warning, code in [
+                ("en", "Disable auto-correct", "Password fields are not detected", "en"),
+                ("auto", "Отключить автоисправление", "Поля паролей не распознаются", "ru")]:
+            assert cmd("language", pref) == f"OK language={pref}"
+            assert f"language={pref} lang={code}" in cmd("status")
+            for _ in range(60):
+                keyboard.pump(0.06)
+                _, (_, _, rows) = menu.GetLayout(0, -1, ["label"])
+                labels = [row.get("label") for _, row, _ in rows]
+                if label in labels and warning in labels:
+                    break
+            else:
+                raise AssertionError((label, warning, labels))
+            print("PASS X11 tray language, actions and password warning", pref)
         for action, expected in [("Отключить автоисправление", "auto=false"),
                                  ("Включить автоисправление", "auto=true"),
                                  ("Приостановить", "paused=true"),
@@ -66,6 +84,36 @@ class Tray(dbus.service.Object):
             keyboard.pump(0.15)
             assert expected in cmd("status")
             print("PASS X11 tray", action, expected)
+
+    def check_pending_status(self, keyboard):
+        # A selection check can query the GTK tray through AT-SPI while
+        # that tray is waiting for STATUS. Hold the reply until GTK answers.
+        self.item = None
+        path = str(Path(os.environ["XDG_RUNTIME_DIR"]) / "slow-service.sock")
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(path)
+            server.listen(1)
+            server.settimeout(5)
+            indicator = launch("tray-check", ["kbd53-indicator", "--socket", path])
+            try:
+                with server.accept()[0] as initial:
+                    initial.settimeout(1)
+                    assert initial.recv(7, socket.MSG_WAITALL) == b"STATUS\n"
+                    initial.sendall(b"OK paused=false auto=true hotkey=Pause\n")
+                menu = self.menu(keyboard)
+                with server.accept()[0] as pending:
+                    pending.settimeout(1)
+                    assert pending.recv(7, socket.MSG_WAITALL) == b"STATUS\n"
+                    _, (_, _, rows) = menu.GetLayout(0, -1, ["label"], timeout=0.4)
+                    assert "Приостановить" in [row.get("label") for _, row, _ in rows]
+                    pending.sendall(b"OK paused=true auto=true hotkey=Pause\n")
+                keyboard.pump(0.15)
+                _, (_, _, rows) = menu.GetLayout(0, -1, ["label"])
+                assert "Продолжить" in [row.get("label") for _, row, _ in rows]
+                print("PASS GTK tray answers while STATUS is pending and applies the reply")
+            finally:
+                indicator.terminate()
+                indicator.wait(timeout=3)
 
 
 class ClassHint(C.Structure):
@@ -78,9 +126,14 @@ x11.XOpenDisplay.argtypes = [C.c_char_p]
 x11.XOpenDisplay.restype = C.c_void_p
 x11.XCloseDisplay.argtypes = [C.c_void_p]
 x11.XSync.argtypes = [C.c_void_p, C.c_int]
+x11.XDefaultRootWindow.argtypes = [C.c_void_p]
+x11.XDefaultRootWindow.restype = C.c_ulong
+x11.XGrabKey.argtypes = [C.c_void_p, C.c_int, C.c_uint, C.c_ulong, C.c_int, C.c_int, C.c_int]
+x11.XUngrabKey.argtypes = [C.c_void_p, C.c_int, C.c_uint, C.c_ulong]
 x11.XSetClassHint.argtypes = [C.c_void_p, C.c_ulong, C.POINTER(ClassHint)]
 x11.XSetInputFocus.argtypes = [C.c_void_p, C.c_ulong, C.c_int, C.c_ulong]
 x11.XkbGetState.argtypes = [C.c_void_p, C.c_uint, C.c_void_p]
+x11.XkbLockGroup.argtypes = [C.c_void_p, C.c_uint, C.c_uint]
 xtest.XTestFakeKeyEvent.argtypes = [C.c_void_p, C.c_uint, C.c_int, C.c_ulong]
 xtest.XTestFakeMotionEvent.argtypes = [C.c_void_p, C.c_int, C.c_int, C.c_int, C.c_ulong]
 xtest.XTestFakeButtonEvent.argtypes = [C.c_void_p, C.c_uint, C.c_int, C.c_ulong]
@@ -187,12 +240,15 @@ def exercise(ui):
     cmd("auto", "off")
     type_keys(HELLO + [SPACE] + GHBDTN + [SPACE])
     ui.expect("manual mode preserves typing", "hello ghbdtn ", US)
+    assert cmd("language", "en") == "OK language=en"
     keyboard.tap(PAUSE)
     ui.expect("Pause corrects last word only", "hello привет ", RU)
     keyboard.tap(PAUSE)
     ui.expect("Repeated Pause with cycling off leaves the text alone", "hello привет ", RU)
+    assert cmd("language", "auto") == "OK language=auto"
     cmd("undo")
     ui.expect("CLI undo restores last word", "hello ghbdtn ", US)
+    print("PASS Changing UI language preserves word history and undo")
     ui.clear()
     cmd("cycle", "on")
     type_keys(GHBDTN)
@@ -308,6 +364,7 @@ def exercise(ui):
     selected_word(ui)
     assert not ui.shortcuts, f"Application also received shortcuts {ui.shortcuts}"
     print("PASS X11 correction and undo keys stay out of the editor")
+    selected_case(ui)
     cmd("pause")
     type_keys([F12])
     cmd("resume")
@@ -317,6 +374,88 @@ def exercise(ui):
     assert ui.shortcuts == [F12, PAUSE, F12], ui.shortcuts
     print("PASS X11 shortcut released on pause, change and disable")
     assert keyboard.injected > 0
+
+
+def selected_case(ui):
+    """The case key is independent, its Shift combination belongs to GTK."""
+    keyboard = ui.keyboard
+    _, entry, _ = ui.windows[ui.active]
+    clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+    clipboard.set_text("unchanged", -1)
+
+    def select_all(value):
+        entry.set_text(value)
+        keyboard.stroke(29, 1)
+        keyboard.tap(30)
+        keyboard.stroke(29, 0)
+        keyboard.pump(0.06)
+        assert entry.get_selection_bounds() == (0, len(value))
+
+    # A different X client owns Pause with Lock. Bare Pause is acquired
+    # first, so a failed multi-mask grab must roll that part back as well.
+    root = x11.XDefaultRootWindow(ui.display)
+    lock_mask = 2
+    x11.XGrabKey(ui.display, PAUSE + 8, lock_mask, root, False, 1, 1)
+    x11.XSync(ui.display, False)
+    try:
+        assert cmd("case-key", "Pause") == "OK case_key=Pause"
+        select_all("hello")
+        before = keyboard.injected
+        keyboard.tap(PAUSE)
+        ui.expect("busy case key leaves the selection untouched", "hello", US)
+        assert keyboard.injected == before and ui.shortcuts == [PAUSE]
+        assert "hint=case-unavailable" in cmd("status")
+        assert cmd("case-key", "off") == "OK case_key=off"
+    finally:
+        x11.XUngrabKey(ui.display, PAUSE + 8, lock_mask, root)
+        x11.XSync(ui.display, False)
+    ui.shortcuts.clear()
+    assert cmd("case-key", "Pause") == "OK case_key=Pause"
+    for action, key in [("case-key", "F12"), ("hotkey", "Pause")]:
+        conflict = subprocess.run(["kbd53", action, key], capture_output=True, timeout=4)
+        assert conflict.returncode != 0
+    status = cmd("status")
+    assert "hotkey=F12" in status and "case_key=Pause" in status
+
+    ui.clear()
+    keyboard.type_keys(HELLO)
+    before = keyboard.injected
+    keyboard.tap(PAUSE)
+    ui.expect("case never falls back to the last word", "hello", US)
+    assert keyboard.injected == before
+    ui.clear()
+    cmd("switch", str(RU))
+    select_all("Привет ё")
+    keyboard.tap(PAUSE)
+    ui.expect("Pause changes case in Russian", "ПРИВЕТ Ё", RU)
+    keyboard.shift_tap(F12)
+    ui.expect("Shift+F12 restores the original mixed case", "Привет ё", RU)
+    assert not ui.shortcuts
+    keyboard.shift_tap(PAUSE)
+    assert ui.shortcuts == [PAUSE]
+    cmd("pause")
+    keyboard.type_keys([F12, PAUSE])
+    keyboard.shift_tap(F12)
+    assert ui.shortcuts == [PAUSE, F12, PAUSE, F12]
+    cmd("resume")
+    ui.shortcuts.clear()
+    assert cmd("case-key", "off") == "OK case_key=off"
+    cmd("hotkey", "Pause")
+    assert cmd("case-key", "F12") == "OK case_key=F12"
+    ui.clear()
+    select_all("HELLO!")
+    keyboard.tap(F12)
+    ui.expect("F12 changes uppercase to lowercase", "hello!", US)
+    keyboard.shift_tap(PAUSE)
+    ui.expect("Shift+Pause undoes the case change", "HELLO!", US)
+    keyboard.shift_tap(F12)
+    assert ui.shortcuts == [F12]
+    assert clipboard.wait_for_text() == "unchanged"
+    ui.shortcuts.clear()
+    cmd("case-key", "off")
+    cmd("hotkey", "F12")
+    ui.clear()
+    print("PASS independent case key, conflicts, pause, reassignment and free Shift combination")
 
 
 def selected_word(ui):
@@ -551,6 +690,88 @@ def three_layouts(ui):
     ui.expect("Two quick F12 presses advance two layouts", "привет", 2)
 
 
+def reload_rules(config_file, entries):
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    blocks = []
+    for entry in entries:
+        lines = ["[[rules.entries]]"]
+        for key, value in entry.items():
+            encoded = f'"{value}"' if isinstance(value, str) else str(value).lower()
+            lines.append(f"{key} = {encoded}")
+        blocks.append("\n".join(lines))
+    body = '[general]\nauto = true\nhotkey = "F12"\n\n' + "\n\n".join(blocks) + "\n"
+    config_file.write_text(body)
+    assert cmd("reload") == "OK reloaded"
+
+
+def check_rules(ui):
+    keyboard = ui.keyboard
+    config_file = Path(os.environ["XDG_CONFIG_HOME"]) / "kbd53/config.toml"
+    try:
+        for entries, keys, label, expected, group in [
+            ([{"pattern": "ghbdtn"}], GHBDTN + [SPACE], "exact Keep rule blocks auto correction", "ghbdtn ", 0),
+            ([{"pattern": "ghbdtn", "enabled": False}], GHBDTN + [SPACE], "disabled Keep rule allows auto correction", "привет ", 2),
+            ([{"pattern": "hello", "target": "ru"}], HELLO + [SPACE], "target rule overrides English dictionary", "руддщ ", 2),
+            (
+                [{"pattern": "hel", "prefix": True}, {"pattern": "hello", "target": "ru"}],
+                HELLO + [SPACE],
+                "Keep prefix overrides exact target rule",
+                "hello ",
+                0,
+            ),
+        ]:
+            reload_rules(config_file, entries)
+            ui.clear()
+            keyboard.type_keys(keys)
+            ui.expect(label, expected, group)
+            if label == "exact Keep rule blocks auto correction":
+                keyboard.tap(F12)
+                ui.expect("manual shortcut overrides Keep rule", "привет ", 2)
+    finally:
+        config_file.unlink(missing_ok=True)
+
+
+def four_layouts(ui):
+    keyboard = ui.keyboard
+    ui.focus(0)
+    assert cmd("layouts") == "OK 0=us,1=de,2=ru,3=fr"
+    cmd("auto", "off")
+    cmd("hotkey", "F12")
+    cmd("cycle", "on")
+    ui.clear()
+    keyboard.shift_tap(21)
+    # French AZERTY and US share 'Y'; cycling must still preserve both slots.
+    for index, letter in [(1, "Z"), (2, "Н"), (3, "Y"), (0, "Y")]:
+        keyboard.tap(F12)
+        ui.expect("four-way cycle", letter, index)
+    keyboard.shift_tap(F12)
+    ui.expect("undo to identical glyph in fourth layout", "Y", 3)
+    keyboard.tap(30)
+    ui.expect("French physical A key after undo", "Yq", 3)
+    for source in range(4):
+        for target in range(4):
+            if source == target:
+                continue
+            assert cmd("switch", str(source)) == "OK switched"
+            assert ui.group() == source
+            keyboard.tap(1)
+            ui.windows[ui.active][1].set_text("")
+            assert cmd("switch", str(target)) == "OK switched"
+            keyboard.type_keys([21, 30])
+            ui.expect(
+                f"direct {source} to {target}",
+                ["ya", "za", "нф", "yq"][target],
+                target,
+            )
+    ui.clear()
+    cmd("auto", "on")
+    keyboard.type_keys(GHBDTN + [SPACE])
+    ui.expect("four layouts auto US to RU", "привет ", 2)
+    keyboard.shift_tap(F12)
+    ui.expect("four layouts undo", "ghbdtn ", 0)
+    check_rules(ui)
+
+
 def editor_context(ui):
     """Keep the same XID and text view while switching document buffers."""
     keyboard = ui.keyboard
@@ -617,6 +838,172 @@ def editor_context(ui):
     ui.focus(0)
 
 
+def check_layout_ownership(ui, config_file):
+    """Even bare Xvfb lets another X client change the group after focus moves."""
+    config_file.write_text('[general]\nauto = false\n[apps]\nremember_layout = true\n')
+    assert cmd("reload") == "OK reloaded"
+    assert "memory=unavailable" in cmd("status").split()
+    keyboard = ui.keyboard
+    before = keyboard.injected
+    for editor, group, letter in [(0, US, "y"), (1, RU, "н")]:
+        ui.focus(editor)
+        ui.clear()
+        cmd("switch", str(group))
+        keyboard.tap(21)
+        ui.expect("explicit XKB switch with layout memory requested", letter, group)
+
+    ui.focus(0)
+    keyboard.tap(21)
+    ui.expect("kbd53 leaves the global XKB group alone on return", "yн", RU)
+
+    # Queue a US layout request for editor 0 on an independent connection.
+    # Delay the flush until editor 1 has focus and has received its first key.
+    manager = x11.XOpenDisplay(None)
+    assert manager
+    try:
+        assert x11.XkbLockGroup(manager, 0x0100, US)
+        ui.focus(1)
+        keyboard.tap(21)
+        ui.expect("first key before the pending XKB request", "нн", RU)
+        x11.XSync(manager, False)
+        keyboard.tap(21)
+        ui.expect("XKB accepts a stale group lock across focus and typing", "ннy", US)
+        assert keyboard.injected == before
+    finally:
+        x11.XCloseDisplay(manager)
+
+
+def check_app_profiles(ui):
+    """Verify per-app manual and blocklist profiles, grabs and fast focus return."""
+    keyboard = ui.keyboard
+    config_file = Path(os.environ["XDG_CONFIG_HOME"]) / "kbd53/config.toml"
+    previous = config_file.read_text() if config_file.exists() else None
+
+    def wait_status(*expected):
+        deadline = time.monotonic() + 0.8
+        while True:
+            status = cmd("status")
+            tokens = set(status.split())
+            if all(item in tokens for item in expected):
+                return status
+            assert time.monotonic() < deadline, (expected, status)
+            keyboard.pump(0.025)
+
+    win = Gtk.Window(title="Global editor")
+    win.move(5, 330)
+    entry = Gtk.Entry()
+    entry.connect("key-press-event", ui.observe_shortcut)
+    win.add(entry)
+    win.show_all()
+    win.get_display().sync()
+    xid = GdkX11.X11Window.get_xid(win.get_window())
+    hint = ClassHint(b"editor", b"IsolatedEditor2")
+    x11.XSetClassHint(ui.display, xid, C.byref(hint))
+    x11.XSync(ui.display, False)
+    global_idx = len(ui.windows)
+    ui.windows.append((win, entry, xid))
+
+    try:
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        config_file.write_text(
+            '[general]\n'
+            'auto = true\n'
+            'hotkey = "F12"\n\n'
+            '[apps]\n'
+            'manual_only = ["IsolatedEditor0"]\n'
+            'blocklist = ["IsolatedEditor1"]\n'
+        )
+        assert cmd("reload") == "OK reloaded"
+        ui.shortcuts.clear()
+
+        # Global window: auto-correction and F12/Shift+F12 work; F12 stays reserved.
+        ui.focus(global_idx)
+        wait_status("mode=global", "shortcuts=true", "app_ids=true")
+        ui.clear()
+        keyboard.type_keys(GHBDTN + [SPACE])
+        ui.expect("global profile auto-corrects", "привет ", RU)
+        keyboard.shift_tap(F12)
+        ui.expect("global profile undo restores text", "ghbdtn ", US)
+        assert not ui.shortcuts, ui.shortcuts
+
+        # Manual-only window: typing is left alone, while F12 and Shift+F12 still work.
+        ui.focus(0)
+        wait_status("mode=manual", "shortcuts=true", "app_ids=true")
+        ui.clear()
+        keyboard.type_keys(GHBDTN + [SPACE])
+        ui.expect("manual_only skips auto correction", "ghbdtn ", US)
+        wait_status("can_word=true")
+        keyboard.tap(F12)
+        ui.expect("manual_only allows F12 correction", "привет ", RU)
+        keyboard.shift_tap(F12)
+        ui.expect("manual_only allows Shift+F12 undo", "ghbdtn ", US)
+        assert not ui.shortcuts, ui.shortcuts
+
+        # Off (blocklist) window: F12 reaches the app before the first letter,
+        # auto-correction is off, and CLI word/undo cannot touch the text.
+        ui.focus(1)
+        wait_status("mode=off", "shortcuts=false", "app_ids=true")
+        ui.shortcuts.clear()
+        keyboard.tap(1)
+        ui.windows[1][1].set_text("")
+        assert ui.group() == US
+        keyboard.tap(F12)
+        keyboard.pump(0.08)
+        assert ui.shortcuts == [F12], ui.shortcuts
+        print("PASS blocklist passes F12 through before the first letter")
+        keyboard.type_keys(GHBDTN + [SPACE])
+        ui.expect("blocklist skips auto correction", "ghbdtn ", US)
+        before = keyboard.injected
+        for action in ("word", "undo"):
+            reply = subprocess.run(["kbd53", action], capture_output=True, text=True, timeout=4)
+            assert reply.returncode != 0, (action, reply.stdout, reply.stderr)
+        ui.expect("blocklist CLI word/undo leave text intact", "ghbdtn ", US)
+        assert keyboard.injected == before
+
+        # Returning from Off to global re-reserves F12.
+        ui.focus(global_idx)
+        wait_status("mode=global", "shortcuts=true", "app_ids=true")
+        ui.shortcuts.clear()
+        ui.clear()
+        keyboard.type_keys(GHBDTN + [F12])
+        ui.expect("returning from Off reserves F12 again", "привет", RU)
+        assert not ui.shortcuts, ui.shortcuts
+        keyboard.shift_tap(F12)
+        ui.expect("returning from Off restores undo", "ghbdtn", US)
+        assert not ui.shortcuts, ui.shortcuts
+
+        # Fast A -> B -> A without typing (well below the 1s poll timer) drops the word.
+        ui.focus(0)
+        wait_status("mode=manual", "shortcuts=true", "app_ids=true")
+        ui.clear()
+        keyboard.type_keys(GHBDTN)
+        wait_status("can_word=true")
+        before = keyboard.injected
+        window_a_xid = ui.windows[0][2]
+        x11.XSetInputFocus(ui.display, xid, 2, 0)
+        x11.XSync(ui.display, False)
+        x11.XSetInputFocus(ui.display, window_a_xid, 2, 0)
+        x11.XSync(ui.display, False)
+        ui.windows[0][1].grab_focus()
+        keyboard.pump(0.11)
+        assert ui.windows[0][1].has_focus()
+        wait_status("can_word=false")
+        keyboard.tap(F12)
+        ui.expect("fast A-B-A focus return forgets the word", "ghbdtn", US)
+        assert keyboard.injected == before
+        check_layout_ownership(ui, config_file)
+    finally:
+        if previous is None:
+            config_file.unlink(missing_ok=True)
+        else:
+            config_file.write_text(previous)
+        assert cmd("reload") == "OK reloaded"
+        ui.shortcuts.clear()
+        ui.focus(0)
+        ui.windows.pop()
+        win.destroy()
+
+
 def check_settings():
     settings = launch("settings", ["kbd53-ui"])
     try:
@@ -650,6 +1037,11 @@ def main():
             ["kbd53", "doctor"], env={**os.environ, "LD_PRELOAD": "/test-devices.so"},
             text=True, timeout=5)
         assert "Проверка полей паролей недоступна" in report and report.count("Hunspell") >= 2
+        english = subprocess.check_output(
+            ["kbd53", "doctor"],
+            env={**os.environ, "LD_PRELOAD": "/test-devices.so", "LANGUAGE": "en"},
+            text=True, timeout=5)
+        assert "Password field detection is unavailable" in english and english.count("Hunspell") >= 2
         print("PASS X11 diagnostics report unprotected input and both dictionaries")
         daemon = start_daemon()
         try:
@@ -659,6 +1051,7 @@ def main():
             tray.check(ui.keyboard)
             exercise(ui)
             editor_context(ui)
+            check_app_profiles(ui)
             cmd("quit")
             assert daemon.wait(timeout=3) == 0
         finally:
@@ -667,16 +1060,19 @@ def main():
                 daemon.wait(timeout=3)
         # Re-read the new XKB groups in a fresh daemon while keeping the
         # same GTK editor and the same isolated X server.
-        subprocess.run(["setxkbmap", "-layout", "us,de,ru", "-option", ""], check=True)
-        daemon = start_daemon()
-        try:
-            three_layouts(ui)
-            cmd("quit")
-            assert daemon.wait(timeout=3) == 0
-        finally:
-            if daemon.poll() is None:
-                daemon.terminate()
-                daemon.wait(timeout=3)
+        for xkb_layouts, check in [("us,de,ru", three_layouts), ("us,de,ru,fr", four_layouts)]:
+            subprocess.run(["setxkbmap", "-layout", xkb_layouts, "-option", ""], check=True)
+            ui.keyboard.pump(0.2)
+            daemon = start_daemon()
+            try:
+                check(ui)
+                cmd("quit")
+                assert daemon.wait(timeout=3) == 0
+            finally:
+                if daemon.poll() is None:
+                    daemon.terminate()
+                    daemon.wait(timeout=3)
+        tray.check_pending_status(ui.keyboard)
     finally:
         x11.XCloseDisplay(display)
 

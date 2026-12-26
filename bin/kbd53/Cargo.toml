@@ -17,6 +17,7 @@ name = "kbd53"
 path = "src/main.rs"
 
 [dependencies]
+kbd53-i18n.workspace = true
 kbd53-app = { workspace = true }
 kbd53-config = { workspace = true }
 clap = { workspace = true }

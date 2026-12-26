@@ -1,10 +1,14 @@
+mod options;
+
 use eframe::egui::{
     self, vec2, Align, Button, Color32, CursorIcon, Frame, Layout, Margin, RichText, Sense, Stroke,
     Ui, WidgetInfo, WidgetType,
 };
 use kbd53_config::Hotkey;
+use kbd53_i18n::{tr, tr_format, Language};
 
 use super::{Action, Duration, Instant, Settings};
+use crate::editor::Page;
 
 const BLUE: Color32 = Color32::from_rgb(39, 93, 214);
 
@@ -113,9 +117,9 @@ fn key_name(key: Hotkey) -> &'static str {
     match key {
         Hotkey::Pause if cfg!(target_os = "macos") => "F15",
         Hotkey::Pause => "Pause",
-        Hotkey::DoubleShift => "Двойной Shift",
+        Hotkey::DoubleShift => tr("Двойной Shift", "Double Shift"),
         Hotkey::F12 => "F12",
-        Hotkey::Off => "Выкл.",
+        Hotkey::Off => tr("Выкл.", "Off"),
     }
 }
 
@@ -151,6 +155,10 @@ impl Settings {
             });
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
             ui.spacing_mut().button_padding = vec2(12.0, 5.0);
+            if self.editor.is_some() {
+                self.options(ui);
+                return;
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| {
@@ -163,13 +171,16 @@ impl Settings {
                             #[cfg(target_os = "linux")]
                             let needs_access = false;
                             if needs_access {
-                                section(ui, "Разрешения и запуск");
+                                self.system_heading(
+                                    ui,
+                                    tr("Разрешения и запуск", "Permissions & startup"),
+                                );
                                 panel(ui, |ui| self.integration(ui));
                             }
-                            section(ui, "Исправление раскладки");
+                            self.navigation(ui);
                             panel(ui, |ui| self.preferences(ui));
                             if !needs_access {
-                                section(ui, "Система");
+                                self.system_heading(ui, tr("Система", "Integration"));
                                 panel(ui, |ui| self.integration(ui));
                             }
                             self.footer(ui);
@@ -177,6 +188,13 @@ impl Settings {
                     });
                 });
         });
+        if self.case_dialog {
+            self.show_case_keys(ctx);
+        }
+        #[cfg(target_os = "linux")]
+        if self.extension_dialog {
+            self.show_extension(ctx);
+        }
         if let Some(message) = &self.message {
             let modal = egui::Modal::new("notice".into()).show(ctx, |ui| {
                 ui.set_width((ctx.screen_rect().width() - 88.0).min(454.0));
@@ -188,7 +206,7 @@ impl Settings {
                         ui.label(message);
                     });
                 ui.add_space(12.0);
-                button(ui, "Закрыть", true)
+                button(ui, tr("Закрыть", "Close"), true)
             });
             if modal.inner || modal.should_close() {
                 self.message = None;
@@ -200,22 +218,40 @@ impl Settings {
         let status = self.state.status.as_ref();
         let waiting = !self.loaded || self.state.starting;
         let (title, action) = match status {
-            _ if !self.loaded => ("Подключение…", "Запустить"),
-            _ if self.state.starting => ("Запуск…", "Запустить"),
-            None => ("Свитчер остановлен", "Запустить"),
-            Some(s) if s.paused => ("На паузе", "Продолжить"),
-            Some(s) if s.auto => ("Авторежим", "Пауза"),
-            Some(_) => ("Ручной режим", "Пауза"),
+            _ if !self.loaded => (tr("Подключение…", "Connecting…"), tr("Запустить", "Start")),
+            _ if self.state.starting => (tr("Запуск…", "Starting…"), tr("Запустить", "Start")),
+            #[cfg(target_os = "linux")]
+            None if self.state.desktop.needs_extension => (
+                tr("Расширение GNOME", "GNOME extension"),
+                tr("Включить…", "Enable…"),
+            ),
+            None => (
+                tr("Свитчер остановлен", "Stopped"),
+                tr("Запустить", "Start"),
+            ),
+            Some(s) if s.paused => (tr("На паузе", "Paused"), tr("Продолжить", "Resume")),
+            Some(s) if s.auto => (tr("Авторежим", "Automatic"), tr("Пауза", "Pause")),
+            Some(_) => (tr("Ручной режим", "Manual"), tr("Пауза", "Pause")),
         };
         let detail = status
             .map(|s| {
-                format!(
-                    "{}   ·   Исправлений за сеанс — {}",
-                    s.layout(),
-                    s.corrections
+                if let Some(hint) = s.hint {
+                    return hint.to_owned();
+                }
+                let layout = s.layout();
+                let count = s.corrections;
+                tr_format!(
+                    "{layout}   ·   Исправлений за сеанс — {count}",
+                    "{layout}   ·   Corrections this session — {count}"
                 )
             })
-            .unwrap_or_else(|| "Исправление слов во всех приложениях".into());
+            .unwrap_or_else(|| {
+                tr(
+                    "Исправление слов во всех приложениях",
+                    "Fix words across apps",
+                )
+                .into()
+            });
         ui.horizontal(|ui| {
             ui.image((self.logo.id(), vec2(48.0, 48.0)));
             ui.vertical(|ui| {
@@ -227,15 +263,39 @@ impl Settings {
                 #[cfg(target_os = "macos")]
                 let waiting =
                     waiting || (self.state.status.is_none() && !self.state.desktop.ready());
+                #[cfg(target_os = "linux")]
+                let waiting =
+                    waiting || (self.state.status.is_none() && self.state.desktop.missing_layouts);
                 if ui
                     .add_enabled_ui(!self.busy && !waiting, |ui| button(ui, action, true))
                     .inner
                 {
+                    #[cfg(target_os = "linux")]
+                    if self.state.status.is_none() && self.state.desktop.needs_extension {
+                        self.extension_dialog = true;
+                        return;
+                    }
                     self.send(Action::Power);
                 }
             });
         });
         if self.loaded {
+            if self.state.layout_changed {
+                ui.add_space(6.0);
+                panel(ui, |ui| {
+                    if row(
+                        ui,
+                        tr("Раскладки изменились", "Keyboard layouts changed"),
+                        tr(
+                            "Перезапустите службу, чтобы обновить список.",
+                            "Restart the service to refresh the list.",
+                        ),
+                        |ui| self.restart_button(ui),
+                    ) {
+                        self.send(Action::Restart);
+                    }
+                });
+            }
             if let Some(text) = self.state.desktop.warning(&self.state) {
                 ui.add_space(6.0);
                 let dark = ui.visuals().dark_mode;
@@ -261,6 +321,146 @@ impl Settings {
         }
     }
 
+    fn restart_button(&self, ui: &mut Ui) -> bool {
+        let running = self.state.status.as_ref().is_some_and(|s| !s.paused);
+        let response = ui.add_enabled_ui(running && !self.busy, |ui| {
+            button(ui, tr("Перезапустить", "Restart"), true)
+        });
+        if !running {
+            response
+                .response
+                .on_disabled_hover_text(tr("Сначала снимите паузу.", "Resume before restarting."));
+        }
+        response.inner
+    }
+
+    #[cfg(target_os = "linux")]
+    fn show_extension(&mut self, ctx: &egui::Context) {
+        let modal = egui::Modal::new("gnome-extension".into()).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 88.0).min(454.0));
+            ui.heading(tr("Расширение GNOME", "GNOME extension"));
+            ui.add_space(8.0);
+            ui.label(tr(
+                "В верхней панели появится меню kbd53. Расширение позволяет выбрать любую раскладку напрямую и отличить одно приложение от другого.",
+                "Adds a kbd53 menu to the top bar. The extension lets kbd53 switch directly to any layout and identify the active app.",
+            ));
+            ui.add_space(6.0);
+            ui.label(tr(
+                "Исправления пропускаются в полях, которые приложение отмечает как защищённые. Текст выделения запрашивается только для ручного исправления.",
+                "Corrections stop in fields the app marks as private. Selected text is requested only for a manual correction.",
+            ));
+            ui.add_space(6.0);
+            ui.label(tr(
+                "Расширение включится для вашего пользователя. Возможно, потребуется выйти из сеанса и войти снова. Отключить его можно в приложении «Расширения».",
+                "Enables the extension for your account. You may need to sign out and back in. You can turn it off in the Extensions app.",
+            ));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if button(ui, tr("Включить", "Enable"), true) {
+                    self.extension_dialog = false;
+                    self.send(Action::Extension);
+                }
+                if button(ui, tr("Отмена", "Cancel"), false) {
+                    self.extension_dialog = false;
+                }
+            });
+        });
+        if modal.should_close() {
+            self.extension_dialog = false;
+        }
+    }
+
+    fn navigation(&mut self, ui: &mut Ui) {
+        let offer = self
+            .state
+            .status
+            .as_ref()
+            .is_some_and(|s| s.offer.is_some());
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(tr("Исправление", "Correction"))
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(!self.busy && self.loaded, |ui| {
+                    let rules = if offer {
+                        tr("Правила (1)", "Rules (1)")
+                    } else {
+                        tr("Правила", "Rules")
+                    };
+                    for (label, page) in [
+                        (rules, Page::Rules),
+                        (tr("Раскладки", "Layouts"), Page::Layouts),
+                        (tr("Приложения", "Apps"), Page::Apps),
+                    ] {
+                        if ui
+                            .link(RichText::new(label).size(14.0).color(accent(ui)))
+                            .clicked()
+                        {
+                            self.sample.clear();
+                            self.send(Action::Open(page));
+                        }
+                        ui.add_space(5.0);
+                    }
+                });
+            });
+        });
+        ui.add_space(3.0);
+    }
+
+    fn show_case_keys(&mut self, ctx: &egui::Context) {
+        let current = self.state.status.as_ref().and_then(|s| s.case_key);
+        let word = self.key();
+        let modal = egui::Modal::new("case-keys".into()).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 88.0).min(410.0));
+            ui.heading(tr("Регистр выделения", "Selection case"));
+            ui.add_space(8.0);
+            ui.label(tr(
+                "Выделите текст на одной строке и нажмите клавишу. ПРОПИСНЫЕ станут строчными, остальной текст — ПРОПИСНЫМ. Раскладка не меняется.",
+                "Select text on one line and press the key. UPPERCASE becomes lowercase. Other text becomes UPPERCASE. The layout stays the same.",
+            ));
+            ui.add_space(6.0);
+            #[cfg(target_os = "linux")]
+            let available = self.state.desktop.x11 || self.state.status.as_ref().is_some_and(|s| s.panel);
+            #[cfg(target_os = "macos")]
+            let available = true;
+            if !available {
+                ui.label(tr(
+                    "В Wayland для отдельной клавиши нужно расширение GNOME. Команда kbd53 case доступна без него.",
+                    "On Wayland, a dedicated key needs the GNOME extension. The kbd53 case command works without it.",
+                ));
+            }
+            if current.is_none() {
+                ui.label(tr(
+                    "Запустите новую версию службы, чтобы выбрать клавишу.",
+                    "Start the new service version to choose a key.",
+                ));
+            }
+            ui.horizontal(|ui| {
+                for key in [Hotkey::Pause, Hotkey::F12, Hotkey::Off] {
+                    let enabled = !self.busy && current.is_some() && (key == Hotkey::Off || (available && key != word));
+                    if ui.add_enabled_ui(enabled, |ui| {
+                        button(ui, key_name(key), current == Some(key))
+                    }).inner && current != Some(key) {
+                        self.send(Action::CaseKey(key));
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(tr(
+                "Клавиша исправления слова занята. Отмена совпадает с отменой обычного исправления.",
+                "The word-fix key is reserved. Undo uses the same shortcut.",
+            ));
+            ui.add_space(8.0);
+            button(ui, tr("Закрыть", "Close"), false)
+        });
+        if modal.inner || modal.should_close() {
+            self.case_dialog = false;
+        }
+    }
+
     fn preferences(&mut self, ui: &mut Ui) {
         let status = self.state.status.as_ref();
         let running = status.is_some();
@@ -268,20 +468,46 @@ impl Settings {
         let cycle = status.map_or(Some(self.state.saved.cycle_word), |s| s.cycle);
         let selected = self.key();
         let paused = status.is_some_and(|s| s.paused);
-        let russian = status.is_some_and(|s| s.code.starts_with("ru"));
+        let russian = status.is_some_and(|s| {
+            s.code.starts_with("ru") || s.code.starts_with("com.apple.keylayout.Russian")
+        });
+        let case_key = status.and_then(|s| s.case_key);
         ui.add_enabled_ui(running && !self.busy, |ui| {
-            let title = "Автоисправление";
+            let title = tr("Автоисправление", "Auto-correct");
             if row(
                 ui,
                 title,
-                "После пробела или знака препинания",
+                tr(
+                    "После пробела или знака препинания",
+                    "After a space or punctuation",
+                ),
                 |ui| toggle(ui, title, auto),
             ) {
                 self.send(Action::Auto);
             }
             ui.separator();
             ui.add_space(2.0);
-            ui.label(RichText::new("Исправить выделение или последнее слово").size(15.0));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tr("Исправить слово или выделение", "Fix word or selection"))
+                        .size(15.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let title = match case_key {
+                        None | Some(Hotkey::Off) => tr("Регистр…", "Case…").to_owned(),
+                        Some(key) => {
+                            let name = key_name(key);
+                            tr_format!("Регистр · {name}", "Case · {name}")
+                        }
+                    };
+                    if ui
+                        .link(RichText::new(title).color(accent(ui)).size(14.0))
+                        .clicked()
+                    {
+                        self.case_dialog = true;
+                    }
+                });
+            });
             ui.add_space(1.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -304,8 +530,13 @@ impl Settings {
                     if chosen {
                         option = option.fill(BLUE).stroke(Stroke::NONE);
                     }
+                    let free = key == Hotkey::Off || case_key != Some(key);
                     if ui
-                        .add(option)
+                        .add_enabled(free, option)
+                        .on_disabled_hover_text(tr(
+                            "Клавиша занята сменой регистра",
+                            "Key is used for case toggle",
+                        ))
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                         && !chosen
@@ -315,18 +546,34 @@ impl Settings {
                 }
             });
             let hint = match selected {
-                Hotkey::DoubleShift => "2× левый Shift — исправить, 2× правый — отменить".into(),
-                Hotkey::Off => "Горячие клавиши отключены".into(),
-                key => format!("Отменить последнее исправление — Shift+{}", key_name(key)),
+                Hotkey::DoubleShift => tr(
+                    "2× левый Shift — исправить, 2× правый — отменить",
+                    "2× Left Shift to fix, 2× Right Shift to undo",
+                )
+                .into(),
+                Hotkey::Off => tr("Горячие клавиши отключены", "Shortcuts disabled").into(),
+                key => {
+                    let name = key_name(key);
+                    tr_format!(
+                        "Отменить последнее исправление — Shift+{name}",
+                        "Undo last fix — Shift+{name}"
+                    )
+                }
             };
             ui.label(RichText::new(hint).color(secondary(ui)).size(13.0));
             ui.add_space(2.0);
             ui.separator();
-            let title = "Раскладки по кругу";
+            let title = tr("Раскладки по кругу", "Cycle layouts");
             let hint = if running && cycle.is_none() {
-                "Обновите и перезапустите службу kbd53"
+                tr(
+                    "Обновите и перезапустите службу kbd53",
+                    "Update and restart kbd53 service",
+                )
             } else {
-                "Повторное нажатие меняет раскладку того же слова"
+                tr(
+                    "Повторное нажатие меняет раскладку того же слова",
+                    "Press again to use the next layout for the same word",
+                )
             };
             if row(ui, title, hint, |ui| {
                 ui.add_enabled_ui(cycle.is_some(), |ui| toggle(ui, title, cycle == Some(true)))
@@ -337,16 +584,37 @@ impl Settings {
         });
         ui.separator();
         ui.add_space(2.0);
-        ui.label(RichText::new("Проверка ввода").size(15.0));
+        ui.label(RichText::new(tr("Проверка ввода", "Input test")).size(15.0));
         let example = if russian { "руддщ" } else { "ghbdtn" };
-        let hint = if !running || paused {
-            "Запустите свитчер для проверки".into()
+        let hint = if !running {
+            tr(
+                "Запустите свитчер для проверки",
+                "Start kbd53 to try it here",
+            )
+            .into()
+        } else if paused {
+            tr(
+                "Снимите с паузы для проверки",
+                "Resume kbd53 to try it here",
+            )
+            .into()
         } else if auto {
-            format!("Наберите {example} и пробел")
+            tr_format!(
+                "Наберите {example} и пробел",
+                "Type {example} and press Space"
+            )
         } else if selected == Hotkey::Off {
-            "Включите автоисправление или выберите клавишу".into()
+            tr(
+                "Включите автоисправление или выберите клавишу",
+                "Enable auto-correct or choose a key",
+            )
+            .into()
         } else {
-            format!("Наберите {example} и нажмите {}", key_name(selected))
+            let name = key_name(selected);
+            tr_format!(
+                "Наберите {example} и нажмите {name}",
+                "Type {example} and press {name}"
+            )
         };
         ui.add_enabled_ui(running && !paused, |ui| {
             let field = egui::TextEdit::singleline(&mut self.sample)
@@ -364,12 +632,18 @@ impl Settings {
     }
 
     fn integration(&mut self, ui: &mut Ui) {
-        let title = "Запускать при входе";
+        let title = tr("Запускать при входе", "Launch at login");
         let startup = self.state.startup;
         let detail = if self.loaded && startup.is_none() {
-            "Проверьте доступ к файлу автозапуска"
+            tr(
+                "Проверьте доступ к файлу автозапуска",
+                "Check access to the autostart file",
+            )
         } else {
-            "Запускать свитчер в фоновом режиме"
+            tr(
+                "Запускать свитчер в фоновом режиме",
+                "Start switcher in the background",
+            )
         };
         if row(ui, title, detail, |ui| {
             ui.add_enabled_ui(!self.busy && startup.is_some(), |ui| {
@@ -385,36 +659,73 @@ impl Settings {
                 ui.separator();
                 if row(
                     ui,
-                    "Расширение GNOME",
-                    "Меню и проверка типа поля ввода",
+                    tr("Расширение GNOME", "GNOME extension"),
+                    tr(
+                        "Меню, проверка полей и три раскладки или больше",
+                        "Panel menu, private fields and 3+ layouts",
+                    ),
                     |ui| {
-                        ui.add_enabled_ui(!self.busy, |ui| button(ui, "Включить", false))
-                            .inner
+                        ui.add_enabled_ui(!self.busy, |ui| {
+                            button(ui, tr("Включить…", "Enable…"), false)
+                        })
+                        .inner
                     },
                 ) {
-                    self.send(Action::Extension);
+                    self.extension_dialog = true;
                 }
             }
             if self.state.desktop.gnome && self.state.desktop.extension {
                 ui.separator();
                 let connected = self.state.status.as_ref().is_some_and(|s| s.panel);
                 let caption = if connected {
-                    "Меню и проверка типа поля ввода"
+                    tr(
+                        "Меню и проверка типа поля ввода",
+                        "Tray menu and field-type check",
+                    )
                 } else {
-                    "Подключится при следующем запуске"
+                    tr(
+                        "Подключится при следующем запуске",
+                        "Connects on next start",
+                    )
                 };
-                row(ui, "Расширение GNOME", caption, |ui| {
-                    ui.label(RichText::new("Включено").size(14.0).color(accent(ui)));
-                    false
-                });
+                let reconnect =
+                    !connected && self.state.status.is_some() && !self.state.layout_changed;
+                if row(
+                    ui,
+                    tr("Расширение GNOME", "GNOME extension"),
+                    caption,
+                    |ui| {
+                        if reconnect {
+                            return self.restart_button(ui);
+                        }
+                        ui.label(
+                            RichText::new(tr("Включено", "Enabled"))
+                                .size(14.0)
+                                .color(accent(ui)),
+                        );
+                        false
+                    },
+                ) {
+                    self.send(Action::Restart);
+                }
             }
             if self.loaded && self.state.status.is_none() {
                 ui.separator();
                 if row(
                     ui,
-                    "Доступ к клавиатуре",
-                    "Настройка прав в терминале",
-                    |ui| button(ui, "Настроить", false),
+                    tr("Доступ к клавиатуре", "Keyboard access"),
+                    if self.state.desktop.gnome {
+                        tr(
+                            "Терминал настроит права и расширение GNOME",
+                            "Set up device access and the extension in Terminal",
+                        )
+                    } else {
+                        tr(
+                            "Настройка прав в терминале",
+                            "Configure permissions in Terminal",
+                        )
+                    },
+                    |ui| button(ui, tr("Настроить", "Set up"), false),
                 ) {
                     self.send(Action::Configure);
                 }
@@ -422,35 +733,87 @@ impl Settings {
         }
         #[cfg(target_os = "macos")]
         {
+            use crate::system::Permission;
             let access = &self.state.desktop;
-            for (enabled, listen, title, text) in [
+            for (enabled, permission, title, text) in [
                 (
                     access.listen,
-                    true,
-                    "Мониторинг ввода",
-                    "Распознавание клавиш и сочетаний",
+                    Permission::Listen,
+                    tr("Мониторинг ввода", "Input Monitoring"),
+                    tr(
+                        "Распознавание клавиш и сочетаний",
+                        "Detect keys and shortcuts",
+                    ),
                 ),
                 (
                     access.accessibility,
-                    false,
-                    "Универсальный доступ",
-                    "Замена текста и проверка поля ввода",
+                    Permission::Accessibility,
+                    tr("Универсальный доступ", "Accessibility"),
+                    tr(
+                        "Замена текста и проверка поля ввода",
+                        "Replace text and check input fields",
+                    ),
+                ),
+                (
+                    !access.accessibility || access.post,
+                    Permission::Post,
+                    tr("Отправка исправлений", "Send corrections"),
+                    tr(
+                        "Разрешите замену текста в активном поле",
+                        "Allow kbd53 to replace text in the active field",
+                    ),
                 ),
             ] {
+                let requested = &mut self.requested[permission as usize];
                 if !enabled {
                     ui.separator();
-                    let requested = &mut self.requested[usize::from(listen)];
                     let label = if *requested {
-                        "Открыть"
+                        tr("Открыть", "Open")
                     } else {
-                        "Разрешить"
+                        tr("Разрешить", "Allow")
                     };
                     if row(ui, title, text, |ui| button(ui, label, false)) {
-                        crate::system::request(listen, *requested);
+                        crate::system::request(permission, *requested);
                         *requested = true;
                     }
+                } else {
+                    *requested = false;
                 }
             }
+            if !access.ready() && self.loaded {
+                ui.separator();
+                if ui.link(tr("Завершить kbd53", "Quit kbd53")).clicked() {
+                    self.send(Action::Quit);
+                }
+            }
+        }
+    }
+
+    fn system_heading(&mut self, ui: &mut Ui, title: &str) {
+        let current = self.state.saved.language;
+        let choices = [
+            (Language::System, tr("Как в системе", "System")),
+            (Language::Russian, "Русский"),
+            (Language::English, "English"),
+        ];
+        let mut selected = current;
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).size(15.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(self.loaded && !self.busy, |ui| {
+                    ui.spacing_mut().button_padding = vec2(5.0, 2.0);
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (value, label) in choices.into_iter().rev() {
+                        ui.selectable_value(&mut selected, value, label)
+                            .on_hover_text(tr("Язык интерфейса", "Interface language"));
+                    }
+                });
+            });
+        });
+        ui.add_space(2.0);
+        if selected != current {
+            self.send(Action::Language(selected));
         }
     }
 
@@ -459,7 +822,11 @@ impl Settings {
         ui.add_enabled_ui(!self.busy, |ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .link(RichText::new("Диагностика").color(accent(ui)).size(14.0))
+                    .link(
+                        RichText::new(tr("Диагностика", "Diagnostics"))
+                            .color(accent(ui))
+                            .size(14.0),
+                    )
                     .clicked()
                 {
                     self.send(Action::Doctor);
@@ -468,7 +835,7 @@ impl Settings {
                     if self.state.status.is_some()
                         && ui
                             .link(
-                                RichText::new("Остановить службу")
+                                RichText::new(tr("Остановить службу", "Stop service"))
                                     .color(secondary(ui))
                                     .size(14.0),
                             )

@@ -85,6 +85,7 @@ if [[ $(uname -m) == arm64 || $zip == *-universal.zip ]]; then
         fi
         echo "PASS $actual started from the read-only DMG"
     done
+    python3 "$root/scripts/test-macos-doctor.py" "$app/Contents/MacOS/kbd53"
 fi
 detach
 mv -f "$image" "$dmg"

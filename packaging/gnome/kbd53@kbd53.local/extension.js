@@ -13,8 +13,45 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as Keyboard from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+const HINTS = {
+    ru: new Map([
+        ['excluded', 'Исходная раскладка отключена для ручного исправления'],
+        ['ambiguous', 'Выберите исходную раскладку и выделите текст снова'],
+        ['case-unavailable', 'Клавишу регистра не удалось зарезервировать'],
+        ['case-layout', 'Выберите раскладку выделенного текста'],
+        ['app-off', 'В этом приложении исправления отключены'],
+        ['app-manual', 'В этом приложении доступно только ручное исправление'],
+        ['unknown-off', 'Приложение не определено. Исправления отключены'],
+        ['unknown-manual', 'Приложение не определено. Доступно ручное исправление'],
+    ]),
+    en: new Map([
+        ['excluded', 'Source layout is excluded from manual fixes'],
+        ['ambiguous', 'Choose the source layout and select the text again'],
+        ['case-unavailable', 'Could not reserve the case-toggle key'],
+        ['case-layout', 'Choose the layout for the selected text'],
+        ['app-off', 'Fixes are disabled in this app'],
+        ['app-manual', 'Only manual fixes are allowed in this app'],
+        ['unknown-off', 'App not identified. Fixes are disabled'],
+        ['unknown-manual', 'App not identified. Manual fixes only'],
+    ]),
+};
+
+function preferEnglish() {
+    for (const locale of GLib.get_language_names()) {
+        const language = locale.trim().split(/[-_.@]/, 1)[0].toLowerCase();
+        if (language === 'ru')
+            return false;
+        if (language === 'en')
+            return true;
+    }
+    return true;
+}
+
+const KEY_CODES = new Map([['Pause', 119], ['F12', 88]]);
+
 const iface = `<node>
   <interface name="org.gnome.Shell.Extensions.Kbd53">
+    <signal name="FocusChanged"/>
     <method name="Context">
       <arg type="s" direction="out" name="source"/>
       <arg type="t" direction="out" name="window"/>
@@ -23,6 +60,22 @@ const iface = `<node>
     </method>
     <method name="OnPanel">
       <arg type="b" direction="out" name="inside"/>
+    </method>
+    <method name="CaseKey">
+      <arg type="u" direction="out" name="code"/>
+    </method>
+    <method name="LayoutSettings">
+      <arg type="a(ss)" direction="out" name="sources"/>
+      <arg type="as" direction="out" name="options"/>
+    </method>
+    <method name="LayoutMemory">
+      <arg type="s" direction="out" name="mode"/>
+    </method>
+    <method name="Restore">
+      <arg type="t" direction="in" name="window"/>
+      <arg type="s" direction="in" name="expected"/>
+      <arg type="s" direction="in" name="target"/>
+      <arg type="b" direction="out" name="accepted"/>
     </method>
     <method name="Selection">
       <arg type="t" direction="in" name="window"/>
@@ -44,6 +97,11 @@ const iface = `<node>
 export default class Kbd53 extends Extension {
     enable() {
         this._manager = Keyboard.getInputSourceManager();
+        // Shell may launch IBus after the first XKB window appears. Some
+        // XKB-only sessions have the executable but no working service.
+        // A missing service must not disable the switcher indefinitely.
+        this._startupUntil = GLib.find_program_in_path('ibus-daemon')
+            ? GLib.get_monotonic_time() + 10_000_000 : 0;
         this._inputTime = 0;
         this._inputChanged = Main.inputMethod.connect('surrounding-text-set', () => {
             this._inputTime = GLib.get_monotonic_time();
@@ -57,14 +115,50 @@ export default class Kbd53 extends Extension {
         // A trip to another window and back can leave the same window ID.
         // Give each focus interval its own token, even between key events.
         this._focusToken = GLib.get_monotonic_time();
+        this._restore = null;
+        this._sourceChanged = this._manager.connect('current-source-changed', () => {
+            // A manual switch away and back still wins over restoration.
+            this._restore = null;
+        });
+        this._sourcesChanged = this._manager.connect('sources-changed', () => {
+            // IBus can rebuild this list without changing GSettings.
+            this._restore = null;
+            this._focusToken++;
+        });
+        this._inputSettings = new Gio.Settings({schema_id: 'org.gnome.desktop.input-sources'});
+        this._settingsChanged = this._inputSettings.connect('changed', (_settings, key) => {
+            // Cancel an Activate/Selection request made before the change.
+            if (key === 'sources' || key === 'xkb-options') {
+                this._restore = null;
+                this._focusToken++;
+            } else if (key === 'per-window') {
+                this._restore = null;
+                if (this._watchedOwner)
+                    this._service.emit_signal('FocusChanged', null);
+            }
+        });
         this._windowId = global.display.focus_window?.get_stable_sequence();
         this._focusChanged = global.display.connect('notify::focus-window', () => {
+            this._restore = null;
+            const time = GLib.get_monotonic_time();
             const id = global.display.focus_window?.get_stable_sequence();
+            // Opening the panel can temporarily clear focus. Keep the
+            // editor's token for Word and Undo until another window wins.
             if (id === undefined || id === this._windowId)
                 return;
             this._windowId = id;
             this._focusToken++;
             this._inputFocus = null;
+            if (this._remember && this._daemonOwner && !this._paused && !this._inputSettings.get_boolean('per-window')) {
+                const userTime = this._lastUserTime();
+                const source = this._manager.currentSource;
+                if (userTime && source?.type === 'xkb')
+                    this._restore = {id, time, userTime, source: source.id};
+            }
+            // Change shortcut ownership immediately, including when a
+            // restore must wait for the new client's input field.
+            if (this._watchedOwner)
+                this._service.emit_signal('FocusChanged', null);
         });
         this._bin = '/usr/bin';
         const location = this.dir.get_child('bin-dir');
@@ -75,13 +169,22 @@ export default class Kbd53 extends Extension {
         this._button = new PanelMenu.Button(0.5, 'kbd53');
         this._icon = new St.Icon({icon_name: 'input-keyboard-symbolic',
             style_class: 'system-status-icon'});
-        this._button.add_child(this._icon);
+        this._badge = new St.Label({text: '•', y_align: Clutter.ActorAlign.CENTER,
+            style: 'font-weight: bold; padding-left: 2px;'});
+        this._badge.visible = false;
+        const box = new St.BoxLayout();
+        box.add_child(this._icon);
+        box.add_child(this._badge);
+        this._button.add_child(box);
         const menu = this._button.menu;
         this._title = new PopupMenu.PopupMenuItem('kbd53', {reactive: false});
         menu.addMenuItem(this._title);
         this._restartHint = new PopupMenu.PopupMenuItem(
             'Для проверки полей паролей перезапустите kbd53', {reactive: false});
         menu.addMenuItem(this._restartHint);
+        this._hint = new PopupMenu.PopupMenuItem('', {reactive: false});
+        this._hint.visible = false;
+        menu.addMenuItem(this._hint);
         this._start = menu.addAction('Запустить kbd53', () => this._startDaemon());
         this._auto = new PopupMenu.PopupSwitchMenuItem('Автоисправление', false);
         this._auto.connect('toggled', (_, enabled) => {
@@ -93,7 +196,7 @@ export default class Kbd53 extends Extension {
         this._undo = menu.addAction('Отменить исправление', () => this._nextEdit = 'undo');
         this._pause = menu.addAction('Приостановить', () => this._command(this._paused ? 'resume' : 'pause'));
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
-        menu.addAction('Настройки', () => this._open('kbd53-ui'));
+        this._settings = menu.addAction('Настройки', () => this._open('kbd53-ui'));
         this._quit = menu.addAction('Остановить kbd53', () => this._command('quit'));
         menu.connect('open-state-changed', (_, open) => {
             if (open) {
@@ -114,14 +217,19 @@ export default class Kbd53 extends Extension {
         this._service = Gio.DBusExportedObject.wrapJSObject(iface, this);
         this._service.export(Gio.DBus.session, '/org/gnome/Shell/Extensions/Kbd53');
         this._generation = 0;
-        this._actions = [];
+        this._english = preferEnglish();
+        this._bindings = new Map();
         this._render('');
         const daemon = 'org.kbd53.Daemon';
         this._watch = Gio.bus_watch_name(Gio.BusType.SESSION, daemon, Gio.BusNameWatcherFlags.NONE,
             (_bus, _name, owner) => {
                 this._watchDaemon(owner);
+                // Focus may have moved while the daemon was starting,
+                // before it could claim its name and receive notifications.
+                this._service.emit_signal('FocusChanged', null);
                 this._refresh();
             }, () => {
+                this._restore = null;
                 this._watchedOwner = null;
                 this._daemonOwner = null;
                 this._generation++;
@@ -138,12 +246,17 @@ export default class Kbd53 extends Extension {
         this._selection.disconnect(this._ownerChanged);
         this._selection = null;
         global.display.disconnect(this._focusChanged);
+        this._manager.disconnect(this._sourceChanged);
+        this._manager.disconnect(this._sourcesChanged);
+        this._inputSettings.disconnect(this._settingsChanged);
+        this._inputSettings = null;
+        this._restore = null;
         this._watchedOwner = null;
         this._daemonOwner = null;
         this._inputFocus = null;
         Gio.bus_unwatch_name(this._watch);
         Gio.DBus.session.signal_unsubscribe(this._subscription);
-        this._bindHotkey('');
+        this._bindHotkeys();
         this._nextEdit = null;
         if (this._deferred)
             GLib.Source.remove(this._deferred);
@@ -161,7 +274,8 @@ export default class Kbd53 extends Extension {
 
     _watchDaemon(owner) {
         // A different session client can claim the name while kbd53 is
-        // stopped. Only the installed daemon may request a selection.
+        // stopped. Only the installed daemon may request a selection or restore.
+        this._restore = null;
         this._watchedOwner = owner;
         this._daemonOwner = null;
         Gio.DBus.session.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
@@ -188,6 +302,10 @@ export default class Kbd53 extends Extension {
         }
     }
 
+    _t(ru, en) {
+        return this._english ? en : ru;
+    }
+
     _startDaemon() {
         const daemon = this._open('kbd53d');
         if (!daemon)
@@ -195,7 +313,9 @@ export default class Kbd53 extends Extension {
         daemon.wait_async(null, (proc, res) => {
             proc.wait_finish(res);
             if (this._button && !proc.get_successful())
-                Main.notify('kbd53', 'Не удалось запустить. Откройте настройки и выберите «Диагностика».');
+                Main.notify('kbd53', this._t(
+                    'Не удалось запустить. Откройте настройки и выберите «Диагностика».',
+                    'Could not start. Open Settings and select Diagnostics.'));
         });
     }
 
@@ -219,24 +339,42 @@ export default class Kbd53 extends Extension {
         });
     }
 
-    _bindHotkey(key) {
-        if (key === this._boundKey)
-            return;
-        for (const action of this._actions)
-            global.display.ungrab_accelerator(action);
-        this._actions = [];
-        this._boundKey = key;
-        if (!key)
-            return;
-        // The daemon already handles the physical key. Prevent applications
-        // from also handling the same shortcut (e.g. F12 in Chromium).
-        for (const accelerator of [key, '<Shift>' + key]) {
-            const action = global.display.grab_accelerator(accelerator, Meta.KeyBindingFlags.NONE);
-            if (action !== Meta.KeyBindingAction.NONE) {
-                Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action), Shell.ActionMode.NORMAL);
-                this._actions.push(action);
+    _bindHotkeys(word, caseKey) {
+        const wanted = new Map([['word', word], ['case', caseKey === word ? null : caseKey]]);
+        // Release changed roles before claiming either key. A swap can
+        // otherwise conflict with our own previous assignment.
+        for (const [role, binding] of this._bindings) {
+            if (wanted.get(role) === binding.key)
+                continue;
+            for (const action of binding.actions)
+                global.display.ungrab_accelerator(action);
+            this._bindings.delete(role);
+        }
+        for (const [role, key] of wanted) {
+            if (!KEY_CODES.has(key) || this._bindings.has(role))
+                continue;
+            // The daemon reads the physical key. Keep it out of the editor
+            // only when the entire binding is available, including undo.
+            const actions = [];
+            try {
+                for (const accelerator of role === 'word' ? [key, '<Shift>' + key] : [key]) {
+                    const action = global.display.grab_accelerator(accelerator, Meta.KeyBindingFlags.NONE);
+                    if (action === Meta.KeyBindingAction.NONE)
+                        throw new Error('shortcut in use');
+                    actions.push(action);
+                    Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action), Shell.ActionMode.NORMAL);
+                }
+                this._bindings.set(role, {key, actions});
+            } catch {
+                for (const action of actions)
+                    global.display.ungrab_accelerator(action);
+                console.warn(`kbd53 could not reserve ${key}`);
             }
         }
+    }
+
+    CaseKey() {
+        return KEY_CODES.get(this._bindings.get('case')?.key) ?? 0;
     }
 
     _command(...args) {
@@ -256,9 +394,13 @@ export default class Kbd53 extends Extension {
                         return;
                     }
                     if (!source.get_successful())
-                        Main.notify('kbd53', err.trim() || 'Не удалось выполнить команду');
+                        Main.notify('kbd53', err.trim() || this._t(
+                            'Не удалось выполнить команду',
+                            'Could not run command'));
                     else if (out.startsWith('OK nothing'))
-                        Main.notify('kbd53', 'У курсора уже нет доступного исправления.');
+                        Main.notify('kbd53', this._t(
+                            'У курсора уже нет доступного исправления.',
+                            'Nothing to fix at the cursor.'));
                 } catch (e) {
                     if (!status)
                         Main.notify('kbd53', e.message);
@@ -284,30 +426,77 @@ export default class Kbd53 extends Extension {
         for (const [, name, value] of status.matchAll(/(\w+)=(Some\("(?:\\.|[^"\\])*"\)|\S+)/g))
             fields.set(name, value);
         const field = name => fields.get(name);
+        if (running) {
+            const lang = field('lang');
+            if (lang === 'en')
+                this._english = true;
+            else if (lang === 'ru')
+                this._english = false;
+        }
         const integrated = field('panel') === 'true';
+        this._restartHint.label.text = this._t(
+            'Для проверки полей паролей перезапустите kbd53',
+            'Restart kbd53 to check password fields');
         this._restartHint.visible = running && !integrated;
         const automatic = field('auto') === 'true';
         this._paused = field('paused') === 'true';
-        const mode = this._paused ? 'Пауза' : (automatic ? 'Авто' : 'Вручную');
-        this._title.label.text = running ? `kbd53  ·  ${mode}  ·  Исправлений ${field('corrections')}` : 'kbd53  ·  Остановлен';
-        this._button.accessible_name = this._title.label.text;
-        this._icon.icon_name = this._paused ? 'media-playback-pause-symbolic' :
-            (automatic ? 'input-keyboard-symbolic' : 'document-edit-symbolic');
+        this._remember = field('memory') === 'on';
+        const enabled = field('mode') !== 'off';
+        const autoHere = automatic && field('mode') !== 'manual';
+        const mode = this._paused ? this._t('Пауза', 'Paused')
+            : !enabled ? this._t('Отключено', 'Disabled')
+                : autoHere ? this._t('Авто', 'Auto') : this._t('Вручную', 'Manual');
+        const count = field('corrections');
+        this._title.label.text = running
+            ? (this._english
+                ? `kbd53  ·  ${mode}  ·  Corrections ${count}`
+                : `kbd53  ·  ${mode}  ·  Исправлений ${count}`)
+            : this._t('kbd53  ·  Остановлен', 'kbd53  ·  Stopped');
+        this._icon.icon_name = this._paused || !enabled ? 'media-playback-pause-symbolic' :
+            (autoHere ? 'input-keyboard-symbolic' : 'document-edit-symbolic');
         this._icon.opacity = running ? 255 : 128;
+        this._start.label.text = this._t('Запустить kbd53', 'Start kbd53');
         this._start.visible = !running;
         for (const item of [this._auto, this._word, this._undo, this._pause, this._quit])
             item.visible = running;
+        this._auto.label.text = this._t('Автоисправление', 'Auto-correct');
         this._syncing = true;
         this._auto.setToggleState(automatic);
         this._syncing = false;
-        this._pause.label.text = this._paused ? 'Продолжить' : 'Приостановить';
+        this._pause.label.text = this._paused
+            ? this._t('Продолжить', 'Resume')
+            : this._t('Приостановить', 'Pause');
+        this._quit.label.text = this._t('Остановить kbd53', 'Stop kbd53');
         const key = field('hotkey');
-        this._bindHotkey(running && !this._paused && ['Pause', 'F12'].includes(key) ? key : '');
+        if (running && !this._paused && field('shortcuts') !== 'false')
+            this._bindHotkeys(key, field('case_key'));
+        else
+            this._bindHotkeys();
         const hotkey = key && key.toLowerCase() !== 'off' ? key : '';
-        const wordKey = key === 'DoubleShift' ? '2× левый Shift' : hotkey;
-        const undoKey = key === 'DoubleShift' ? '2× правый Shift' : hotkey && 'Shift+' + hotkey;
-        this._word.label.text = 'Исправить последнее слово' + (wordKey ? '    ' + wordKey : '');
-        this._undo.label.text = 'Отменить исправление' + (undoKey ? '    ' + undoKey : '');
+        const wordKey = key === 'DoubleShift' ? this._t('2× левый Shift', '2× Left Shift') : hotkey;
+        const undoKey = key === 'DoubleShift'
+            ? this._t('2× правый Shift', '2× Right Shift')
+            : hotkey && 'Shift+' + hotkey;
+        this._word.label.text = this._t('Исправить последнее слово', 'Fix last word') +
+            (wordKey ? '    ' + wordKey : '');
+        this._undo.label.text = this._t('Отменить исправление', 'Undo fix') +
+            (undoKey ? '    ' + undoKey : '');
+        const rawOffer = running ? (field('offer') ?? '') : '';
+        const hasOffer = /^\d{1,20}$/.test(rawOffer) && BigInt(rawOffer) > 0n &&
+            BigInt(rawOffer) <= 0xffffffffffffffffn;
+        const hints = this._english ? HINTS.en : HINTS.ru;
+        const hintText = running ? (hints.get(field('hint')) ?? '') : '';
+        this._hint.label.text = hintText;
+        this._hint.visible = !!hintText;
+        this._badge.visible = hasOffer;
+        this._settings.label.text = hasOffer
+            ? this._t(
+                'Настройки · есть предложение в «Правила»',
+                'Settings · suggestion in Rules')
+            : this._t('Настройки', 'Settings');
+        this._button.accessible_name = hasOffer
+            ? `${this._title.label.text} · ${this._t('есть предложение в «Правила»', 'suggestion in Rules')}`
+            : this._title.label.text;
         // Changing a hovered item's sensitivity can move GNOME's keyboard
         // focus to a sibling, even if the whole popup is already hidden.
         if (this._button.menu.isOpen) {
@@ -323,6 +512,65 @@ export default class Kbd53 extends Extension {
         const actor = global.stage.get_actor_at_pos(Clutter.PickMode.ALL, x, y);
         return (actor && (this._button.contains(actor) || this._button.menu.actor.contains(actor))) ||
             GLib.get_monotonic_time() - this._panelClick < 50000;
+    }
+
+    LayoutSettings() {
+        // Keep the configured order and variants. A normal switch updates
+        // mru-sources, which is deliberately not part of this snapshot.
+        return [this._inputSettings.get_value('sources').deepUnpack(),
+            this._inputSettings.get_strv('xkb-options')];
+    }
+
+    _lastUserTime() {
+        try {
+            const time = global.display.get_last_user_time?.();
+            return Number.isInteger(time) && time >= 0 && time <= 0xffffffff ? time : null;
+        } catch {
+            return null;
+        }
+    }
+
+    LayoutMemory() {
+        if (this._inputSettings.get_boolean('per-window'))
+            return 'system';
+        // Shell 50 no longer exposes Meta.is_wayland_compositor().
+        const wayland = Meta.is_wayland_compositor?.() ?? (GLib.getenv('XDG_SESSION_TYPE') === 'wayland');
+        if (!wayland || this._lastUserTime() === null || this._manager.currentSource?.type !== 'xkb')
+            return 'unavailable';
+        // An unavailable IME may be missing from Shell's live list. Only
+        // accept a one-to-one match with the configured XKB source IDs.
+        const configured = this._inputSettings.get_value('sources').deepUnpack();
+        const sources = Object.values(this._manager.inputSources ?? {});
+        const ids = new Set(sources.filter(s => s.type === 'xkb').map(s => s.id));
+        if (configured.length < 2 || configured.length !== sources.length ||
+            !configured.every(([type, id]) => type === 'xkb' && id && ids.delete(id)))
+            return 'unavailable';
+        return 'available';
+    }
+
+    RestoreAsync([expectedWindow, expected, target], invocation) {
+        const reply = accepted => invocation.return_value(new GLib.Variant('(b)', [accepted]));
+        if (!this._daemonOwner || invocation.get_sender() !== this._daemonOwner)
+            return reply(false);
+        // Consume even a declined attempt. Nothing may retry it after
+        // typing, a manual switch or a subsequent return to this window.
+        const activation = this._restore;
+        this._restore = null;
+        if (!activation || this._paused || !expected || expected === target ||
+            activation.source !== expected || this.LayoutMemory() !== 'available' ||
+            global.display.focus_window?.get_stable_sequence() !== activation.id)
+            return reply(false);
+        const [current, window, app, allowed] = this.Context();
+        if (!allowed || !app || !window || window !== expectedWindow || current !== expected)
+            return reply(false);
+        const source = Object.values(this._manager.inputSources).find(
+            s => s.type === 'xkb' && s.id === target);
+        const elapsed = GLib.get_monotonic_time() - activation.time;
+        if (!source || elapsed < 0 || elapsed >= 100000 || this._lastUserTime() !== activation.userTime)
+            return reply(false);
+        // Match Shell's own window restore. Don't persist a new manual MRU.
+        source.activate(false);
+        return reply(true);
     }
 
     Context() {
@@ -344,7 +592,12 @@ export default class Kbd53 extends Extension {
         // Shell 46 returns the stage itself when no Shell widget owns focus.
         // Newer versions return null. An actual Shell widget must still block.
         const focus = global.stage.get_key_focus();
-        const allowed = !!window && !Main.sessionMode.isLocked &&
+        // On IBus startup Shell rebuilds the source list and reactivates
+        // its saved MRU, even after a successful XKB switch. A later
+        // reconnect still invalidates pending edits via sources-changed.
+        const settled = manager._ibusReady !== false ||
+            GLib.get_monotonic_time() >= this._startupUntil;
+        const allowed = settled && !!window && !Main.sessionMode.isLocked &&
             !Main.sessionMode.isGreeter && !Main.overview.visible &&
             !Main.modalCount && (!focus || focus === global.stage) &&
             !keyboard?.isLocked?.() && !sensitive;
@@ -452,6 +705,7 @@ export default class Kbd53 extends Extension {
             source => source.type === 'xkb' && source.id === id);
         if (!target)
             return false;
+        this._restore = null;
         if (id !== current)
             target.activate(true);
         return true;

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use kbd53_config::Hotkey;
 use kbd53_core::layout::LayoutId;
+use kbd53_i18n::Language;
 use thiserror::Error;
 
 const MAX_REQUEST: usize = 256;
@@ -31,6 +32,8 @@ pub enum IpcError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IpcKind {
     Status,
+    ActiveApp,
+    Editing(bool),
     Pause,
     Resume,
     Reload,
@@ -40,13 +43,24 @@ pub(crate) enum IpcKind {
     Quit,
     Convert,
     Word,
+    Case,
     Undo,
+    Offer(OfferAction, u64),
     Auto(bool),
     Cycle(bool),
     Hotkey(Hotkey),
+    CaseKey(Hotkey),
+    Language(Language),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OfferAction {
+    Review,
+    Accept,
+    Dismiss,
+}
+
+// A response to an explicit review can contain the proposed spelling.
 pub(crate) enum IpcResponse {
     Ok(String),
     Err(String),
@@ -306,6 +320,9 @@ fn parse(s: &str) -> Result<IpcKind, IpcError> {
     }
     match (command, arg) {
         ("STATUS", None) => Ok(IpcKind::Status),
+        ("ACTIVEAPP", None) => Ok(IpcKind::ActiveApp),
+        ("EDITING", Some("ON")) => Ok(IpcKind::Editing(true)),
+        ("EDITING", Some("OFF")) => Ok(IpcKind::Editing(false)),
         ("PAUSE", None) => Ok(IpcKind::Pause),
         ("RESUME", None) => Ok(IpcKind::Resume),
         ("RELOAD", None) => Ok(IpcKind::Reload),
@@ -318,19 +335,44 @@ fn parse(s: &str) -> Result<IpcKind, IpcError> {
         ("QUIT", None) => Ok(IpcKind::Quit),
         ("CONVERT", None) => Ok(IpcKind::Convert),
         ("WORD", None) => Ok(IpcKind::Word),
+        ("CASE", None) => Ok(IpcKind::Case),
         ("UNDO", None) => Ok(IpcKind::Undo),
-        ("HOTKEY", Some("PAUSE")) => Ok(IpcKind::Hotkey(Hotkey::Pause)),
-        #[cfg(target_os = "macos")]
-        ("HOTKEY", Some("F15")) => Ok(IpcKind::Hotkey(Hotkey::Pause)),
-        ("HOTKEY", Some("F12")) => Ok(IpcKind::Hotkey(Hotkey::F12)),
-        ("HOTKEY", Some("DOUBLESHIFT" | "DOUBLE-SHIFT")) => {
-            Ok(IpcKind::Hotkey(Hotkey::DoubleShift))
+        ("REVIEW" | "ACCEPT" | "DISMISS", Some(value)) => {
+            let id = value
+                .parse::<u64>()
+                .ok()
+                .filter(|id| *id != 0)
+                .ok_or_else(|| IpcError::Malformed("invalid offer ID".into()))?;
+            let action = match command {
+                "REVIEW" => OfferAction::Review,
+                "ACCEPT" => OfferAction::Accept,
+                _ => OfferAction::Dismiss,
+            };
+            Ok(IpcKind::Offer(action, id))
         }
-        ("HOTKEY", Some("OFF")) => Ok(IpcKind::Hotkey(Hotkey::Off)),
+        ("HOTKEY" | "CASEKEY", Some(arg)) => {
+            let key = match arg {
+                "PAUSE" => Hotkey::Pause,
+                #[cfg(target_os = "macos")]
+                "F15" => Hotkey::Pause,
+                "F12" => Hotkey::F12,
+                "DOUBLESHIFT" | "DOUBLE-SHIFT" if command == "HOTKEY" => Hotkey::DoubleShift,
+                "OFF" => Hotkey::Off,
+                _ => return Err(IpcError::Malformed("invalid shortcut".into())),
+            };
+            Ok(if command == "CASEKEY" {
+                IpcKind::CaseKey(key)
+            } else {
+                IpcKind::Hotkey(key)
+            })
+        }
         ("AUTO", Some("ON")) => Ok(IpcKind::Auto(true)),
         ("AUTO", Some("OFF")) => Ok(IpcKind::Auto(false)),
         ("CYCLE", Some("ON")) => Ok(IpcKind::Cycle(true)),
         ("CYCLE", Some("OFF")) => Ok(IpcKind::Cycle(false)),
+        ("LANGUAGE", Some(code)) => Language::from_code(&code.to_ascii_lowercase())
+            .map(IpcKind::Language)
+            .ok_or_else(|| IpcError::Malformed("LANGUAGE requires auto, en or ru".into())),
         _ => Err(IpcError::Malformed(
             "unknown command or invalid arguments".into(),
         )),
@@ -363,13 +405,47 @@ mod tests {
     #[test]
     fn parse_simple_commands() {
         assert_eq!(parse("status").unwrap(), IpcKind::Status);
+        assert_eq!(parse("editing on").unwrap(), IpcKind::Editing(true));
+        assert_eq!(parse("editing off").unwrap(), IpcKind::Editing(false));
+        assert!(parse("editing").is_err());
         assert_eq!(parse("PAUSE").unwrap(), IpcKind::Pause);
         assert_eq!(parse("Resume").unwrap(), IpcKind::Resume);
         assert_eq!(parse("word").unwrap(), IpcKind::Word);
+        assert_eq!(parse("case").unwrap(), IpcKind::Case);
+        assert_eq!(parse("casekey F12").unwrap(), IpcKind::CaseKey(Hotkey::F12));
+        assert!(parse("casekey DoubleShift").is_err());
+        assert_eq!(
+            parse("review 5").unwrap(),
+            IpcKind::Offer(OfferAction::Review, 5)
+        );
+        assert_eq!(
+            parse("accept 7").unwrap(),
+            IpcKind::Offer(OfferAction::Accept, 7)
+        );
+        assert_eq!(
+            parse("DISMISS 48").unwrap(),
+            IpcKind::Offer(OfferAction::Dismiss, 48)
+        );
+        for invalid in ["review", "review 0", "accept a", "dismiss 42 text"] {
+            assert!(parse(invalid).is_err());
+        }
         assert_eq!(parse("Auto ON").unwrap(), IpcKind::Auto(true));
         assert_eq!(parse("auto off").unwrap(), IpcKind::Auto(false));
         assert_eq!(parse("cycle on").unwrap(), IpcKind::Cycle(true));
         assert_eq!(parse("CYCLE OFF").unwrap(), IpcKind::Cycle(false));
+        assert_eq!(
+            parse("language en").unwrap(),
+            IpcKind::Language(Language::English)
+        );
+        assert_eq!(
+            parse("LANGUAGE RU").unwrap(),
+            IpcKind::Language(Language::Russian)
+        );
+        assert_eq!(
+            parse("LANGUAGE auto").unwrap(),
+            IpcKind::Language(Language::System)
+        );
+        assert!(parse("LANGUAGE xx").is_err());
         assert_eq!(parse("switch 2").unwrap(), IpcKind::Switch(LayoutId(2)));
         assert_eq!(
             parse("hotkey pause").unwrap(),

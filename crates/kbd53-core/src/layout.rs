@@ -87,27 +87,26 @@ impl LayoutMap {
 
 /// What a physical key means for word segmentation.
 ///
-/// The decision is taken across *every* installed layout, because the
-/// buffer must not depend on which layout happens to be active: in the
-/// scenario kbd53 exists for, the active layout is the wrong one.
+/// A key can be part of a word in the source or any eligible destination.
+/// An unrelated installed keyboard should not change word boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyRole {
-    /// At least one installed layout turns this key into a letter or a
+    /// At least one candidate layout turns this key into a letter or a
     /// digit, so it can be part of a word — it must never end one.
     /// `KEY_DOT` is `.` under `us` but the letter `ю` under `ru+mac`;
     /// treating it as a boundary shreds every Russian word containing
     /// `ю` that was typed while `us` was active.
     Text,
-    /// Every installed layout that maps this key produces whitespace or
+    /// Every candidate layout that maps this key produces whitespace or
     /// punctuation. Ending a word here means the same thing in all
     /// layouts, so it is safe.
     Separator,
-    /// No installed layout maps this key: Enter, Tab, Backspace,
-    /// arrows, function keys.
+    /// No candidate layout maps this key (Enter, Tab, Backspace,
+    /// arrows, function keys).
     NonText,
 }
 
-/// `raw_code + shift → KeyRole`, resolved over all installed layouts.
+/// `raw_code + shift → KeyRole`, resolved over all candidate layouts.
 ///
 /// `Text` wins over `Separator`: one layout treating the key as a letter
 /// is enough to make cutting the word there unsafe.
@@ -119,9 +118,9 @@ pub struct KeyRoles {
 }
 
 impl KeyRoles {
-    /// Classify every key of every installed layout.
+    /// Classify every key of the source and eligible targets.
     #[must_use]
-    pub fn from_layouts(layouts: &[Layout]) -> Self {
+    pub fn from_layouts<'a>(layouts: impl IntoIterator<Item = &'a Layout>) -> Self {
         let mut roles: HashMap<(u32, bool), KeyRole> = HashMap::new();
         for layout in layouts {
             for code in layout.map.codes() {

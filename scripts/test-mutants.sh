@@ -12,7 +12,7 @@ export CARGO_HOME="$cargo_home"
 export RUSTUP_HOME="$rustup_home"
 
 if ! cargo mutants --version >/dev/null 2>&1; then
-    echo "Установите cargo-mutants в каталог проекта командой make install-mutants" >&2
+    echo "Run make install-mutants to install cargo-mutants in the project directory" >&2
     exit 1
 fi
 

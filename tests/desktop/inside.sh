@@ -10,6 +10,8 @@ if [[ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
     exec dbus-run-session -- /bin/bash /test/inside.sh
 fi
 export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/tmp/kbd53-test/local-system
+# Exercise the original Russian setup path before switching languages in the UI.
+export LANGUAGE=ru
 dbus-daemon --session --fork --address="$DBUS_SYSTEM_BUS_ADDRESS" --nopidfile
 python3 /test/session.py >/results/logind.log 2>&1 &
 gdbus wait --system -t 3 org.freedesktop.login1
@@ -28,10 +30,25 @@ if [[ "$XDG_SESSION_TYPE" == x11 ]]; then
     done
     setxkbmap -layout us,ru -option '' -option grp:caps_toggle
 else
-    gsettings set org.gnome.desktop.input-sources sources "[('xkb','us'),('xkb','ru+mac')]"
-    gsettings set org.gnome.desktop.input-sources mru-sources "[('xkb','us'),('xkb','ru+mac')]"
+    if [[ -n ${KBD_TEST_LAYOUTS:-} ]]; then
+        IFS=',' read -r -a layout_list <<< "$KBD_TEST_LAYOUTS"
+        sources=""
+        for item in "${layout_list[@]}"; do
+            [[ -n $sources ]] && sources+=","
+            sources+="('xkb','$item')"
+        done
+        sources="[$sources]"
+    else
+        sources="[('xkb','us'),('xkb','ru+mac')]"
+    fi
+    gsettings set org.gnome.desktop.input-sources sources "$sources"
+    gsettings set org.gnome.desktop.input-sources mru-sources "$sources"
     gsettings set org.gnome.desktop.input-sources xkb-options "['grp:caps_toggle']"
-    gsettings set org.gnome.desktop.input-sources per-window true
+    if [[ ${KBD_TEST_MEMORY:-} == 1 ]]; then
+        gsettings set org.gnome.desktop.input-sources per-window false
+    else
+        gsettings set org.gnome.desktop.input-sources per-window true
+    fi
     gsettings set org.gnome.desktop.interface enable-hot-corners false
     gsettings set org.gnome.desktop.notifications show-banners false
     gsettings set org.gnome.shell welcome-dialog-last-shown-version "'100.1'"
@@ -67,14 +84,6 @@ else
     # On Shell 46 the D-Bus service that lists extensions also opens GTK.
     dbus-update-activation-environment WAYLAND_DISPLAY
     gnome-extensions list --enabled
-    if [[ ${KBD_TEST_IBUS_ONLY:-} == 1 ]]; then
-        # Shell restarts IBus with XIM when its private Xwayland starts.
-        # Wait for the engine on that bus before launching the daemon.
-        for _ in {1..70}; do
-            ibus engine >/dev/null 2>&1 && break
-            sleep 0.06
-        done
-    fi
 fi
 trap 'kill "$pid" 2>/dev/null || true' EXIT
 python3 -u "/test/$XDG_SESSION_TYPE.py" > /results/result.log 2>&1

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 #[cfg(target_os = "linux")]
 use kbd53_app::{ipc, pipeline::run_daemon, singleton, Dependencies};
+use kbd53_i18n::tr;
 #[cfg(target_os = "linux")]
 use kbd53_linux::{layout, EvdevReader, UinputInjector};
 #[cfg(target_os = "linux")]
@@ -14,19 +15,24 @@ use kbd53_platform::PlatformError;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(version, about = "Исправление слов, набранных в другой раскладке")]
+#[command(version, about = tr("Исправление слов, набранных в другой раскладке", "Correct words typed in the wrong keyboard layout"))]
 struct Args {
-    /// Файл настроек (по умолчанию ~/.config/kbd53/config.toml).
-    #[arg(long)]
+    #[arg(long, help = tr("Файл настроек (по умолчанию ~/.config/kbd53/config.toml).", "Configuration file (default ~/.config/kbd53/config.toml)."))]
     config: Option<PathBuf>,
-    /// При входе в сеанс дождаться готовности рабочего стола.
-    #[arg(long)]
+    #[arg(long, help = tr("При входе в сеанс дождаться готовности рабочего стола.", "Wait for the desktop at login."))]
     autostart: bool,
 }
 
 fn main() -> ExitCode {
+    kbd53_config::init_language();
     if let Err(error) = start(Args::parse()) {
-        eprintln!("kbd53d: {error}\nДиагностика — kbd53 doctor");
+        eprintln!(
+            "kbd53d: {error}\n{}",
+            tr(
+                "Диагностика — kbd53 doctor",
+                "Run kbd53 doctor for diagnostics."
+            )
+        );
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -36,6 +42,7 @@ fn main() -> ExitCode {
 fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let _instance = singleton::acquire(&singleton::default_lock_path())?;
     let cfg = kbd53_config::load(args.config.as_deref())?;
+    cfg.general.language.apply();
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(

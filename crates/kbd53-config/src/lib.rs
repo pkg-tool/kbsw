@@ -10,16 +10,24 @@
 
 #![forbid(unsafe_code)]
 
+mod save;
 pub mod schema;
 
+use std::ffi::OsString;
+use std::io::ErrorKind;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use tracing::{debug, info};
 
+pub use save::{
+    set_apps, set_auto, set_case_hotkey, set_cycle_word, set_hotkey, set_language, set_layouts,
+    set_rules,
+};
 pub use schema::{
-    AppsConfig, Config, DetectionConfig, GeneralConfig, Hotkey, IpcConfig, LayoutsConfig,
-    RulesConfig,
+    AppMode, AppsConfig, Config, DetectionConfig, GeneralConfig, Hotkey, IpcConfig, LayoutsConfig,
+    Rule, RulesConfig,
 };
 
 #[derive(Debug, Error)]
@@ -31,12 +39,10 @@ pub enum ConfigError {
         source: std::io::Error,
     },
 
-    #[error("failed to parse config at {path}: {source}")]
-    Parse {
-        path: PathBuf,
-        #[source]
-        source: toml::de::Error,
-    },
+    // Both TOML parsers keep the input in their error, including private
+    // patterns. Retain only the location, even in Debug and Error::source.
+    #[error("failed to parse config at {path}{location}")]
+    Parse { path: PathBuf, location: String },
 
     #[error("config validation failed: {0}")]
     Validation(String),
@@ -52,9 +58,39 @@ fn default_path() -> Option<PathBuf> {
     Some(dir.join("kbd53/config.toml"))
 }
 
+// clap emits help before it returns any parsed flags. Look up only the
+// profile path at this stage, leaving validation to clap and load().
+fn command_path(args: impl IntoIterator<Item = OsString>) -> Option<PathBuf> {
+    let mut args = args.into_iter();
+    while let Some(value) = args.next() {
+        if value == "--" {
+            break;
+        }
+        if value == "--config" {
+            return args.next().map(PathBuf::from);
+        }
+        if let Some(path) = value.as_bytes().strip_prefix(b"--config=") {
+            return Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+        }
+    }
+    None
+}
+
+/// Pick a language for help and the initial frame. Don't open special
+/// files or block recovery commands on an invalid profile.
+pub fn init_language() {
+    command_path(std::env::args_os().skip(1))
+        .or_else(default_path)
+        .filter(|path| path.is_file())
+        .and_then(|path| load(Some(&path)).ok())
+        .map(|config| config.general.language)
+        .unwrap_or_default()
+        .apply();
+}
+
 /// Load config either from an explicit path or from the default
-/// location. If the file does not exist we fall back to
-/// `Config::default()` (logged at info level).
+/// location. Only an absent default file uses `Config::default()`.
+/// A broken link or unreadable profile may contain application exclusions.
 pub fn load(explicit: Option<&Path>) -> Result<Config, ConfigError> {
     let path = match explicit {
         Some(p) => p.to_path_buf(),
@@ -67,89 +103,101 @@ pub fn load(explicit: Option<&Path>) -> Result<Config, ConfigError> {
         },
     };
 
-    if explicit.is_none() && !path.exists() {
-        debug!(path = %path.display(), "config file does not exist, using defaults");
-        return Ok(Config::default());
-    }
-
-    let bytes = std::fs::read_to_string(&path).map_err(|e| ConfigError::Io {
-        path: path.clone(),
-        source: e,
-    })?;
-    let cfg: Config = toml::from_str(&bytes).map_err(|e| ConfigError::Parse {
-        path: path.clone(),
-        source: e,
-    })?;
-    cfg.validate().map_err(ConfigError::Validation)?;
+    let bytes = match std::fs::read_to_string(&path) {
+        Ok(bytes) => bytes,
+        Err(source)
+            if explicit.is_none()
+                && source.kind() == ErrorKind::NotFound
+                && std::fs::symlink_metadata(&path)
+                    .is_err_and(|e| e.kind() == ErrorKind::NotFound) =>
+        {
+            debug!(path = %path.display(), "config file does not exist, using defaults");
+            return Ok(Config::default());
+        }
+        Err(source) => return Err(ConfigError::Io { path, source }),
+    };
+    let cfg = parse(&path, &bytes)?;
     info!(path = %path.display(), "loaded config");
     Ok(cfg)
 }
 
-/// Save an explicit UI preference without losing comments or unrelated keys.
-pub fn set_auto(explicit: Option<&Path>, enabled: bool) -> Result<(), String> {
-    set_general(explicit, "auto", toml_edit::value(enabled))
+fn parse(path: &Path, text: &str) -> Result<Config, ConfigError> {
+    let cfg: Config = toml::from_str(text).map_err(|err| parse_error(path, text, err.span()))?;
+    cfg.validate().map_err(ConfigError::Validation)?;
+    Ok(cfg)
 }
 
-pub fn set_cycle_word(explicit: Option<&Path>, enabled: bool) -> Result<(), String> {
-    // Omit the default so a user can switch back to a pre-9.1 daemon.
-    let value = if enabled {
-        toml_edit::value(true)
-    } else {
-        toml_edit::Item::None
-    };
-    set_general(explicit, "cycle_word", value)
-}
-
-pub fn set_hotkey(explicit: Option<&Path>, hotkey: Hotkey) -> Result<(), String> {
-    set_general(explicit, "hotkey", toml_edit::value(hotkey.name()))
-}
-
-fn set_general(explicit: Option<&Path>, key: &str, value: toml_edit::Item) -> Result<(), String> {
-    let path = explicit
-        .map(PathBuf::from)
-        .or_else(default_path)
-        .ok_or("Не удалось определить путь к настройкам")?;
-    let path = if path.is_symlink() {
-        path.canonicalize().map_err(|e| e.to_string())?
-    } else {
-        path
-    };
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let source = match std::fs::read_to_string(&path) {
-        Ok(source) => source,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.to_string()),
-    };
-    let mut doc = source
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| e.to_string())?;
-    if !doc.contains_key("general") {
-        doc["general"] = toml_edit::Item::Table(toml_edit::Table::new());
+fn parse_error(path: &Path, text: &str, span: Option<std::ops::Range<usize>>) -> ConfigError {
+    let mut location = String::new();
+    if let Some(before) = span.and_then(|s| text.get(..s.start)) {
+        let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+        let start = before.rsplit('\n').next().unwrap_or_default();
+        let column = start.chars().count() + 1;
+        location = format!(" at line {line}, column {column}");
+        // Even a key may carry user text. Only report known setting names.
+        let key = start
+            .rsplit_once('=')
+            .and_then(|(lhs, _)| lhs.rsplit(['.', '{', ',']).next().map(str::trim));
+        if let Some(field) = key.filter(|k| {
+            matches!(
+                *k,
+                "pattern"
+                    | "target"
+                    | "enabled"
+                    | "prefix"
+                    | "entries"
+                    | "suggest_exceptions"
+                    | "dictionaries"
+                    | "pairs"
+                    | "manual"
+                    | "auto"
+                    | "hotkey"
+                    | "case_hotkey"
+                    | "language"
+                    | "paused"
+                    | "log_level"
+                    | "cycle_word"
+                    | "min_word_len"
+                    | "max_word_len"
+                    | "idle_reset_ms"
+                    | "allow_retype"
+                    | "return_layout_after_retype"
+                    | "switch_settle_ms"
+                    | "blocklist"
+                    | "manual_only"
+                    | "remember_layout"
+                    | "socket"
+            )
+        }) {
+            location.push_str(&format!(" ({field})"));
+        }
     }
-    let general = doc["general"]
-        .as_table_like_mut()
-        .ok_or("general должен быть таблицей")?;
-    if value.is_none() {
-        general.remove(key);
-    } else {
-        general.insert(key, value);
+    ConfigError::Parse {
+        path: path.to_owned(),
+        location,
     }
-    let content = doc.to_string();
-    let cfg: Config = toml::from_str(&content).map_err(|e| e.to_string())?;
-    cfg.validate()?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
-    std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|e| e.to_string())?;
-    file.persist(&path).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_uses_the_cli_profile_before_rendering_help() {
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"work \xff.toml"));
+        let mut joined = OsString::from("--config=");
+        joined.push(&path);
+        assert_eq!(
+            command_path([joined, "--help".into()]).as_ref(),
+            Some(&path)
+        );
+        assert_eq!(
+            command_path(["--config".into(), path.clone().into()]),
+            Some(path)
+        );
+        assert_eq!(command_path(["--".into(), "--config=skip".into()]), None);
+        assert_eq!(command_path(["--config".into()]), None);
+    }
 
     #[test]
     fn defaults_validate() {

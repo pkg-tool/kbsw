@@ -1,3 +1,6 @@
+mod layouts;
+mod letter_case;
+
 use super::*;
 use kbd53_platform::window::{Selection, MAX_SELECTION_CHARS};
 
@@ -166,7 +169,7 @@ fn a_multi_cursor_command_disarms_the_single_range() {
 }
 
 #[test]
-fn input_during_a_long_replacement_stops_the_next_batch_and_leaves_no_undo() {
+fn typing_or_losing_focus_stops_the_next_batch_and_leaves_no_undo() {
     struct Interrupted(Arc<AtomicU64>);
     impl InputInjector for Interrupted {
         fn replace(
@@ -182,14 +185,30 @@ fn input_during_a_long_replacement_stops_the_next_batch_and_leaves_no_undo() {
         }
     }
 
-    let mut h = typing();
-    h.state.injector = Box::new(Interrupted(h.state.latest.clone()));
-    h.state.window = Box::new(Selected::new(&"ghbdtn ".repeat(10)));
-    highlight(&mut h);
-    assert!(apply_word(&mut h.state, 1).is_err());
-    assert_eq!(h.state.latest.load(Ordering::Acquire), 1);
-    assert!(!h.state.has_history());
-    assert_eq!(h.state.statistics.corrections, 0);
+    for focus_changed in [false, true] {
+        let mut h = typing();
+        let count = if focus_changed {
+            &h.state.focus_events
+        } else {
+            &h.state.latest
+        };
+        count.store(7, Ordering::Release);
+        h.state.processed = h.state.latest.load(Ordering::Acquire);
+        h.state.injector = Box::new(Interrupted(count.clone()));
+        h.state.window = Box::new(Selected::new(&"ghbdtn ".repeat(10)));
+        highlight(&mut h);
+        assert!(apply_word(&mut h.state, 1).is_err());
+        assert_eq!(
+            h.state.latest.load(Ordering::Acquire),
+            if focus_changed { 0 } else { 8 }
+        );
+        assert_eq!(
+            h.state.focus_events.load(Ordering::Acquire),
+            if focus_changed { 8 } else { 0 }
+        );
+        assert!(!h.state.has_history());
+        assert_eq!(h.state.statistics.corrections, 0);
+    }
 }
 
 #[test]

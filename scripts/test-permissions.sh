@@ -55,8 +55,10 @@ echo "PASS pending group change is not requested twice"
 
 : > requests
 echo custom > "$rule"
-if configure 2>error; then exit 1; fi
+if LANGUAGE=ru configure 2>error; then exit 1; fi
 grep -q 'другое правило' error
+if LANGUAGE=en configure 2>error; then exit 1; fi
+grep -q 'A different rule already exists' error
 test "$(cat "$rule")" = custom
 test ! -s requests
 echo "PASS configure leaves a different udev rule intact"

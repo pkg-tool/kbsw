@@ -13,6 +13,7 @@ all = "warn"
 style = "warn"
 
 [dependencies]
+kbd53-i18n.workspace = true
 serde = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }

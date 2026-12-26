@@ -14,7 +14,7 @@ if [[ -z "$package" ]]; then
     fi
 fi
 case "$session" in
-    wayland|wayland-ibus|wayland-x11)
+    wayland|wayland-ibus|wayland-x11|wayland-three|wayland-four|wayland-settings|wayland-memory)
         browser=${KBD_TEST_BROWSER:-/usr/lib/chromium}
         if [[ ! -x "$browser/chrome" && ! -x "$browser/chromium" ]]; then
             echo "Set KBD_TEST_BROWSER to the directory containing chrome or chromium" >&2
@@ -27,6 +27,18 @@ case "$session" in
         elif [[ "$session" == wayland-x11 ]]; then
             desktop+=(--setenv KBD_TEST_XWAYLAND 1)
             session=wayland
+        elif [[ "$session" == wayland-memory ]]; then
+            desktop+=(--setenv KBD_TEST_MEMORY 1)
+            session=wayland
+        elif [[ "$session" == wayland-settings ]]; then
+            desktop+=(--setenv KBD_TEST_LAYOUTS us,de,ru+mac --setenv KBD_TEST_SETTINGS 1)
+            session=wayland
+        elif [[ "$session" == wayland-three ]]; then
+            desktop+=(--setenv KBD_TEST_LAYOUTS us,de,ru+mac)
+            session=wayland
+        elif [[ "$session" == wayland-four ]]; then
+            desktop+=(--setenv KBD_TEST_LAYOUTS us,de,ru,ru+mac)
+            session=wayland
         fi
         ;;
     x11)
@@ -37,7 +49,7 @@ case "$session" in
         fi
         desktop=(--ro-bind "$xvfb" /opt/Xvfb --setenv GDK_BACKEND x11)
         ;;
-    *) echo "Usage: $0 [wayland|wayland-ibus|wayland-x11|x11]" >&2; exit 2;;
+    *) echo "Usage: $0 [wayland|wayland-ibus|wayland-x11|wayland-three|wayland-four|wayland-settings|wayland-memory|x11]" >&2; exit 2;;
 esac
 
 mkdir -p "$repo/target/verification"

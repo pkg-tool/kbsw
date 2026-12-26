@@ -3,7 +3,36 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#include <string.h>
 #include <unistd.h>
+
+size_t kbd53_preferred_languages(char *buffer, size_t capacity) {
+    if (!buffer || !capacity) return 0;
+    @autoreleasepool {
+        size_t used = 0;
+        for (NSString *language in NSLocale.preferredLanguages) {
+            if (![language isKindOfClass:NSString.class]) continue;
+            const char *raw = language.UTF8String;
+            if (!raw || !*raw) continue;
+            size_t len = strlen(raw);
+            if (len > 64 || len != [language lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+                continue;
+            bool safe = true;
+            for (size_t i = 0; safe && i < len; ++i) {
+                unsigned char ch = (unsigned char)raw[i];
+                if (ch <= 0x20 || ch >= 0x7f || ch == ':') safe = false;
+            }
+            if (!safe) continue;
+            size_t needed = (used ? 1 : 0) + len;
+            if (needed >= capacity - used) break;
+            if (used) buffer[used++] = ':';
+            memcpy(buffer + used, raw, len);
+            used += len;
+        }
+        buffer[used] = '\0';
+        return used;
+    }
+}
 
 static void onMain(dispatch_block_t operation) {
     dispatch_block_t scoped = ^{ @autoreleasepool { operation(); } };
@@ -13,45 +42,85 @@ static void onMain(dispatch_block_t operation) {
         dispatch_sync(dispatch_get_main_queue(), scoped);
 }
 
+// Shutdown can coincide with AppKit leaving its run loop. Releasing a
+// retained object on the main queue must never stall the service thread.
+static void releaseOnMain(dispatch_block_t operation) {
+    if (NSThread.isMainThread)
+        onMain(operation);
+    else
+        dispatch_async(dispatch_get_main_queue(), ^{ @autoreleasepool { operation(); } });
+}
+
 @interface Kbd53Desktop : NSObject
-@property(copy) NSArray *sources;
 @property(copy) NSArray<NSString *> *identifiers;
+@property(copy) NSDictionary<NSString *, NSData *> *maps;
+@property(copy) NSDictionary<NSString *, NSString *> *languages;
+@property UInt32 keyboard;
 @property NSInteger observedSource;
 @property(strong) id window;
 @property(strong) id field;
 @property pid_t pid;
 @property uint64_t generation;
+@property uint64_t inspectedGeneration;
+@property(weak) id activation;
 @end
 @implementation Kbd53Desktop
 @end
 
-// Keep the enabled layout order returned by TIS. Input methods may have
-// a backing layout but the keys they compose do not correspond to its text.
+static NSData *layoutData(id item) {
+    return (__bridge NSData *)TISGetInputSourceProperty(
+        (__bridge TISInputSourceRef)item, kTISPropertyUnicodeKeyLayoutData);
+}
+
+// Only the initial query supplies an order. Input methods may have a backing
+// layout but the keys they compose do not correspond to its text.
+static NSDictionary<NSString *, id> *enabledSources(NSMutableArray<NSString *> *order) {
+    NSDictionary *filter = @{
+        (__bridge id)kTISPropertyInputSourceType: (__bridge id)kTISTypeKeyboardLayout,
+        (__bridge id)kTISPropertyInputSourceIsSelectCapable: @YES,
+    };
+    NSArray *enabled = CFBridgingRelease(TISCreateInputSourceList(
+        (__bridge CFDictionaryRef)filter, false));
+    if (!enabled) return nil;
+    NSMutableDictionary *sources = [NSMutableDictionary dictionary];
+    for (id item in enabled) {
+        NSString *identifier = (__bridge NSString *)TISGetInputSourceProperty(
+            (__bridge TISInputSourceRef)item, kTISPropertyInputSourceID);
+        if (!identifier.length || sources[identifier] || !layoutData(item))
+            continue;
+        [order addObject:identifier];
+        sources[identifier] = item;
+    }
+    return sources;
+}
+
+static Kbd53Desktop *makeDesktop(NSArray<NSString *> *identifiers,
+                                NSDictionary<NSString *, id> *sources, UInt32 keyboard) {
+    NSMutableDictionary *maps = [NSMutableDictionary dictionary];
+    NSMutableDictionary *languages = [NSMutableDictionary dictionary];
+    for (NSString *identifier in identifiers) {
+        id item = sources[identifier];
+        NSArray *names = (__bridge NSArray *)TISGetInputSourceProperty(
+            (__bridge TISInputSourceRef)item, kTISPropertyInputSourceLanguages);
+        languages[identifier] = names.firstObject;
+        maps[identifier] = [layoutData(item) copy];
+    }
+    Kbd53Desktop *desktop = [Kbd53Desktop new];
+    desktop.identifiers = identifiers;
+    desktop.maps = maps;
+    desktop.languages = languages;
+    desktop.keyboard = keyboard;
+    desktop.observedSource = -1;
+    return desktop;
+}
+
 void *kbd53_desktop_open(size_t *count) {
     __block void *result = NULL;
     onMain(^{
-        NSDictionary *filter = @{
-            (__bridge id)kTISPropertyInputSourceType: (__bridge id)kTISTypeKeyboardLayout,
-            (__bridge id)kTISPropertyInputSourceIsSelectCapable: @YES,
-        };
-        NSArray *enabled = CFBridgingRelease(TISCreateInputSourceList(
-            (__bridge CFDictionaryRef)filter, false));
-        NSMutableArray *sources = [NSMutableArray array];
         NSMutableArray *identifiers = [NSMutableArray array];
-        for (id item in enabled) {
-            TISInputSourceRef source = (__bridge TISInputSourceRef)item;
-            NSString *identifier = (__bridge NSString *)TISGetInputSourceProperty(
-                source, kTISPropertyInputSourceID);
-            if (!identifier.length || [identifiers containsObject:identifier] ||
-                !TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData))
-                continue;
-            [sources addObject:item];
-            [identifiers addObject:identifier];
-        }
-        Kbd53Desktop *desktop = [Kbd53Desktop new];
-        desktop.sources = sources;
-        desktop.identifiers = identifiers;
-        desktop.observedSource = -1;
+        NSDictionary *sources = enabledSources(identifiers);
+        if (!sources) return;
+        Kbd53Desktop *desktop = makeDesktop(identifiers, sources, LMGetKbdType());
         *count = sources.count;
         result = (__bridge_retained void *)desktop;
     });
@@ -59,7 +128,185 @@ void *kbd53_desktop_open(size_t *count) {
 }
 
 void kbd53_desktop_close(void *handle) {
-    onMain(^{ (void)CFBridgingRelease(handle); });
+    releaseOnMain(^{ (void)CFBridgingRelease(handle); });
+}
+
+// The run loop delivers workspace and AX events on the main queue. A serial
+// queue handles potentially slow IPC with the foreground app. The gate only
+// protects the Rust callback, which can be detached from a service thread.
+@interface Kbd53Activation : NSObject
+@property(strong) id token;
+@property(strong) NSLock *gate;
+@property(strong) dispatch_queue_t registrations;
+@property(weak) Kbd53Desktop *desktop;
+@property BOOL stopped;
+@property const void *context;
+@property void (*notify)(const void *);
+@property pid_t desiredPid;
+@property(atomic) uint64_t epoch;
+@property AXObserverRef observer;
+- (void)requestPid:(pid_t)pid force:(BOOL)force;
+- (BOOL)invalidate;
+@end
+
+static pid_t frontExternalPid(void) {
+    if (!AXIsProcessTrusted()) return 0;
+    pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    return pid > 0 && pid != getpid() ? pid : 0;
+}
+
+static void focusNotification(AXObserverRef observer, AXUIElementRef element,
+                              CFStringRef notification, void *refcon) {
+    (void)element;
+    (void)notification;
+    Kbd53Activation *watch = (__bridge Kbd53Activation *)refcon;
+    Kbd53Desktop *desktop = watch.desktop;
+    // Ignore duplicates while the worker is already fetching the new field.
+    if (desktop && watch.observer == observer && desktop.generation == desktop.inspectedGeneration &&
+        watch.desiredPid == frontExternalPid())
+        [watch invalidate];
+}
+
+static AXObserverRef observeApp(pid_t pid, void *context) {
+    AXObserverRef observer = NULL;
+    if (!AXIsProcessTrusted() || AXObserverCreate(pid, focusNotification, &observer) != kAXErrorSuccess)
+        return NULL;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (app) {
+        AXUIElementSetMessagingTimeout(app, 0.12f);
+        AXError window = AXObserverAddNotification(observer, app, kAXFocusedWindowChangedNotification, context);
+        AXError field = AXObserverAddNotification(observer, app, kAXFocusedUIElementChangedNotification, context);
+        CFRelease(app);
+        // Some apps only implement one notification. Focus checks before
+        // editing remain mandatory regardless of notification support.
+        if (window == kAXErrorSuccess || field == kAXErrorSuccess)
+            return observer;
+    }
+    CFRelease(observer);
+    return NULL;
+}
+
+@implementation Kbd53Activation
+- (BOOL)invalidate {
+    Kbd53Desktop *desktop = self.desktop;
+    if (!desktop || ![self.gate tryLock]) return NO;
+    BOOL connected = self.context != NULL;
+    if (connected) {
+        desktop.window = nil;
+        desktop.field = nil;
+        desktop.pid = 0;
+        desktop.observedSource = -1;
+        desktop.generation++;
+        self.notify(self.context);
+    }
+    [self.gate unlock];
+    return connected;
+}
+
+- (void)retire:(AXObserverRef)observer {
+    // The refcon is borrowed. Keep the subscription alive until the last
+    // observer reference is released, even after shutdown on the main queue.
+    dispatch_async(self.registrations, ^{
+        __attribute__((objc_precise_lifetime)) Kbd53Activation *owner = self;
+        CFRelease(observer);
+        (void)owner;
+    });
+}
+
+- (void)requestPid:(pid_t)pid force:(BOOL)force {
+    if (self.stopped && pid != 0) return;
+    if (!force && self.desiredPid == pid) return;
+    self.desiredPid = pid;
+    // A previous registration can finish after a rapid A → B → A switch.
+    uint64_t epoch = ++self.epoch;
+    AXObserverRef old = self.observer;
+    if (old) {
+        self.observer = NULL;
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), kCFRunLoopCommonModes);
+        [self retire:old];
+    }
+    if (pid <= 0) return;
+    dispatch_async(self.registrations, ^{
+        if (self.epoch != epoch) return;
+        AXObserverRef created = observeApp(pid, (__bridge void *)self);
+        if (!created) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.epoch != epoch || frontExternalPid() != pid) {
+                [self retire:created];
+                return;
+            }
+            self.observer = created;
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), kCFRunLoopCommonModes);
+        });
+    });
+}
+@end
+
+void *kbd53_desktop_watch(void *handle, const void *context, void (*notify)(const void *)) {
+    __block void *result = NULL;
+    onMain(^{
+        Kbd53Desktop *desktop = (__bridge Kbd53Desktop *)handle;
+        Kbd53Activation *watch = [Kbd53Activation new];
+        watch.gate = [NSLock new];
+        watch.registrations = dispatch_queue_create("kbd53.focus", DISPATCH_QUEUE_SERIAL);
+        watch.desktop = desktop;
+        watch.context = context;
+        watch.notify = notify;
+        __weak Kbd53Activation *weakWatch = watch;
+        watch.token = [NSWorkspace.sharedWorkspace.notificationCenter
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
+            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                (void)note;
+                Kbd53Activation *active = weakWatch;
+                if ([active invalidate])
+                    [active requestPid:frontExternalPid() force:YES];
+            }];
+        if (watch.token) {
+            desktop.activation = watch;
+            [watch requestPid:frontExternalPid() force:YES];
+            result = (__bridge_retained void *)watch;
+        }
+    });
+    return result;
+}
+
+void kbd53_desktop_unwatch(void *subscription) {
+    @autoreleasepool {
+        Kbd53Activation *watch = CFBridgingRelease(subscription);
+        [watch.gate lock];
+        watch.context = NULL;
+        [watch.gate unlock];
+        // Keep the refcon alive until its source has been detached on the
+        // same run loop that delivers events. Late replies lose their epoch.
+        releaseOnMain(^{
+            watch.stopped = YES;
+            if (watch.desktop.activation == watch)
+                watch.desktop.activation = nil;
+            [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:watch.token];
+            [watch requestPid:0 force:YES];
+        });
+    }
+}
+
+// Keep session indices stable even if TIS reorders its list. A changed set
+// of identifiers or key maps invalidates the decoder and injector together.
+// Only edits and explicit layout queries pay for enumeration.
+static NSDictionary<NSString *, id> *checkedSources(Kbd53Desktop *desktop) {
+    if (desktop.keyboard != LMGetKbdType()) return nil;
+    NSDictionary *sources = enabledSources(nil);
+    if (!sources || sources.count != desktop.identifiers.count) return nil;
+    for (NSString *identifier in desktop.identifiers) {
+        id item = sources[identifier];
+        if (!item || ![desktop.maps[identifier] isEqualToData:layoutData(item)])
+            return nil;
+    }
+    return sources;
+}
+
+bool kbd53_desktop_check_layouts(void *handle) {
+    __block bool valid = false;
+    onMain(^{ valid = checkedSources((__bridge Kbd53Desktop *)handle) != nil; });
+    return valid;
 }
 
 // options=0 is intentional: forcing "no dead keys" would turn the first
@@ -91,23 +338,20 @@ bool kbd53_desktop_map(void *handle, size_t index, SourceMap *map) {
     __block bool result = false;
     onMain(^{
         Kbd53Desktop *desktop = (__bridge Kbd53Desktop *)handle;
-        if (index >= desktop.sources.count)
+        if (index >= desktop.identifiers.count)
             return;
-        TISInputSourceRef source = (__bridge TISInputSourceRef)desktop.sources[index];
-        CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
-        NSArray<NSString *> *languages = (__bridge NSArray *)TISGetInputSourceProperty(
-            source, kTISPropertyInputSourceLanguages);
-        NSString *language = languages.firstObject;
+        NSString *identifier = desktop.identifiers[index];
+        CFDataRef data = (__bridge CFDataRef)desktop.maps[identifier];
+        NSString *language = desktop.languages[identifier];
         if (!data || CFDataGetLength(data) < (CFIndex)sizeof(UCKeyboardLayout) ||
             !language.length ||
             ![language getCString:map->language maxLength:sizeof(map->language)
                           encoding:NSUTF8StringEncoding] ||
-            ![desktop.identifiers[index] getCString:map->identifier
-                                           maxLength:sizeof(map->identifier)
-                                            encoding:NSUTF8StringEncoding])
+            ![identifier getCString:map->identifier maxLength:sizeof(map->identifier)
+                          encoding:NSUTF8StringEncoding])
             return;
         const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
-        UInt32 keyboard = LMGetKbdType();
+        UInt32 keyboard = desktop.keyboard;
         for (UInt16 key = 0; key < 128; ++key) {
             map->levels[key][0] = character(layout, key, 0, keyboard);
             map->levels[key][1] = character(layout, key, shiftKey >> 8, keyboard);
@@ -116,6 +360,27 @@ bool kbd53_desktop_map(void *handle, size_t index, SourceMap *map) {
     });
     return result;
 }
+
+#ifdef KBD53_NATIVE_CHECK
+// The main-thread test reads installed Apple layouts without enabling them
+// or selecting a different source in the active user session.
+bool kbd53_reference_map(const char *identifier, UInt32 keyboard, SourceMap *map) {
+    if (!NSThread.isMainThread) return false;
+    @autoreleasepool {
+        NSString *name = [NSString stringWithUTF8String:identifier];
+        NSDictionary *filter = @{
+            (__bridge id)kTISPropertyInputSourceID: name,
+            (__bridge id)kTISPropertyInputSourceType: (__bridge id)kTISTypeKeyboardLayout,
+        };
+        NSArray *matches = CFBridgingRelease(TISCreateInputSourceList(
+            (__bridge CFDictionaryRef)filter, true));
+        id item = matches.firstObject;
+        if (!item || !layoutData(item)) return false;
+        Kbd53Desktop *desktop = makeDesktop(@[name], @{name: item}, keyboard);
+        return kbd53_desktop_map((__bridge void *)desktop, 0, map);
+    }
+}
+#endif
 
 static NSInteger currentIndex(Kbd53Desktop *desktop) {
     TISInputSourceRef current = TISCopyCurrentKeyboardInputSource();
@@ -193,6 +458,35 @@ static bool sameObject(id previous, id next, bool local) {
         CFEqual((__bridge CFTypeRef)previous, (__bridge CFTypeRef)next));
 }
 
+static bool isSecureResponder(NSResponder *responder) {
+    return [responder isKindOfClass:NSSecureTextField.class] ||
+        ([responder isKindOfClass:NSTextView.class] &&
+         [((NSTextView *)responder).delegate isKindOfClass:NSSecureTextField.class]);
+}
+
+#ifdef KBD53_NATIVE_CHECK
+// Exercise the local responder classifier on the main thread without AX or windows.
+bool kbd53_check_secure_fields(void) {
+    if (!NSThread.isMainThread) return false;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSSecureTextField *secure = [[NSSecureTextField alloc] initWithFrame:NSZeroRect];
+        NSTextField *plain = [[NSTextField alloc] initWithFrame:NSZeroRect];
+        NSTextView *editor = [[NSTextView alloc] initWithFrame:NSZeroRect];
+        NSTextView *secureEditor = [[NSTextView alloc] initWithFrame:NSZeroRect];
+        secureEditor.delegate = (id<NSTextViewDelegate>)secure;
+        NSTextView *plainEditor = [[NSTextView alloc] initWithFrame:NSZeroRect];
+        plainEditor.delegate = (id<NSTextViewDelegate>)plain;
+        return isSecureResponder(secure) &&
+            isSecureResponder(secureEditor) &&
+            !isSecureResponder(plain) &&
+            !isSecureResponder(editor) &&
+            !isSecureResponder(plainEditor) &&
+            !isSecureResponder(nil);
+    }
+}
+#endif
+
 typedef void (^FocusAction)(Kbd53Desktop *, uint64_t, NSString *);
 
 // Capture the foreground process on the main queue, resolve remote objects
@@ -201,7 +495,9 @@ typedef void (^FocusAction)(Kbd53Desktop *, uint64_t, NSString *);
 static void withFocus(void *handle, FocusAction action) {
     @autoreleasepool {
         __block pid_t pid = 0;
+        __block uint64_t generation;
         onMain(^{
+            generation = ((__bridge Kbd53Desktop *)handle).generation;
             if (AXIsProcessTrusted() && !IsSecureEventInputEnabled())
                 pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
         });
@@ -218,15 +514,21 @@ static void withFocus(void *handle, FocusAction action) {
                 NSResponder *responder = own.firstResponder;
                 window = own;
                 field = responder;
-                if ([responder isKindOfClass:NSSecureTextField.class] ||
-                    ([responder isKindOfClass:NSTextView.class] &&
-                     [((NSTextView *)responder).delegate isKindOfClass:NSSecureTextField.class]))
+                if (isSecureResponder(responder))
                     field = nil;
             }
-            if (!usable || !window || !field || !AXIsProcessTrusted() ||
-                IsSecureEventInputEnabled() || active.processIdentifier != pid) {
+            bool trusted = AXIsProcessTrusted();
+            pid_t activePid = active.processIdentifier;
+            Kbd53Activation *activation = desktop.activation;
+            if (!usable || !window || !field || generation != desktop.generation ||
+                !trusted ||
+                IsSecureEventInputEnabled() || activePid != pid) {
                 desktop.window = nil;
                 desktop.field = nil;
+                if (generation == desktop.generation)
+                    desktop.inspectedGeneration = desktop.generation;
+                [activation requestPid:(trusted && activePid > 0 && activePid != getpid() ? activePid : 0)
+                                 force:NO];
                 action(desktop, 0, nil);
                 return;
             }
@@ -237,6 +539,8 @@ static void withFocus(void *handle, FocusAction action) {
                 desktop.pid = pid;
                 desktop.generation++;
             }
+            desktop.inspectedGeneration = desktop.generation;
+            [activation requestPid:(local ? 0 : pid) force:NO];
             action(desktop, desktop.generation, active.bundleIdentifier);
         });
     }
@@ -336,11 +640,12 @@ bool kbd53_desktop_select(void *handle, size_t index, uint64_t expected) {
     __block bool selected = false;
     withFocus(handle, ^(Kbd53Desktop *desktop, uint64_t current, NSString *app) {
         (void)app;
-        if (!expected || current != expected || index >= desktop.sources.count ||
-            desktop.observedSource < 0 || currentIndex(desktop) != desktop.observedSource)
+        if (!expected || current != expected || index >= desktop.identifiers.count ||
+            desktop.observedSource < 0)
             return;
-        TISInputSourceRef source = (__bridge TISInputSourceRef)desktop.sources[index];
-        selected = TISSelectInputSource(source) == noErr;
+        id item = checkedSources(desktop)[desktop.identifiers[index]];
+        if (item && currentIndex(desktop) == desktop.observedSource)
+            selected = TISSelectInputSource((__bridge TISInputSourceRef)item) == noErr;
     });
     return selected;
 }

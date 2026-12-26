@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::detector::{RuleAction, WordRules};
 use crate::layout::{is_word_char, Layout, LayoutId};
 use crate::replacement::{readings, replacement_text, ReplacementPlan, ReplacementUnit};
 
@@ -39,6 +40,12 @@ impl Dictionaries {
         self.by_layout.insert(layout, words);
     }
 
+    /// Whether a dictionary is loaded, independently of any one spelling.
+    #[must_use]
+    pub fn has_layout(&self, id: LayoutId) -> bool {
+        self.by_layout.contains_key(&id)
+    }
+
     #[must_use]
     pub fn contains(&self, layout: LayoutId, word: &str) -> bool {
         self.by_layout
@@ -55,6 +62,18 @@ pub fn short_prefix(
     source: &Layout,
     target: &Layout,
     dicts: &Dictionaries,
+) -> Option<ReplacementPlan> {
+    short_prefix_with_rules(units, source, target, dicts, &WordRules::default())
+}
+
+/// Extend only through short words eligible for the same automatic edit.
+#[must_use]
+pub fn short_prefix_with_rules(
+    units: &[ReplacementUnit],
+    source: &Layout,
+    target: &Layout,
+    dicts: &Dictionaries,
+    rules: &WordRules,
 ) -> Option<ReplacementPlan> {
     if source.id == target.id || units.last()?.original != ' ' {
         return None;
@@ -95,6 +114,12 @@ pub fn short_prefix(
         }
 
         let typed: String = word.iter().map(|u| u.original).collect();
+        if rules
+            .resolve(&typed)
+            .is_some_and(|action| action != RuleAction::Use(target.id))
+        {
+            break;
+        }
         let converted = replacement_text(word, &target.map);
         // Hunspell accepts every single Latin letter as an abbreviation.
         // Only override it for the Russian first-person pronoun.
@@ -168,14 +193,18 @@ fn word_range(units: &[ReplacementUnit]) -> Option<std::ops::Range<usize>> {
 
 // A visible comma might be a Russian б. For a cycle consider every layout
 // up front, even if the first step is between two Latin layouts.
-fn wide_start(units: &[ReplacementUnit], start: usize, layouts: &[Layout]) -> usize {
+fn wide_start<'a>(
+    units: &[ReplacementUnit],
+    start: usize,
+    layouts: impl Iterator<Item = &'a Layout> + Clone,
+) -> usize {
     units[..start]
         .iter()
         .rposition(|unit| {
             unit.original.is_whitespace()
                 || unit.original.is_control()
                 || (!is_word_char(unit.original)
-                    && !layouts.iter().any(|layout| {
+                    && !layouts.clone().any(|layout| {
                         layout
                             .map
                             .decode(unit.raw_code, unit.shift)
@@ -212,18 +241,19 @@ fn skip_known_prefix(
 /// Convert only the word nearest the caret, replaying its visible suffix.
 /// A manual request always leaves the current layout, even for known words.
 #[must_use]
-pub fn previous_word_plan(
+pub fn previous_word_plan<'a>(
     units: &[ReplacementUnit],
     current: LayoutId,
-    layouts: &[Layout],
+    layouts: impl IntoIterator<Item = &'a Layout, IntoIter: Clone>,
     dicts: &Dictionaries,
 ) -> Option<ReplacementPlan> {
-    let index = layouts.iter().position(|layout| layout.id == current)?;
+    let layouts = layouts.into_iter();
+    let index = layouts.clone().position(|layout| layout.id == current)?;
     let std::ops::Range { start, end } = word_range(units)?;
     let word = &units[start..end];
     let mut choice = None;
-    for target in layouts[index + 1..].iter().chain(&layouts[..index]) {
-        let wide_start = wide_start(units, start, std::slice::from_ref(target));
+    for target in layouts.clone().skip(index + 1).chain(layouts.take(index)) {
+        let wide_start = wide_start(units, start, std::iter::once(target));
         let wider = (wide_start != start).then_some(&units[wide_start..end]);
         let mut candidates = wider
             .into_iter()
@@ -253,14 +283,15 @@ pub fn previous_word_plan(
 /// Freeze the complete word for every step. A dictionary can identify a
 /// boundary, but never chooses which layout comes next.
 #[must_use]
-pub fn cycle_word_units<'a>(
+pub fn cycle_word_units<'a, 'b>(
     units: &'a [ReplacementUnit],
     current: LayoutId,
-    layouts: &[Layout],
+    layouts: impl IntoIterator<Item = &'b Layout, IntoIter: Clone>,
     dicts: &Dictionaries,
 ) -> Option<&'a [ReplacementUnit]> {
     let std::ops::Range { start, end } = word_range(units)?;
-    let wide = wide_start(units, start, layouts);
+    let layouts = layouts.into_iter();
+    let wide = wide_start(units, start, layouts.clone());
     if wide == start {
         return Some(&units[start..]);
     }
@@ -268,7 +299,7 @@ pub fn cycle_word_units<'a>(
     // Prefer a whole known word to a suffix. If the wider reading has
     // no evidence, a recognised tail ("qzz,vbh") may stand on its own.
     for left in [wide, start] {
-        for target in layouts.iter().filter(|l| l.id != current) {
+        for target in layouts.clone().filter(|l| l.id != current) {
             if let Some(plan) = readings(&units[left..end], target)
                 .find(|plan| dicts.contains(target.id, &plan.target_core))
             {
@@ -441,6 +472,21 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_coverage_is_distinct_from_a_spelling_hit() {
+        let mut dicts = Dictionaries::new();
+        let us = LayoutId(1);
+        let gb = LayoutId(2);
+        let words: Arc<dyn Lexicon> = Arc::new(HashSet::from(["example".into()]));
+        dicts.insert_shared(us, words.clone());
+        assert!(dicts.has_layout(us));
+        assert!(!dicts.contains(us, "unknown"));
+        assert!(!dicts.has_layout(gb));
+        dicts.insert_shared(gb, words);
+        assert!(dicts.has_layout(gb));
+        assert!(dicts.contains(gb, "Example"));
+    }
+
+    #[test]
     fn short_source_words_need_their_own_boundaries() {
         let layout = en_layout();
         for (text, core, valid) in [
@@ -454,6 +500,36 @@ mod tests {
                 valid,
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn short_prefix_stops_before_a_protected_or_incompatible_word() {
+        let mut us = en_layout();
+        let mut ru = ru_layout();
+        us.map.insert(44, 'z', 'Z');
+        us.map.insert(49, 'n', 'N');
+        ru.map.insert(44, 'я', 'Я');
+        ru.map.insert(49, 'т', 'Т');
+        let mut dicts = Dictionaries::new();
+        dicts.insert(ru.id, ["я".into(), "ты".into()].into());
+        let run = typed(&us, "ns  Z ");
+        let convert = |rules: &WordRules| short_prefix_with_rules(&run, &us, &ru, &dicts, rules);
+        let mut rules = WordRules::default();
+        rules.insert("z", false, RuleAction::Use(ru.id));
+        assert_eq!(convert(&rules).unwrap().text, "ты  Я ");
+        rules.insert("NS", true, RuleAction::Keep);
+        let suffix = convert(&rules).unwrap();
+        assert_eq!(suffix.text, "Я ");
+        assert_eq!(suffix.backspaces, 2);
+        for action in [RuleAction::Keep, RuleAction::Use(LayoutId(3))] {
+            let mut rules = WordRules::default();
+            rules.insert("z", false, action);
+            assert!(convert(&rules).is_none());
+            let reversed = typed(&us, "Z ns ");
+            let suffix = short_prefix_with_rules(&reversed, &us, &ru, &dicts, &rules).unwrap();
+            assert_eq!(suffix.text, "ты ");
+            assert_eq!(suffix.backspaces, 3);
         }
     }
 

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/kbd53-core",
+    "crates/kbd53-i18n",
     "crates/kbd53-platform",
     "crates/kbd53-config",
     "crates/kbd53-linux",
@@ -14,7 +15,7 @@ members = [
 default-members = ["bin/kbd53d", "bin/kbd53", "bin/kbd53-ui"]
 
 [workspace.package]
-version = "9.3.0"
+version = "9.4.0"
 edition = "2021"
 rust-version = "1.85"
 authors = ["pkg <pkg@example.com>"]
@@ -35,6 +36,7 @@ dbus = "0.9.12"
 tempfile = "3.17"
 
 kbd53-core = { path = "crates/kbd53-core" }
+kbd53-i18n = { path = "crates/kbd53-i18n" }
 kbd53-platform = { path = "crates/kbd53-platform" }
 kbd53-config = { path = "crates/kbd53-config" }
 kbd53-linux = { path = "crates/kbd53-linux" }

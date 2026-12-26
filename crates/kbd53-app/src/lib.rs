@@ -8,5 +8,6 @@ pub mod pipeline;
 pub mod setup;
 mod signals;
 pub mod singleton;
+pub mod sources;
 
 pub use pipeline::{run, Dependencies, RunError};

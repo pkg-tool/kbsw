@@ -8,11 +8,16 @@ license-file.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[[example]]
+name = "early_correction"
+test = true
+
 [lints.clippy]
 all = "warn"
 style = "warn"
 
 [dependencies]
+kbd53-i18n.workspace = true
 kbd53-core = { workspace = true }
 kbd53-platform = { workspace = true }
 kbd53-config = { workspace = true }

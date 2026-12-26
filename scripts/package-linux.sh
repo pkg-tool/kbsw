@@ -110,8 +110,8 @@ archive -C "$stage" "$name" > "$stage/$name.tar.gz"
     shopt -s globstar nullglob
     files=(.cargo/mutants.toml .github/workflows/release.yml .gitignore
            Cargo.toml Cargo.lock Makefile {README,TESTING,DESIGN,ROADMAP}.md LICENSE releases/*.md
-           bin/*/Cargo.toml bin/*/build.rs bin/*/src/**/*.{rs,m}
-           crates/*/Cargo.toml crates/*/build.rs crates/*/{src,tests}/**/*.{rs,m}
+           bin/*/Cargo.toml bin/*/build.rs bin/*/{src,tests}/**/*.{rs,m}
+           crates/*/Cargo.toml crates/*/build.rs crates/*/{src,tests,examples}/**/*.{rs,m}
            dicts/{en,ru,de}.txt examples/config.toml packaging/udev/*.rules
            packaging/kbd53.{svg,png} packaging/linux/{kbd53-indicator,kbd53.desktop}
            packaging/gnome/"$uuid"/{metadata.json,extension.js}

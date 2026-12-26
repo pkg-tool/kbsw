@@ -37,7 +37,27 @@ pub struct Selection {
     pub token: u64,
 }
 
+/// Physical shortcuts reserved from applications, in evdev key codes.
+/// Only word correction owns its Shift combination for undo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shortcuts {
+    pub word: Option<u32>,
+    pub case: Option<u32>,
+}
+
 pub trait ActiveAppObserver: Send {
+    /// False when the desktop only reports a caret token, without an app ID.
+    fn identifies_apps(&self) -> bool {
+        true
+    }
+
+    /// Notify the event loop when the foreground application may change.
+    /// This callback only wakes the loop. It must not read input or block.
+    /// The observer owns the subscription and stops it on drop.
+    fn watch_focus(&mut self, _notify: Box<dyn Fn() + Send + Sync>) -> bool {
+        false
+    }
+
     /// Return the current context. An error must invalidate pending edits.
     fn focus(&mut self) -> Result<Focus, PlatformError>;
 
@@ -61,9 +81,14 @@ pub trait ActiveAppObserver: Send {
         false
     }
 
-    /// Update the panel and reserve the active shortcut (evdev code) with
-    /// and without Shift. Pausing or disabling the key releases both.
-    fn controls_changed(&mut self, _shortcut: Option<u32>) {}
+    /// Reserve each command independently. Empty controls release both.
+    fn controls_changed(&mut self, _keys: Shortcuts) {}
+
+    /// A failed reservation must not modify the selection while another
+    /// application is handling a shortcut such as F12.
+    fn case_key_available(&self, _code: u32) -> bool {
+        true
+    }
 
     /// Only clicks inside our own panel preserve the application's caret.
     fn on_panel(&self) -> bool {

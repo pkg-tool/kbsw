@@ -1253,11 +1253,12 @@ dependencies = [
 
 [[package]]
 name = "kbd53"
-version = "9.3.0"
+version = "9.4.0"
 dependencies = [
  "clap",
  "kbd53-app",
  "kbd53-config",
+ "kbd53-i18n",
  "kbd53-linux",
  "kbd53-macos",
  "kbd53-platform",
@@ -1266,11 +1267,12 @@ dependencies = [
 
 [[package]]
 name = "kbd53-app"
-version = "9.3.0"
+version = "9.4.0"
 dependencies = [
  "crossbeam-channel",
  "kbd53-config",
  "kbd53-core",
+ "kbd53-i18n",
  "kbd53-linux",
  "kbd53-platform",
  "libc",
@@ -1282,8 +1284,9 @@ dependencies = [
 
 [[package]]
 name = "kbd53-config"
-version = "9.3.0"
+version = "9.4.0"
 dependencies = [
+ "kbd53-i18n",
  "serde",
  "tempfile",
  "thiserror 1.0.69",
@@ -1294,14 +1297,22 @@ dependencies = [
 
 [[package]]
 name = "kbd53-core"
-version = "9.3.0"
+version = "9.4.0"
+
+[[package]]
+name = "kbd53-i18n"
+version = "9.4.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "kbd53-linux"
-version = "9.3.0"
+version = "9.4.0"
 dependencies = [
  "dbus",
  "kbd53-core",
+ "kbd53-i18n",
  "kbd53-platform",
  "libc",
  "tempfile",
@@ -1311,13 +1322,14 @@ dependencies = [
 
 [[package]]
 name = "kbd53-macos"
-version = "9.3.0"
+version = "9.4.0"
 dependencies = [
  "cc",
  "crossbeam-channel",
  "kbd53-app",
  "kbd53-config",
  "kbd53-core",
+ "kbd53-i18n",
  "kbd53-platform",
  "libc",
  "objc2-core-foundation",
@@ -1327,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53-platform"
-version = "9.3.0"
+version = "9.4.0"
 dependencies = [
  "kbd53-core",
  "thiserror 1.0.69",
@@ -1335,7 +1347,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53-ui"
-version = "9.3.0"
+version = "9.4.0"
 dependencies = [
  "cc",
  "clap",
@@ -1343,6 +1355,8 @@ dependencies = [
  "eframe",
  "kbd53-app",
  "kbd53-config",
+ "kbd53-core",
+ "kbd53-i18n",
  "kbd53-linux",
  "kbd53-macos",
  "kbd53-platform",
@@ -1353,11 +1367,12 @@ dependencies = [
 
 [[package]]
 name = "kbd53d"
-version = "9.3.0"
+version = "9.4.0"
 dependencies = [
  "clap",
  "kbd53-app",
  "kbd53-config",
+ "kbd53-i18n",
  "kbd53-linux",
  "kbd53-platform",
  "tracing",

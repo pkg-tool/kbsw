@@ -15,7 +15,7 @@ type Forms = spellbook::Dictionary<RandomState>;
 
 /// Search user data first, then portable bundles and system packages.
 #[must_use]
-pub(crate) fn default_dirs() -> Vec<PathBuf> {
+pub fn default_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let data_home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)

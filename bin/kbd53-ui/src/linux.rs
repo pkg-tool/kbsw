@@ -2,6 +2,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use kbd53_i18n::tr;
+
 use crate::control::State;
 
 #[derive(Default)]
@@ -33,7 +35,7 @@ impl Service {
         _: kbd53_config::Config,
     ) -> Result<(), String> {
         if self.running() {
-            return Err("Служба уже запущена".into());
+            return Err(tr("Служба уже запущена", "Service is already running").into());
         }
         self.0 = Some(
             program("kbd53d", config.as_deref())?
@@ -52,7 +54,13 @@ impl Service {
                 if exit.success() {
                     Some(Ok(()))
                 } else {
-                    Some(Err("Не удалось запустить службу. Откройте диагностику и проверьте доступ к клавиатуре.".into()))
+                    Some(Err(
+                        tr(
+                            "Не удалось запустить службу. Откройте диагностику и проверьте доступ к клавиатуре.",
+                            "Could not start service. Open Diagnostics and check keyboard access.",
+                        )
+                        .into(),
+                    ))
                 }
             }
             Err(error) => {
@@ -101,7 +109,11 @@ pub fn configure() -> Result<(), String> {
             return Ok(());
         }
     }
-    Err("Откройте терминал и выполните kbd53 configure".into())
+    Err(tr(
+        "Откройте терминал и выполните kbd53 configure",
+        "Open a terminal and run kbd53 configure",
+    )
+    .into())
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -109,6 +121,8 @@ pub struct Desktop {
     pub gnome: bool,
     pub extension: bool,
     pub x11: bool,
+    pub needs_extension: bool,
+    pub missing_layouts: bool,
 }
 
 impl Desktop {
@@ -117,26 +131,60 @@ impl Desktop {
             .unwrap_or_default()
             .to_ascii_lowercase()
             .contains("gnome");
-        self.extension =
-            self.gnome && command(&["extension", "--status"], None).as_deref() == Ok("OK on");
         self.x11 = match env::var("XDG_SESSION_TYPE").as_deref() {
             Ok("x11") => true,
             Ok("wayland") => false,
             _ => env::var_os("DISPLAY").is_some() && env::var_os("WAYLAND_DISPLAY").is_none(),
         };
+        use kbd53_linux::layout::gnome;
+        // The layout list is still available when the service cannot start.
+        // Query it on the worker, only when opening or returning to Settings.
+        let sources = (self.gnome && !self.x11)
+            .then(gnome::source_info)
+            .and_then(Result::ok);
+        self.extension = self.gnome
+            && sources
+                .as_ref()
+                .map_or_else(gnome::extension_active, |info| info.extension_active);
+        self.missing_layouts = sources.as_ref().is_some_and(|s| s.layouts.len() < 2);
+        self.needs_extension = !self.missing_layouts
+            && !self.extension
+            && sources.as_ref().is_some_and(|s| s.total > 2);
     }
 
     pub fn warning(&self, state: &State) -> Option<&'static str> {
-        if self.x11 {
-            Some("В X11 тип поля неизвестен. Перед вводом пароля включите паузу.")
+        if self.missing_layouts {
+            Some(tr(
+                "Добавьте две раскладки XKB в «Параметрах» GNOME → «Клавиатура». Затем вернитесь сюда.",
+                "Add at least two XKB layouts in GNOME Settings → Keyboard, then return here.",
+            ))
+        } else if self.needs_extension {
+            Some(tr(
+                "Для трёх и более источников ввода включите расширение GNOME. Оно проверяет раскладку и поле ввода перед исправлением.",
+                "Enable the GNOME extension to use three or more input sources. It checks the layout and input field before correcting text.",
+            ))
+        } else if self.x11 {
+            Some(tr(
+                "В X11 тип поля неизвестен. Перед вводом пароля включите паузу.",
+                "On X11, the field type is unknown. Pause before entering passwords.",
+            ))
         } else if self.gnome && self.extension {
             state.status.as_ref().filter(|s| !s.panel).map(|_| {
-                "Перезапустите службу для подключения GNOME. Перед вводом пароля включите паузу."
+                tr(
+                    "Перезапустите службу для подключения GNOME. Перед вводом пароля включите паузу.",
+                    "Restart the service to connect GNOME. Pause before entering passwords.",
+                )
             })
         } else if self.gnome {
-            Some("Без расширения GNOME смена окна может остаться незамеченной. Перед вводом пароля включите паузу.")
+            Some(tr(
+                "Без расширения GNOME смена окна может остаться незамеченной. Перед вводом пароля включите паузу.",
+                "Without the GNOME extension, window switches may be missed. Pause before entering passwords.",
+            ))
         } else {
-            Some("Тип поля неизвестен. Перед вводом пароля или PIN-кода включите паузу.")
+            Some(tr(
+                "Тип поля неизвестен. Перед вводом пароля или PIN-кода включите паузу.",
+                "Field type is unknown. Pause before entering passwords or PIN codes.",
+            ))
         }
     }
 }

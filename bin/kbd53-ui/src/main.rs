@@ -1,4 +1,6 @@
+mod check;
 mod control;
+mod editor;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod system;
@@ -13,29 +15,35 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use eframe::egui;
 use kbd53_config::Hotkey;
+use kbd53_i18n::tr;
 
 use control::{Action, Client, State};
 
 #[derive(Parser)]
-#[command(version, about = "Настройки переключателя раскладки kbd53")]
+#[command(version, about = tr("Настройки переключателя раскладки kbd53", "Keyboard layout correction settings for kbd53"))]
 struct Args {
-    /// Файл настроек службы.
-    #[arg(long)]
+    #[arg(long, help = tr("Файл настроек службы.", "Service configuration file."))]
     config: Option<PathBuf>,
-    /// При входе в систему оставить меню в строке состояния.
+    /// Render each settings page without starting the keyboard service.
+    #[arg(long, hide = true)]
+    check_ui: bool,
     #[cfg(target_os = "macos")]
-    #[arg(long)]
+    #[arg(long, help = tr("При входе в систему оставить меню в строке состояния.", "Start in the menu bar at login."))]
     autostart: bool,
 }
 
 fn main() -> eframe::Result {
-    let args = Args::parse();
     #[cfg(target_os = "macos")]
-    if system::running(!args.autostart) {
+    kbd53_i18n::use_system_languages(&kbd53_macos::desktop::preferred_languages());
+    kbd53_config::init_language();
+    let args = Args::parse();
+    let check = args.check_ui;
+    #[cfg(target_os = "macos")]
+    if !check && system::running(!args.autostart) {
         return Ok(());
     }
     #[cfg(target_os = "linux")]
-    let session = if args.config.is_none() {
+    let session = if !check && args.config.is_none() {
         match system::register() {
             Ok(Some(bus)) => Some(bus),
             Ok(None) => return Ok(()),
@@ -53,18 +61,19 @@ fn main() -> eframe::Result {
         .with_inner_size([516.0, 632.0])
         .with_min_inner_size([456.0, 410.0]);
     #[cfg(target_os = "macos")]
-    let hide_on_launch = args.autostart && system::Desktop::permissions_granted();
-    #[cfg(target_os = "macos")]
-    let viewport = viewport.with_active(!hide_on_launch);
+    let hide_on_launch = !check && args.autostart && system::Desktop::permissions_granted();
+    #[cfg(target_os = "linux")]
+    let hide_on_launch = false;
+    let activate = !check && !hide_on_launch;
     let options = eframe::NativeOptions {
-        viewport,
+        viewport: viewport.with_active(activate),
         #[cfg(target_os = "macos")]
         event_loop_builder: Some(Box::new(move |builder| {
             use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
             builder
                 .with_activation_policy(ActivationPolicy::Accessory)
                 .with_default_menu(false)
-                .with_activate_ignoring_other_apps(!hide_on_launch);
+                .with_activate_ignoring_other_apps(activate);
         })),
         ..Default::default()
     };
@@ -76,7 +85,11 @@ fn main() -> eframe::Result {
             if let Some(bus) = session {
                 system::listen(bus, cc.egui_ctx.clone())?;
             }
-            let client = Client::new(cc.egui_ctx.clone(), args.config)?;
+            let client = if check {
+                check::disconnected()
+            } else {
+                Client::new(cc.egui_ctx.clone(), args.config)?
+            };
             #[cfg(target_os = "macos")]
             system::install(cc, client.actions.clone())?;
             let logo = cc.egui_ctx.load_texture(
@@ -87,21 +100,30 @@ fn main() -> eframe::Result {
                 ),
                 egui::TextureOptions::LINEAR,
             );
-            Ok(Box::new(Settings {
+            let settings = Settings {
                 client,
                 logo,
                 state: State::default(),
                 loaded: false,
                 busy: false,
                 focused: false,
+                editing: false,
                 sample: String::new(),
+                editor: None,
+                case_dialog: false,
+                #[cfg(target_os = "linux")]
+                extension_dialog: false,
                 message: None,
                 deadline: None,
                 #[cfg(target_os = "macos")]
                 hide_on_launch,
                 #[cfg(target_os = "macos")]
-                requested: [false; 2],
-            }))
+                requested: [false; 3],
+            };
+            if check {
+                return Ok(check::run(settings));
+            }
+            Ok(Box::new(settings))
         }),
     )
 }
@@ -113,13 +135,18 @@ struct Settings {
     loaded: bool,
     busy: bool,
     focused: bool,
+    editing: bool,
     sample: String,
+    editor: Option<Box<editor::Editor>>,
+    case_dialog: bool,
+    #[cfg(target_os = "linux")]
+    extension_dialog: bool,
     message: Option<String>,
     deadline: Option<Instant>,
     #[cfg(target_os = "macos")]
     hide_on_launch: bool,
     #[cfg(target_os = "macos")]
-    requested: [bool; 2],
+    requested: [bool; 3],
 }
 
 impl Settings {
@@ -131,7 +158,13 @@ impl Settings {
             self.busy = true;
         }
         if self.client.actions.send(action).is_err() {
-            self.message = Some("Потеряно соединение с настройками. Перезапустите kbd53.".into());
+            self.message = Some(
+                tr(
+                    "Потеряно соединение с настройками. Перезапустите kbd53.",
+                    "Settings disconnected. Restart kbd53.",
+                )
+                .into(),
+            );
             self.busy = false;
         }
     }
@@ -150,6 +183,31 @@ impl eframe::App for Settings {
         while let Ok(update) = self.client.updates.try_recv() {
             self.state = update.state;
             self.loaded = true;
+            match update.event {
+                Some(editor::Event::Open(editor)) => self.editor = Some(editor),
+                Some(editor::Event::Saved) => self.editor = None,
+                Some(editor::Event::Picked(id)) => {
+                    if let Some(editor) = self
+                        .editor
+                        .as_mut()
+                        .filter(|e| e.page == editor::Page::Apps)
+                    {
+                        editor.pick(id);
+                    }
+                }
+                Some(editor::Event::Reviewed(id, word)) => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.review = Some((id, word));
+                    }
+                }
+                None => {}
+            }
+            if let Some(editor) = &mut self.editor {
+                let offer = self.state.status.as_ref().and_then(|s| s.offer);
+                if editor.review.as_ref().map(|(id, _)| *id) != offer {
+                    editor.review = None;
+                }
+            }
             if update.completed {
                 self.busy = false;
             }
@@ -163,6 +221,9 @@ impl eframe::App for Settings {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.sample.clear();
+            self.editor = None;
+            self.case_dialog = false;
+            self.send(Action::Pick(false));
             system::hide();
         }
         let focused = ctx.input(|i| i.focused);
@@ -179,5 +240,10 @@ impl eframe::App for Settings {
             }
         }
         self.page(ctx);
+        let editing = focused && self.editor.is_some();
+        if self.editing != editing {
+            self.editing = editing;
+            self.send(Action::Editing(editing));
+        }
     }
 }

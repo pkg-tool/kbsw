@@ -1,152 +1,366 @@
-# kbsw — переключатель раскладки kbd53 для Linux и macOS
+# kbsw · Keyboard layout correction for Linux and macOS
 
-[Download for Linux and macOS](https://github.com/pkg-tool/kbsw/releases/latest) · [Build status](https://github.com/pkg-tool/kbsw/actions/workflows/release.yml) · [Release process](TESTING.md#automated-releases)
+[Downloads](https://github.com/pkg-tool/kbsw/releases/latest) · [Build status](https://github.com/pkg-tool/kbsw/actions/workflows/release.yml) · [Testing](TESTING.md) · [Design](DESIGN.md) · [Roadmap](ROADMAP.md)
 
-Наберите `ghbdtn` в английской раскладке и нажмите пробел. kbd53 заменит слово на «привет», сохранит пробел и переключится на русский язык. В обратную сторону `руддщ` превратится в `hello`. Можно исправлять автоматически, по горячей клавише или через меню GNOME.
+Type `ghbdtn` and press Space. With US English and Russian enabled, **kbd53**
+replaces the word with `привет`, keeps the space and switches to Russian.
+In the other direction, `руддщ` becomes `hello`. You can also fix an older
+word by selecting it and pressing your correction shortcut.
 
-В версии 9.3.0 у Linux и macOS одно окно настроек на [egui и eframe](https://github.com/emilk/egui/blob/main/crates/eframe/README.md). В нём можно выбрать клавишу, включить автоисправление и проверить результат прямо в поле ввода.
+This guide covers **9.4.0**. Check the version on the download page before
+using the new settings. The [release notes](releases/9.4.0.md) describe
+the changes from 9.3.0. Linux and macOS share the same Settings window.
+The [interface language](#interface-language) can be English or Russian.
+This guide uses the English labels.
 
-| Платформа | Что выбрать | Состояние |
+| System | Package | Input support |
 | --- | --- | --- |
-| [Linux x86-64](#установка-на-ubuntu) | `.deb` или [переносимый архив](#переносимый-архив) | Проверено в GNOME на Wayland и в X11. Для сборки под Ubuntu 24.04 и новее используйте `LINUX_GLIBC=2.39`. |
-| [macOS 12+](#установка-на-macos) | Apple Silicon → `arm64.dmg` · Intel → `universal.dmg` · ZIP | Экспериментальная сборка. Проверены обе архитектуры, содержимое и хеши подписи. Нативный ввод и разрешения требуют проверки на Mac. |
+| [Linux x86-64](#install-on-linux) | Debian package or [portable archive](#portable-linux-archive) | GNOME Wayland and native X11. For Ubuntu 24.04 or later use the glibc 2.39 build. |
+| [macOS 12 or later](#install-on-macos) | Apple Silicon `arm64` or Intel `universal`, DMG or ZIP | Experimental. The Mac app uses native keyboard layouts, Accessibility and a menu bar item. Physical input still needs testing on a Mac. |
 
-[Сборка обеих версий из исходников](#сборка-из-исходников) · [Проверки](TESTING.md) · [Как это работает](DESIGN.md) · [Roadmap](ROADMAP.md)
+## Install on Linux
 
-## Установка на Ubuntu
-
-Если вы клонировали репозиторий, начните со [сборки из исходников](#сборка-из-исходников). Если у вас уже есть `kbd53_9.3.0_amd64.deb` и `SHA256SUMS` из одной сборки, выполните в папке с ними
+Download the `.deb` and `SHA256SUMS` from the same release or
+[build from source](#build-from-source). Run these commands in the download
+directory, adjusting the version to match your package. Check for `OK` next
+to the package you intend to install.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo apt install ./kbd53_9.3.0_amd64.deb
+sudo apt install ./kbd53_9.4.0_amd64.deb
 ```
 
-Перед установкой убедитесь, что для нужного пакета выведено `OK`. После сборки из исходников эти файлы лежат в `dist/`. Для других дистрибутивов есть [архив](#переносимый-архив).
+1. Add at least two XKB keyboards in system settings, for example English (US)
+   and Russian (Macintosh).
+2. Run `kbd53 configure` as your regular user. It checks keyboard access,
+   requests `sudo` if needed and enables the extension on GNOME. **Set up**
+   in Settings runs the same command in a terminal. If prompted, sign out
+   completely and sign in again.
+3. Open **kbd53** from the application menu. If the GNOME extension is
+   still off, click **Enable…**, review what it does and click **Enable**.
+   The extension adds a keyboard icon to the top bar, identifies the active
+   app and supports three or more layouts on GNOME Wayland. The
+   [GNOME Wayland fallback](#troubleshooting) requires exactly two XKB layouts.
+4. Click **Start** and [try a correction](#try-a-correction). Turn on
+   **Launch at login** for automatic startup. Closing Settings leaves the
+   service running.
 
-### Первый запуск в Linux
+**Keyboard access matters.** kbd53 reads keyboard events and uses
+`/dev/uinput` for corrections. If `configure` adds your user to the `input`
+group, other processes under that account can read keyboard events too,
+including password keystrokes. Run the service as your regular user.
+The GNOME extension skips password, PIN and private fields when the
+application reports them. On X11 and GNOME without the extension, field
+information can be missing. **Pause kbd53 before entering sensitive data.**
 
-1. Добавьте две системные раскладки XKB, например English (US) и Русская (Macintosh).
-2. В терминале обычного пользователя запустите `kbd53 configure`. Команда проверит доступ к устройствам и включит расширение в GNOME. При нехватке прав она вызовет `sudo`. Если команда попросит, полностью выйдите из сеанса и войдите снова.
-3. Откройте **kbd53** в меню приложений и нажмите **Запустить**. В GNOME можно воспользоваться значком клавиатуры на верхней панели.
-4. В поле **Проверка ввода** наберите подсказанное слово и пробел. Если исправление сработало, при желании включите **Запускать при входе**. Закрытие окна оставляет службу работать.
-
-**Права и пароли.** kbd53 читает события клавиатуры и вводит исправления через `/dev/uinput`. При необходимости `configure` добавляет пользователя в группу `input`. Это даёт и другим процессам этого пользователя доступ к событиям клавиатур, в том числе при вводе паролей. Не запускайте службу от root. В GNOME расширение пропускает поля паролей, PIN и приватного ввода, если приложение сообщает их тип. На X11 и без расширения такая проверка ненадёжна или недоступна. Перед вводом чувствительных данных **включайте паузу**.
-
-## Установка на macOS
-
-1. Откройте DMG или распакуйте ZIP из [GitHub Releases](https://github.com/pkg-tool/kbsw/releases/latest) и перенесите `kbd53.app` в «Программы». Сборка подписана локально (ad hoc). Она предназначена для тестирования, у неё нет подписи Developer ID и [нотариализации Apple](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/). macOS может заблокировать загруженную копию.
-2. Добавьте в настройках клавиатуры две обычные раскладки, например **ABC** и **Русская**. Запустите `kbd53.app`.
-3. Разрешите приложению **Мониторинг ввода** и **Универсальный доступ**. Первый нужен для горячих клавиш и распознавания слова, второй — для проверки фокуса и замены. Кнопка **Открыть** ведёт к соответствующему разделу системных настроек. Если macOS предложит перезапустить приложение, сделайте это.
-4. После выдачи прав служба стартует автоматически. Наберите `ghbdtn` и пробел в поле **Проверка ввода**. Закрытие окна оставляет значок клавиатуры в строке меню. Через него можно вернуться к настройкам, включить паузу или завершить приложение.
-
-Нажмите дважды **левый Shift** для исправления, дважды **правый Shift** для отмены. Если нужна одна клавиша, доступны **F12** и **F15**. Проверьте назначение функциональных клавиш в macOS. При использовании Fn может понадобиться **Fn+F12**.
-
-Для команд из этого руководства задайте в терминале
+### Portable Linux archive
 
 ```sh
-kbd53=/Applications/kbd53.app/Contents/MacOS/kbd53
-"$kbd53" status
-"$kbd53" layouts
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf kbd53-9.4.0-linux-x86_64.tar.gz
+cd kbd53-9.4.0-linux-x86_64
+./bin/kbd53 configure
+./bin/kbd53-ui
 ```
 
-Свитчер пропускает ввод при включённом Caps Lock, защищённом системном вводе, защищённом поле, неопределённом фокусе или неподдерживаемом источнике. Проверка зависит от того, как приложение сообщает тип поля. Перед вводом чувствительных данных включайте паузу. После изменения состава раскладок перезапустите службу. Перед обновлением или удалением выберите **Завершить kbd53**. Если приложение удаляется, сначала выключите запуск при входе и отзовите его разрешения в системных настройках.
-
-## Обработка ввода
-
-Программа обрабатывает ввод локально. Текст выделения запрашивается только при ручном исправлении. Набранный и выделенный текст не попадает в журналы и файлы и не отправляется по сети. Буфер обмена для Ctrl+C и Ctrl+V остаётся без изменений.
-
-## Каждый день
-
-| Действие | Как выполнить |
-| --- | --- |
-| Исправлять автоматически | Включите **Автоисправление**. Закончите слово пробелом или знаком препинания. |
-| Исправить выделенное слово | Выделите слово мышью или клавиатурой и нажмите выбранную клавишу исправления. Можно исправить и давно набранный текст. |
-| Исправить последнее слово | В Linux нажмите **Pause**, на Mac дважды нажмите **левый Shift**. Можно сделать это до или после пробела. В GNOME есть пункт **Исправить последнее слово**. |
-| Перебирать раскладки одного слова | Включите **Раскладки по кругу** и повторяйте выбранное сочетание для исправления. |
-| Отменить исправление | В Linux нажмите **Shift+Pause**, на Mac дважды нажмите **правый Shift**. В GNOME можно выбрать **Отменить исправление**. |
-| Использовать только ручной режим | Выключите **Автоисправление**. Горячая клавиша продолжит работать. |
-| Временно отключить обработку | Включите **Паузу**. Служба сбросит недавний ввод. |
-| Завершить работу | В окне выберите **Остановить службу**. На Mac для выхода есть **Завершить kbd53** в строке меню. |
-
-Если на клавиатуре нет Pause, выберите **Двойной Shift** в окне или выполните `kbd53 hotkey DoubleShift` при запущенной службе. Дважды нажмите **левый Shift** для исправления, дважды **правый Shift** для отмены. Также доступны **F12** и **Shift+F12**. Значение `off` отключает встроенную клавишу. Настройка сохраняется.
-
-**Выделение имеет приоритет.** В строке `hello ghbdtn hello` выделите `ghbdtn` двойным щелчком или с помощью Shift и стрелок. Нажмите клавишу исправления. Получится `hello привет hello`, даже если клавиатура уже переключена на русский. Свитчер определит исходную раскладку по выделенному тексту и перейдёт к следующей совместимой раскладке. Для первого исправления включать круговой режим не нужно.
-
-Поддерживаются выделения в одну строку до 256 символов, которые можно набрать в одной раскладке. Приложение должно сообщать системе о выделении. В GNOME с расширением используется диапазон из поля ввода, на Mac — универсальный доступ к редактируемому полю. В X11 и в GNOME без расширения используется выделение PRIMARY. Для последнего режима нужен Xwayland. Если GTK при выделении справа налево возвращает пустую строку, kbd53 может проверить выделение через уже работающую службу доступности AT-SPI.
-
-Некоторые приложения сохраняют PRIMARY после снятия выделения, поэтому kbd53 сверяет время выбора и отказывается от замены при расхождении. В Linux без сведений о поле нельзя надёжно отличить редактируемое выделение от текста для чтения. Используйте команду только в редактируемом поле с одним выделением. В терминалах и редакторах с несколькими курсорами она может отправить клавиши в другую позицию. Для распознанных терминалов команда отключена.
-
-**Раскладки по кругу** по умолчанию выключены. Включите переключатель под выбором клавиши или выполните `kbd53 cycle on`. При двух раскладках каждое срабатывание выбранной клавиши меняет одно и то же слово по кругу, например `ghbdtn → привет → ghbdtn`. В режиме **Двойной Shift** один шаг — два нажатия левого Shift. Продолжить можно через меню GNOME или командой `kbd53 word`, в том числе сразу после автоисправления. Отмена возвращает предыдущий вариант и завершает цикл. Чтобы вернуть однократное исправление, выполните `kbd53 cycle off`.
-
-Порядок показывает `kbd53 layouts`. Например, при `us → de → ru` слово из одной буквы пройдёт круг `Y → Z → Н → Y`. Если буквы в соседних раскладках совпадают, меняется только активная раскладка. Раскладки, в которых невозможно ввести результат целиком, пропускаются. Для трёх и более раскладок в GNOME нужно расширение kbd53.
-
-**Последнее слово можно исправить и после паузы.** Например, если после `ghbdtn` вы случайно дважды нажали Caps Lock, нажмите выбранную клавишу исправления. Получится «привет». Пробелы после слова сохранятся. Через 15 секунд без ввода kbd53 забывает фразу, но оставляет последнее слово и возможность отменить правку одного слова.
-
-Enter, Tab, перемещение курсора, выделение, обычный щелчок, команды редактора и смена фокуса сбрасывают историю. После перехода на другую строку или в другой файл можно сразу исправлять новый ввод. Возврат назад не восстанавливает старое слово. Если приложение само перенесло курсор или заменило текст, kbd53 может этого не заметить. В GNOME без расширения несколько полей могут использовать один контекст IBus.
-
-По умолчанию автоматически исправляются однозначно распознанные слова от трёх букв. Короткое слово можно исправить вместе с соседним, например `z [jxe` → «я хочу». Если слово подходит для двух языков, используйте ручное исправление. Программа меняет раскладку, орфографические ошибки остаются. При быстром продолжении набора исправление иногда пропускается, чтобы не затронуть новый текст. Автодополнение и нестандартная обработка Backspace в приложении могут влиять на замену.
-
-## Сборка из исходников
-
-Откройте корень проекта с `Cargo.toml` или распакуйте `kbd53-9.3.0-source.tar.gz`. Для приложения нужны Rust и Cargo **1.85+**, Make, Bash и Python 3. При первой сборке Cargo получает зависимости из `Cargo.lock`. Упаковка дополнительно скачивает два словаря и проверяет их SHA-256. В работе свитчеру сеть не нужна.
-
-| Команда | Результат |
-| --- | --- |
-| `make linux` | Linux x86-64, пакет Debian, переносимый архив, исходники и `SHA256SUMS` в `dist/`. |
-| `make macos` | ZIP с `kbd53.app` для Apple Silicon и Intel. |
-| `make macos-dmg` · `make macos-dmg MACOS_ARCH=arm64` | macOS only. Build the ZIP and verify the mounted Universal or Apple Silicon disk image. |
-| `make macos MACOS_ARCH=arm64` или `make macos MACOS_ARCH=x86_64` | ZIP для одной архитектуры. Достаточно установить соответствующую цель Rust. |
-| `make package PLATFORM=all LINUX_GLIBC=2.39` | На Linux собирает все пакеты и общий `SHA256SUMS`. |
-| `make release PLATFORM=macos` | Оптимизированные исполняемые файлы без упаковки. Для обычного запуска на Mac используйте `.app`. |
-| `make build PLATFORM=linux` | Отладочная сборка. |
-| `make archive` | В Linux создаёт архивы без `dpkg-deb`. |
-| `make package-offline PLATFORM=all LINUX_GLIBC=2.39` | Повторная сборка с кешем Cargo, инструментами и словарями в `target/dict-cache/`. |
-
-Для `build`, `release`, `package` и `package-offline` доступны `PLATFORM=linux`, `macos` и `all`. По умолчанию выбирается текущая система. Параметр `DIST_DIR` задаёт каталог пакетов, `CARGO_TARGET_DIR` — каталог сборки Cargo. Альтернативный вызов без Make
+If a new login is required, run the last command after signing back in.
+Use `./bin/kbd53` for CLI commands. Keep the directory in place while
+you use its extension or login entry. On Ubuntu, install any missing
+runtime libraries with
 
 ```sh
-./scripts/build-release.sh --linux --package --zig
-./scripts/build-release.sh --macos --package --arch universal
-./scripts/build-release.sh --all --package --glibc 2.39 --offline --output dist
+sudo apt install libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0 xkb-data libgl1 libegl1 \
+  libwayland-client0 libx11-6 libxi6 libxrandr2 libxcursor1
 ```
 
-### Linux
+The X11 tray icon needs a StatusNotifier host, `python3-gi`, `gir1.2-gtk-3.0`
+and `gir1.2-ayatanaappindicator3-0.1`. Its menu shows the current shortcuts.
+Use the keyboard to correct text without moving focus.
 
-Для сборки Linux нужен Linux x86-64. На Ubuntu с установленным [Rust](https://rustup.rs/) выполните
+## Install on macOS
+
+1. Open the DMG or unpack the ZIP and move `kbd53.app` to **Applications**.
+   The build has an ad hoc signature and lacks Developer ID signing and
+   [Apple notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution/).
+   macOS may block a downloaded copy.
+2. In Keyboard settings add at least two keyboard layouts, for example
+   **ABC** and **Russian**. Open `kbd53.app` from **Applications**.
+3. Under **Permissions & startup**, click **Allow** beside **Input Monitoring**.
+   Give kbd53 access to keyboard events in the macOS privacy settings.
+4. Click **Allow** beside **Accessibility** so kbd53 can check the focused
+   field and edit text. **Open** takes you to the relevant privacy settings.
+5. If **Send corrections** appears, click **Allow** there too. This lets
+   kbd53 send keystrokes to the active field. Relaunch if macOS asks.
+6. The service starts when access is ready. If it shows **Stopped**, click
+   **Start**. [Try a correction](#try-a-correction), then close Settings
+   to leave kbd53 in the menu bar. Enable **Launch at login** if desired.
+
+Use ordinary keyboard layouts. The app skips unsupported input methods,
+Secure Input, detected protected fields, uncertain focus and typing with
+Caps Lock enabled. Field detection depends on the foreground app and can
+miss sensitive fields. **Pause kbd53 before entering sensitive data.** If
+a function key runs a system command, check its binding or try the Fn key.
+
+To use the CLI from this guide, add the app's executable directory to your
+current terminal session.
+
+```sh
+export PATH="/Applications/kbd53.app/Contents/MacOS:$PATH"
+kbd53 doctor
+kbd53 layouts
+```
+
+Before updating, choose **Quit kbd53** from the menu bar. Closing Settings
+keeps the app running. If access still fails after an update, quit kbd53
+again, remove the old entries under **Input Monitoring** and **Accessibility**,
+add `/Applications/kbd53.app` again and reopen it. Before removing the app,
+turn off **Launch at login** and revoke both permissions in System Settings.
+
+With just one keyboard enabled, **Layouts** and `kbd53 doctor` can still
+show its ID and whether it is active. Enable another keyboard and start
+the service to use correction. If an input method is active, switch to a
+regular keyboard layout first.
+
+## Try a correction
+
+1. In Settings, check that **Auto-correct** is on. Choose English (US)
+   or ABC as the active keyboard and click **Input test**.
+2. Type `ghbdtn` and press Space. You should see `привет` followed by a
+   space, with Russian active.
+3. Keep the cursor in the field. Press **Shift+Pause** on Linux or tap
+   **right Shift twice** on macOS. Undo restores `ghbdtn` and English.
+
+## Interface language
+
+Choose **System**, **Русский** or **English** in Settings. The GNOME menu,
+X11 tray and Mac menu bar follow your choice. With the service running,
+use `kbd53 language auto`, `kbd53 language ru` or `kbd53 language en` to
+save the same choice. Keyboard layouts and dictionaries stay unchanged.
+
+In `[general]`, `language` accepts `"auto"` (default), `"ru"` or `"en"`.
+Choosing **System** removes this optional key. In automatic mode kbd53
+uses the preferred languages from `NSLocale` on macOS. On Linux it reads
+the first nonempty value of `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` or `LANG`,
+in that order. It uses the first English or Russian entry in the list
+and falls back to English if neither appears.
+
+## Everyday use
+
+| Action | Linux default | macOS default |
+| --- | --- | --- |
+| Correct a selection or the last word | Pause | Double left Shift |
+| Undo the last correction | Shift+Pause | Double right Shift |
+| Change case in a selection | Unassigned | Unassigned |
+
+- **Auto-correct** enables automatic correction at a space or punctuation
+  mark. By default the detector looks for unambiguous words of at least
+  three letters. A short neighbour can be corrected too, as in `z [jxe` →
+  `я хочу`. If typing continues during a replacement, kbd53 can skip it.
+  Turn automatic correction off to work manually.
+- Choose **Double Shift**, F12 or Pause (F15 on Mac) for word correction.
+  Shift plus the chosen function key undoes a change. `kbd53 hotkey off`
+  disables the built-in word shortcut. Enable **Cycle layouts**
+  or run `kbd53 cycle on` to repeat the same gesture on the same word.
+  For example, `ghbdtn → привет → ghbdtn`. Undo restores one step and ends
+  the cycle. With `kbd53 cycle off` each word is corrected once.
+- You can correct the last word before or after a space, even after a long
+  pause or two accidental Caps Lock taps. After 15 seconds of inactivity
+  kbd53 forgets the phrase and retains the last word. Enter, Tab, moving
+  the caret, selecting, clicking elsewhere, editor commands and observed
+  focus changes clear the old context. Going back never restores a word.
+  Changes made by autocomplete or by an editor moving the caret on its
+  own may be invisible.
+- Use the GNOME menu to correct or undo at the caret. For global system
+  shortcuts, bind `kbd53 word`, `kbd53 case`, `kbd53 convert` (recent phrase)
+  or `kbd53 undo`. Keep the editor focused. Opening a terminal to issue a
+  command changes the context.
+- `kbd53 pause` clears input history and releases reserved shortcuts.
+  `kbd53 resume` restores operation. Stop the Linux service with `kbd53 quit`.
+
+### Edit selected text
+
+In `hello ghbdtn hello`, highlight `ghbdtn` and use your word shortcut.
+The result is `hello привет hello`. Selection takes priority over history.
+The app prefers the active layout if it can type the whole selection.
+If several other layouts imply different physical keys, choose the source
+layout and select again.
+
+For **Case…**, bind a different F12 or Pause (F15 on Mac), for example
+`kbd53 case-key F12`. This changes `Привет` to `ПРИВЕТ` or `HELLO!` to
+`hello!` without switching layouts. The active keyboard must be able to
+type both versions. Select again before another change. Use the normal
+undo shortcut to restore the exact original. `kbd53 case-key off` releases
+the case shortcut.
+
+Use a single editable line of up to 256 Unicode characters. The application
+must expose its selection. kbd53 checks the range again before typing over
+it and leaves the copy-and-paste clipboard alone. macOS uses Accessibility.
+GNOME can use the field's selection. X11 uses PRIMARY, and the GNOME
+fallback without the extension requires Xwayland. GTK selections made in
+reverse may require an already running AT-SPI service. Stale PRIMARY data
+can cause an edit to be skipped. Linux cannot always detect read-only text.
+Avoid terminal selections and multi-cursor editing.
+
+## Choose layouts, rules and applications
+
+**Layouts** shows the desktop order, variants and dictionary coverage.
+With US, German and Russian enabled, cycling can produce `Y → Z → Н → Y`.
+Some adjacent layouts produce identical text. To go straight from US to
+Russian, select that pair. German stays available in system settings.
+Click **Configure manual and auto separately** to edit each list. Use the
+preview to see both results without editing a document.
+
+- **Manual** applies to the last word, selection and cycling. Choose at
+  least two full IDs from `kbd53 layouts`, or leave the list empty for all
+  compatible layouts. Explicit switching and phrase conversion remain
+  separate. `kbd53 switch 1` uses the index printed by the service.
+- **Automatic** pairs work both ways. An empty list allows every pair.
+  A legacy `ru` selector includes Russian variants. `=ru` selects only the
+  standard keyboard. When variants disagree on the letter or separator,
+  the detector can leave a word alone.
+
+After changing the system layout list, its order or XKB options, reopen
+Settings. If the running service reports a changed layout list, click
+**Restart** beside **Keyboard layouts changed**. Resume first if paused.
+With an older service, use **Stop service** and **Start** to refresh the list.
+
+In **Rules**, choose **Keep unchanged** or a destination layout for a
+word or prefix. Matching ignores case. Any matching **Keep unchanged**
+rule wins. Among destination rules, an exact match wins, followed by the
+longest matching prefix. An exact destination rule can override a dictionary
+entry and the minimum word length. A missing destination or excluded pair
+leaves the text unchanged. The preview includes a valid draft. Click
+**Save** to apply changes. If someone edited the same settings on disk,
+the draft stays open for review.
+
+**Suggest an exception after two undos** is off by default. When enabled,
+undo the same automatic single-word correction twice with kbd53 to receive
+an offer in the menu and Settings. Review it in **Rules**. Acceptance saves
+an exact **Keep unchanged** rule across layouts. Dismissal leaves the file
+alone. The pending spelling expires after five minutes. Manual edits,
+combined phrases and the editor's own Undo command do not count.
+
+In **Apps**, click **Pick app**, focus the application once and return to
+Settings to confirm its ID and mode.
+
+| Mode | Automatic correction | Manual correction and undo |
+| --- | --- | --- |
+| Default mode | Follows **Auto-correct** | Available |
+| Manual only | Off | Available |
+| Disabled | Off | Off, with no input history |
+
+When the desktop provides no app ID, the strongest configured restriction
+applies. GNOME Wayland without the extension cannot identify apps. A
+blocklist then disables correction everywhere.
+
+**Remember layout until kbd53 exits** requires GNOME Wayland, the updated
+extension, XKB sources only and [per-window switching](https://help.gnome.org/gnome-help/keyboard-layouts.html)
+turned off. It remembers up to 64 app and layout IDs in memory. New input,
+a held key or a manual switch cancels an attempt. On X11 another client can
+change the layout during a switch, so kbd53 leaves layout memory to the
+desktop. On macOS use the system's
+[document input source setting](https://support.apple.com/guide/mac-help/mchl84525d76/mac).
+
+## Configuration, privacy and dictionaries
+
+Edit `~/.config/kbd53/config.toml`, then run `kbd53 reload`. See the
+[annotated example](examples/config.toml), also installed under
+`/usr/share/doc/kbd53/` by the Debian package. This Linux example sets
+the interface to English, limits corrections to US and Russian (Macintosh)
+and protects the literal spelling `ghbdtn`.
+
+```toml
+[general]
+language = "en"
+
+[layouts]
+manual = ["us", "ru+mac"]
+pairs = [["=us", "=ru+mac"]]
+
+[[rules.entries]]
+pattern = "ghbdtn"
+```
+
+Processing is local. The service holds recent input in memory. It requests
+selected text only on a manual gesture. Typed words and selections stay
+out of logs and network requests. Saved rules and app IDs live in the
+configuration file. With suggestions enabled, one spelling may be available
+to a client with access to the private control socket. Status contains an
+opaque offer ID. See [data handling](DESIGN.md#controls-and-privacy).
+
+The built-in lists cover English, Russian and German. Packages also include
+English and Russian Hunspell dictionaries from
+[wooorm/dictionaries](https://github.com/wooorm/dictionaries), read with
+[Spellbook](https://docs.rs/spellbook/latest/spellbook/). `make install-dicts`
+installs all three dictionaries for the current user. Add custom UTF-8 words
+one per line in `~/.local/share/kbd53/dicts/en.txt` or `ru.txt` and reload.
+Dictionary licenses accompany the files. Rust dependency notices are in
+`share/doc/kbd53/THIRD-PARTY-NOTICES` on Linux and `Contents/Resources/` on Mac.
+
+## Build from source
+
+Use the repository root or unpack `kbd53-9.4.0-source.tar.gz`. The project
+requires Rust and Cargo 1.85 or later, Make, Bash and Python 3. Cargo uses
+`Cargo.lock`. Packaging downloads two dictionaries and checks their SHA-256
+digests. An installed copy can run offline.
+
+| Command | Output in `dist/` |
+| --- | --- |
+| `make linux` | Debian package, portable Linux archive, source archive and checksums |
+| `make archive` | Linux archives without `dpkg-deb` |
+| `make macos` | Universal ZIP for Apple Silicon and Intel |
+| `make macos MACOS_ARCH=arm64` or `MACOS_ARCH=x86_64` | Single-architecture ZIP |
+| `make macos-dmg MACOS_ARCH=arm64` or `make macos-dmg` | ZIP and verified DMG on macOS |
+| `make package PLATFORM=all LINUX_GLIBC=2.39` | Linux packages, Universal Mac ZIP and checksums from a Linux host |
+| `make package-offline PLATFORM=all LINUX_GLIBC=2.39` | Same output using a populated Cargo cache, build tools and `target/dict-cache/` |
+
+For development use `make build PLATFORM=linux` or `make release PLATFORM=macos`.
+The equivalent script accepts `--linux`, `--macos`, `--all`, `--arch`,
+`--package`, `--offline`, `--output` and `--glibc`. For example, run
+`./scripts/build-release.sh --all --package --glibc 2.39 --offline --output dist`.
+Set `SOURCE_DATE_EPOCH` to a Unix timestamp for repeatable packaging.
+It defaults to the modification time of `Cargo.toml`. Override the Debian
+maintainer with `DEB_MAINTAINER`.
+
+### Linux build
+
+On x86-64 Ubuntu with [Rust](https://rustup.rs/) installed, run
 
 ```sh
 sudo apt install build-essential pkg-config libdbus-1-dev libxkbcommon-dev xkb-data \
   binutils dpkg python3 ca-certificates
 make linux
-(cd dist && sha256sum --check SHA256SUMS)
-sudo apt install ./dist/kbd53_9.3.0_amd64.deb
+make check-package PLATFORM=linux
 ```
 
-Дальше перейдите к [первому запуску](#первый-запуск-в-linux). Обычная сборка использует системную glibc. При упаковке скрипт вычисляет минимальную версию по всем трём исполняемым файлам и записывает её в зависимости `.deb`. На Ubuntu 26.04 без дополнительных параметров окну настроек требуется glibc 2.43.
-
-Чтобы собрать пакет для Ubuntu 24.04 на более новой системе, используйте [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild). Для установки инструментов в `target/tools/` нужны Rust 1.88+ и `python3-pip`. Если Zig 0.15.2 и cargo-zigbuild 0.23.0 уже есть в `PATH`, первую команду можно пропустить.
+To target Ubuntu 24.04 from a newer distribution, use Zig 0.15.2 and
+[cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) 0.23.0.
+Installing them locally in `target/tools/` requires Rust 1.88 or later and
+`python3-pip`. Skip the first command if they are already on `PATH`.
 
 ```sh
 make install-zigbuild
 make linux LINUX_GLIBC=2.39
 ```
 
-Для повторяемой упаковки задайте `SOURCE_DATE_EPOCH` в секундах Unix. По умолчанию используется время изменения `Cargo.toml`. Сопровождающий пакета Debian — `pkg <pkg@example.com>`. Для своей сборки можно задать `DEB_MAINTAINER`.
+### Mac build
 
-### macOS
-
-На Mac нужны Xcode Command Line Tools с `xcrun`, `lipo` и `codesign`. Установите [целевые платформы Rust](https://doc.rust-lang.org/rustc/platform-support/apple-darwin.html) и соберите приложение
+Install Xcode Command Line Tools on a Mac, then run
 
 ```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 make macos
 make check-macos
+make macos-dmg MACOS_ARCH=arm64
 ```
 
-В macOS `make build` и `make release` по умолчанию выбирают архитектуру компьютера. Команда `make ui` собирает локальное приложение этой архитектуры и открывает его через Launch Services.
+A single-architecture build needs only its Rust target. On Mac the development
+commands use the host architecture and `make ui` opens the app through Launch
+Services. A DMG requires Apple's `hdiutil`.
 
-**С Linux на Mac** нужны те же цели Rust, Clang, LLD, `llvm-ar`, `llvm-lipo` и локальный `MacOSX.sdk` с AppKit. В Ubuntu инструменты LLVM можно установить через `sudo apt install clang lld llvm`. Для другого расположения LLVM задайте `LLVM_BIN`. Пример для локального SDK
+**Cross-compiling from Linux** requires Clang, LLD, `llvm-ar`, `llvm-lipo`
+and a local Mac SDK with AppKit. Install the LLVM tools on Ubuntu with
+`sudo apt install clang lld llvm` and set `LLVM_BIN` for a custom location.
 
 ```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
@@ -156,61 +370,61 @@ make macos
 make check-macos
 ```
 
-Если установлен Darwin SDK для SwiftPM в `~/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk`, `SDKROOT` можно опустить. Скрипты не скачивают SDK и не включают его в ZIP. Архитектуры компонуются отдельно с `ld64.lld` и объединяются через `llvm-lipo`. Для локальной подписи на Linux используется `rcodesign`. Ключи разработчика для тестовой сборки не нужны.
+The scripts also detect the SwiftPM Darwin SDK at
+`~/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk`.
+With that installation, omit `SDKROOT`. The SDK stays on the build host.
+The scripts link each slice with `ld64.lld`, merge with `llvm-lipo` and sign
+with `rcodesign`. Linux checks package contents and signatures. See
+[Mac testing](TESTING.md#macos-checks) for native checks and permission tests.
 
-## Переносимый архив
+## Troubleshooting
 
-Положите `kbd53-9.3.0-linux-x86_64.tar.gz` рядом с `SHA256SUMS` и выполните
+1. In a graphical session run `kbd53 doctor` and `kbd53 status`. Check the
+   integration, layout order, enabled dictionaries and per-app mode. On Linux
+   check access to the keyboard and `/dev/uinput`. On Mac check permission
+   to monitor input, read the focused field and send edits in Settings.
+2. Try `kbd53 resume` and `kbd53 auto on`, then try the manual shortcut. Check
+   for a conflicting shortcut in the foreground app. A failed case-key
+   reservation leaves `kbd53 case` available for a system shortcut.
+3. On GNOME run `kbd53 extension --status`. For `OK off` run `kbd53 extension`.
+   Follow any sign-out prompt and restart kbd53. Enable user extensions in
+   GNOME if globally disabled. The extension targets GNOME Shell 45–50.
+4. GNOME Wayland without the extension needs exactly two XKB sources, IBus
+   and a supported system shortcut such as Super+Space. Three or more sources
+   require the extension. Native X11 supports up to four groups. Other Wayland
+   compositors and IMEs are unsupported. With Kanata, kbd53 uses the remapped
+   virtual keyboard. Devices reporting both keyboard and mouse events work.
+
+For a Linux debug log, stop the running service and start it in a terminal.
 
 ```sh
-sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf kbd53-9.3.0-linux-x86_64.tar.gz
-cd kbd53-9.3.0-linux-x86_64
-./bin/kbd53 configure
-./bin/kbd53-ui
+RUST_LOG=warn,kbd53d=debug,kbd53_app=debug,kbd53_linux=debug kbd53d
 ```
 
-Если потребуется повторный вход, выполните последнюю команду после входа. Для остальных команд в этом руководстве используйте `./bin/kbd53` вместо `kbd53`. Оставьте каталог на месте, пока пользуетесь его расширением или автозапуском.
+Review device names and paths before sharing diagnostics. For development
+checks, including `make verify`, mutation tests and isolated Chromium and
+GTK desktops, see [TESTING.md](TESTING.md).
 
-Для окна нужны системные библиотеки D-Bus, XKB, OpenGL и Wayland либо X11. На Ubuntu их можно установить командой
+## Upgrades and removal
 
-```sh
-sudo apt install libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0 xkb-data libgl1 libegl1 \
-  libwayland-client0 libx11-6 libxi6 libxrandr2 libxcursor1
-```
+Settings from 9.3.0 work without migration. Back up your file before editing.
+Before downgrading, restore the backup or remove `general.language`,
+`general.case_hotkey`, `layouts.manual`, `rules.entries`,
+`rules.suggest_exceptions`, `apps.manual_only` and `apps.remember_layout`.
+Replace `=` selectors in `layouts.pairs` with
+compatible legacy selectors. They may also match variants. For versions
+before 9.1, remove `general.cycle_word`.
 
-Для значка в X11 нужны поддержка StatusNotifier в панели и пакеты `python3-gi`, `gir1.2-gtk-3.0` и `gir1.2-ayatanaappindicator3-0.1`. В этом меню ручные команды показаны как подсказки, для исправления используйте клавиатуру.
+**On Linux**, stop the service with `kbd53 quit` and close Settings.
+After installing an update run `kbd53 configure` from the new installation.
+It updates a standard login entry. For a custom file, use
+`kbd53 --config /path/to/config.toml autostart on`. When moving from a
+portable copy to the Debian package, use `/usr/bin/kbd53 configure`. It
+checks both copies of the extension and leaves modified files in place.
+Sign out and back in after replacing the extension. Run `kbd53 version`
+to check the running service.
 
-## Если слово не исправилось
-
-1. Выполните `kbd53 doctor` из графического сеанса. Проверьте две раскладки. В Linux проверьте доступ к клавиатуре и `/dev/uinput`, на Mac откройте **Диагностику** в окне приложения. Если меняли список раскладок, перезапустите службу.
-2. Выполните `kbd53 status`. Значение `paused=true` означает паузу, `auto=false` — ручной режим. Команды `kbd53 resume` и `kbd53 auto on` возвращают автоисправление.
-3. В GNOME проверьте `kbd53 extension --status`. При `OK off` выполните `kbd53 extension` и следуйте подсказке о повторном входе. После подключения расширения перезапустите службу. Если расширения пользователя отключены в целом, включите их в GNOME.
-4. Если автоматическая замена не сработала, попробуйте **Pause** или выбранную клавишу. Проверьте конфликты с сочетаниями самого приложения. В GNOME с расширением и X11 свободные Pause либо F12 и их сочетание с Shift резервируются, пауза освобождает их.
-
-В GNOME без расширения для двух источников XKB требуется работающий IBus и настроенный Super+Пробел или поддерживаемая одиночная клавиша переключения. В этом режиме приложение и защищённые поля неизвестны. Другие композиторы Wayland и методы ввода IME не поддерживаются. Для расширения указаны GNOME Shell 45–50. В изолированных сеансах проверены версии 46.0 и 50.1 с библиотеками Ubuntu 24.04 и 26.04 соответственно.
-
-С Kanata свитчер использует виртуальную клавиатуру после переназначения клавиш. Устройства, которые передают одновременно клавиши и движения мыши, поддерживаются.
-
-## Настройки и словари
-
-Настройки можно менять в окне или в `~/.config/kbd53/config.toml`. Пример лежит в [examples/config.toml](examples/config.toml), в пакете — в `/usr/share/doc/kbd53/config.toml`. Чтобы исключить приложения, добавьте их идентификаторы из `kbd53 status` в `apps.blocklist`. Если список задан, а приложение определить нельзя, исправления блокируются.
-
-В разделе `[general]` параметр `cycle_word = true` включает перебор раскладок независимо от `auto` и `hotkey`. Изменения из окна и команды `kbd53 cycle` сохраняются сразу. После правок файла выполните `kbd53 reload`. Перед возвратом к версии 9.0 выключите опцию командой `kbd53 cycle off`, чтобы убрать незнакомый старой версии параметр.
-
-Встроенные списки проекта для английского, русского и немецкого находятся в `dicts/`. Пакеты Linux и macOS содержат дополнительные английский и русский словари Hunspell из [wooorm/dictionaries](https://github.com/wooorm/dictionaries). Их читает библиотека Rust [Spellbook](https://docs.rs/spellbook/latest/spellbook/). Лицензии лежат рядом со словарями. Уведомления для зависимостей Rust собраны в `THIRD-PARTY-NOTICES` в `share/doc/kbd53/` на Linux и `Contents/Resources/` внутри `kbd53.app` на Mac. Из дерева исходников можно отдельно установить все три словаря для текущего пользователя командой `make install-dicts`.
-
-Дополнительные слова запишите по одному на строку в файлах UTF-8 `~/.local/share/kbd53/dicts/ru.txt` и `en.txt`. Примените изменения командой `kbd53 reload`.
-
-Команды `kbd53 word`, `kbd53 convert` и `kbd53 undo` можно назначить на системные сочетания для исправления слова, фразы и отмены. Во время выполнения оставьте активным окно с текстом. Для просмотра и выбора раскладки есть `kbd53 layouts` и `kbd53 switch 1`.
-
-## Обновление и удаление в Linux
-
-Перед обновлением остановите службу через меню или `kbd53 quit` и закройте окно. После установки нового пакета либо переноса архива выполните `kbd53 configure` из новой установки. Команда обновит путь уже включённого стандартного автозапуска. Для автозапуска с собственным файлом настроек выполните `kbd53 --config /путь/к/config.toml autostart on`.
-
-При переходе на пакет из архива запустите `/usr/bin/kbd53 configure`. Программа проверит системную и пользовательскую копии расширения. Изменённые файлы оставит на месте и подскажет, что делать. После замены расширения выйдите из сеанса и войдите снова. Убедитесь, что работает новая версия, с помощью `kbd53 version`.
-
-Для удаления остановите службу и выполните команды **пока программа установлена**. Последняя нужна в GNOME, если вы включали расширение.
+Before uninstalling, run the applicable commands while the files are in place.
 
 ```sh
 kbd53 quit
@@ -218,29 +432,26 @@ kbd53 autostart off
 kbd53 extension --disable
 ```
 
-Если служба уже остановлена, первую команду можно пропустить. Пользовательская копия расширения удаляется только при успешной проверке файлов. Системное расширение удаляется вместе с пакетом.
+Skip `quit` if already stopped, and skip the last command outside GNOME.
+Only an unmodified user extension is removed automatically. The system
+extension is removed with the package. Check whether other programs such
+as Kanata need the device permissions before revoking them.
 
-Настройка доступа к устройствам выполняется отдельно от установки. Если вы хотите отозвать права, сначала убедитесь, что они были добавлены именно для kbd53 и больше не нужны Kanata или другим программам.
+- If `configure` installed the udev rule, compare it with the packaged copy
+  using `cmp /etc/udev/rules.d/99-kbd53-uinput.rules /usr/share/doc/kbd53/99-kbd53-uinput.rules`.
+  For the portable archive, the reference is under `./share/doc/kbd53/`.
+  Only if they match and the rule is unused, run
+  `sudo rm -- /etc/udev/rules.d/99-kbd53-uinput.rules` followed by
+  `sudo udevadm control --reload`.
+- If the user joined `input` solely for kbd53, use
+  `sudo gpasswd -d "$(id -un)" input`. Reboot for permission changes to apply.
 
-- Если `configure` создала `/etc/udev/rules.d/99-kbd53-uinput.rules`, сравните его командой `cmp /etc/udev/rules.d/99-kbd53-uinput.rules /usr/share/doc/kbd53/99-kbd53-uinput.rules`. Для архива образец находится в `./share/doc/kbd53/`. Только при совпадении и отсутствии других пользователей правила можно выполнить `sudo rm -- /etc/udev/rules.d/99-kbd53-uinput.rules` и `sudo udevadm control --reload`.
-- Если пользователь вошёл в группу `input` исключительно для kbd53, выполните `sudo gpasswd -d "$(id -un)" input`. Для применения изменений прав перезагрузите компьютер.
+Use `sudo apt remove kbd53` or delete the portable directory. Personal
+settings and dictionaries remain in `~/.config/kbd53` and `~/.local/share/kbd53`.
 
-Удалите пакет командой `sudo apt remove kbd53` или удалите папку распакованного архива. Личные настройки и словари остаются в `~/.config/kbd53` и `~/.local/share/kbd53`.
+## License
 
-## Диагностика и разработка
-
-Для диагностики в Linux остановите работающую службу и запустите её в терминале
-
-```sh
-RUST_LOG=warn,kbd53d=debug,kbd53_app=debug,kbd53_linux=debug kbd53d
-```
-
-В журнале видны обнаруженные устройства, способ переключения и результат исправления. Вводимые слова и коды клавиш не журналируются. Перед передачей журнала проверьте пути и названия устройств.
-
-Команды `make verify` и `make check-package`, проверка установки и изолированные испытания в GNOME, Chromium и X11 описаны в [TESTING.md](TESTING.md).
-
-## Лицензия
-
-Код и документация [kbsw](https://github.com/pkg-tool/kbsw) распространяются по [MIT + NO CLAUDE (MITNC-1.0)](LICENSE). Раздел 2 исключает Anthropic и связанных с ней лиц и системы, определённые в лицензии. Условия для независимых пользователей описаны в разделе 2(c).
-
-Автор проекта — `pkg <pkg@example.com>`. Сторонние библиотеки и словари Hunspell сохраняют свои лицензии.
+Copyright © 2026 `pkg <pkg@example.com>`. The project uses
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE). See section 2 for the Anthropic
+exclusion and section 2(c) for independent users. Third-party libraries
+and dictionaries retain their own licenses.

@@ -1,36 +1,72 @@
-# ~/.config/kbd53/config.toml
-# Любой параметр можно опустить. Для повторного чтения выполните kbd53 reload.
+## Use ~/.config/kbd53/config.toml or $XDG_CONFIG_HOME/kbd53/config.toml.
+## All settings are optional. This file keeps the defaults on 9.3.0 and 9.4.0.
+## On 9.4.0 uncomment the examples for your platform, then run kbd53 reload.
 
 [general]
-auto = true               # false — только ручное исправление
-# hotkey = "DoubleShift"  # DoubleShift, F12, Pause (F15 на Mac) или off
-# По умолчанию в Linux используется Pause, в macOS — DoubleShift.
-cycle_word = false        # повторное исправление меняет раскладку того же слова по кругу
-paused = false            # начать сеанс на паузе
+auto = true
+paused = false
+cycle_word = false          # Set true to cycle with repeated word shortcuts.
 log_level = "info"
 
+## Interface and menus only. Use "en", "ru" or "auto" (default, omitted).
+## Auto follows NSLocale on macOS. Linux checks LANGUAGE, LC_ALL, LC_MESSAGES
+## and LANG in order, using the first nonempty value. English is the fallback.
+## With the service running, kbd53 language auto restores the system choice.
+# language = "en"
+
+## The word shortcut defaults to "Pause" on Linux and "DoubleShift" on macOS.
+## Other choices include "F12" and "off". The Mac equivalent of Pause is "F15".
+# hotkey = "DoubleShift"
+## Selection case defaults to "off". Use a separate F12 or Pause (F15 on Mac).
+## Undo either action with Shift plus the word key or double right Shift.
+# case_hotkey = "F12"
+
 [detection]
-min_word_len = 3          # для авторежима
+min_word_len = 3            # Minimum for automatic dictionary matches.
 max_word_len = 64
-idle_reset_ms = 2000      # пауза посреди слова прерывает автоматическое исправление
-allow_retype = true       # false — только смена раскладки при срабатывании
+idle_reset_ms = 2000        # Reset automatic detection after this idle interval.
+allow_retype = true         # Set false to switch layouts without rewriting text.
 return_layout_after_retype = false
-switch_settle_ms = 250    # предельное ожидание подтверждения от рабочего стола
+switch_settle_ms = 250      # Maximum wait for the desktop to confirm a switch.
 
 [layouts]
-# Пустой список разрешает все пары. Для ограничения укажите базовые имена
-# раскладок или полные варианты. Пример для английской и русской Mac
-# pairs = [["us", "ru+mac"]]
-pairs = []
+## Both lists default to []. Use IDs from kbd53 layouts. On macOS use full
+## TIS input source IDs for enabled keyboard layouts. IMEs are unsupported.
+## Automatic pairs work both ways. An empty list allows all pairs.
+## "ru" includes variants. "=ru" matches only the standard Russian layout.
+# pairs = [["=us", "=ru+mac"]]  # Linux
+# pairs = [["=com.apple.keylayout.ABC", "=com.apple.keylayout.Russian"]]  # macOS
+## Manual word and selection correction follow desktop order. Pick at least
+## two distinct IDs to restrict them. An empty list includes every layout.
+# manual = ["us", "ru+mac"]  # Linux
+# manual = ["com.apple.keylayout.ABC", "com.apple.keylayout.Russian"]  # macOS
 
 [rules]
 dictionaries = ["en", "ru", "de"]
+## Suggestions default to false. Undo the same automatic correction twice
+## to get an offer. Accept it to save a rule.
+# suggest_exceptions = true
+## Entries default to []. Omit target to protect a word or prefix. Protection
+## wins over a target. Rules affect automatic correction and ignore case.
+# entries = [
+#   { pattern = "OpenAI" },
+#   { pattern = "dev", prefix = true, enabled = false },
+#   { pattern = "ghbdtn", target = "ru+mac" },  # Linux
+#   { pattern = "ghbdtn", target = "com.apple.keylayout.Russian" },  # macOS
+# ]
 
 [apps]
-# Идентификаторы приложений GNOME, WM_CLASS на X11 или Bundle ID на Mac
-# blocklist = ["org.gnome.Terminal", "Code"]
-blocklist = []
+## Both lists default to []. Use GNOME app IDs, X11 WM_CLASS or Mac bundle IDs.
+## Blocked apps keep their shortcuts and have no input history. Manual-only
+## apps still allow correction and undo. Unknown IDs take the strictest mode.
+# blocklist = ["org.gnome.Terminal", "com.apple.Terminal"]
+# manual_only = ["org.gnome.TextEditor", "com.apple.TextEdit"]
+## Layout memory defaults to false. It requires the updated GNOME Shell
+## extension on Wayland, XKB sources only and per-window=false.
+## macOS manages source changes between documents itself.
+# remember_layout = true  # Linux
 
 [ipc]
-# По умолчанию используется $XDG_RUNTIME_DIR/kbd53.sock, если задан XDG_RUNTIME_DIR
-# socket = "/run/user/1000/kbd53-custom.sock"
+## Empty uses $XDG_RUNTIME_DIR/kbd53.sock on Linux. macOS and the Linux
+## fallback use /tmp/kbd53-<uid>/kbd53.sock. Restart after changing this path.
+socket = ""
