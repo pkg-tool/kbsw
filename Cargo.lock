@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53"
-version = "9.7.3"
+version = "9.7.4"
 dependencies = [
  "clap",
  "kbd53-app",
@@ -1728,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53-app"
-version = "9.7.3"
+version = "9.7.4"
 dependencies = [
  "clap",
  "crossbeam-channel",
@@ -1738,6 +1738,7 @@ dependencies = [
  "kbd53-linux",
  "kbd53-platform",
  "libc",
+ "rustix 1.1.6",
  "spellbook",
  "tempfile",
  "thiserror 1.0.69",
@@ -1746,7 +1747,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53-config"
-version = "9.7.3"
+version = "9.7.4"
 dependencies = [
  "kbd53-i18n",
  "serde",
@@ -1759,11 +1760,11 @@ dependencies = [
 
 [[package]]
 name = "kbd53-core"
-version = "9.7.3"
+version = "9.7.4"
 
 [[package]]
 name = "kbd53-i18n"
-version = "9.7.3"
+version = "9.7.4"
 dependencies = [
  "libc",
  "serde",
@@ -1772,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53-linux"
-version = "9.7.3"
+version = "9.7.4"
 dependencies = [
  "dbus",
  "kbd53-core",
@@ -1786,7 +1787,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53-macos"
-version = "9.7.3"
+version = "9.7.4"
 dependencies = [
  "cc",
  "crossbeam-channel",
@@ -1803,7 +1804,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53-platform"
-version = "9.7.3"
+version = "9.7.4"
 dependencies = [
  "kbd53-core",
  "kbd53-i18n",
@@ -1812,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53-ui"
-version = "9.7.3"
+version = "9.7.4"
 dependencies = [
  "cc",
  "clap",
@@ -1833,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "kbd53d"
-version = "9.7.3"
+version = "9.7.4"
 dependencies = [
  "clap",
  "kbd53-app",

@@ -7,8 +7,8 @@ replaces the word with `привет`, keeps the space and switches to Russian.
 In the other direction, `руддщ` becomes `hello`. You can also fix an older
 word by selecting it and pressing your correction shortcut.
 
-This guide covers **9.7.3**. Check the version on the download page.
-The [release notes](releases/9.7.3.md) cover the changes since 9.4.0.
+This guide covers **9.7.4**. Check the version on the download page.
+The [release notes](releases/9.7.4.md) cover the changes since 9.4.0.
 Linux and macOS share the same Settings window.
 The [interface language](#interface-language) can be German, English or Russian.
 This guide uses the English labels. The [design study](UX-RESEARCH.md)
@@ -33,7 +33,7 @@ to the package you intend to install.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo apt install ./kbd53_9.7.3_amd64.deb
+sudo apt install ./kbd53_9.7.4_amd64.deb
 ```
 
 1. Add at least two XKB keyboards in system settings, for example English (US)
@@ -77,8 +77,8 @@ the local account check are available.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf kbd53-9.7.3-linux-x86_64.tar.gz
-cd kbd53-9.7.3-linux-x86_64
+tar -xzf kbd53-9.7.4-linux-x86_64.tar.gz
+cd kbd53-9.7.4-linux-x86_64
 ./bin/kbd53 configure
 ./bin/kbd53-ui
 ```
@@ -461,7 +461,7 @@ Dictionary licenses accompany the files. Rust dependency notices are in
 
 ## Build from source
 
-Use the repository root or unpack `kbd53-9.7.3-source.tar.gz`. The project
+Use the repository root or unpack `kbd53-9.7.4-source.tar.gz`. The project
 requires Rust and Cargo 1.85 or later, Make, Bash and Python 3.11+. Cargo uses
 `Cargo.lock`. Packaging downloads two dictionaries and checks their SHA-256
 digests. An installed copy can run offline.
@@ -576,7 +576,7 @@ GTK desktops, see [TESTING.md](TESTING.md).
 
 ## Upgrades and removal
 
-Settings from 9.3.0 through 9.7.2 work without migration. If you still see
+Settings from 9.3.0 through 9.7.3 work without migration. If you still see
 the old icon or language after updating the GNOME extension, sign out and
 back in.
 
@@ -586,7 +586,7 @@ back in.
 from the profile before launching the older version.
 
 **Going back to 9.4.0** with German selected requires one step first. Choose
-**System** in Settings or run `kbd53 language auto` while 9.7.3 is running.
+**System** in Settings or run `kbd53 language auto` while 9.7.4 is running.
 If you have already downgraded, remove `language = "de"` from `[general]`.
 
 **Going back to 9.3.0 or earlier** also requires removing newer settings.

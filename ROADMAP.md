@@ -1,5 +1,12 @@
 # kbsw roadmap
 
+## 9.7.4 · Service replies on macOS
+
+[Release notes](releases/9.7.4.md) · [Verification](TESTING.md#local-service-replies-in-974)
+
+- [x] Preserve a complete response when the service closes the connection
+  immediately. Reject partial replies and bound the whole read.
+
 ## 9.7.3 · Correction and settings reliability
 
 [Release notes](releases/9.7.3.md) · [Verification](TESTING.md#results-for-973)

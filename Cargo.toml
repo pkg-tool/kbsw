@@ -15,7 +15,7 @@ members = [
 default-members = ["bin/kbd53d", "bin/kbd53", "bin/kbd53-ui"]
 
 [workspace.package]
-version = "9.7.3"
+version = "9.7.4"
 edition = "2021"
 rust-version = "1.85"
 authors = ["pkg <pkg@example.com>"]
@@ -32,6 +32,7 @@ clap = { version = "4", features = ["derive"] }
 thiserror = "1"
 crossbeam-channel = "0.5"
 libc = "0.2"
+rustix = { version = "1.1", features = ["event", "net"] }
 dbus = "0.9.12"
 tempfile = "3.17"
 

@@ -2,7 +2,8 @@
 
 use std::cell::OnceCell;
 use std::fs;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -14,6 +15,9 @@ use crossbeam_channel::Sender;
 use kbd53_config::Hotkey;
 use kbd53_core::layout::LayoutId;
 use kbd53_i18n::{io_error, text, Language};
+use rustix::event::{poll, PollFd, PollFlags, Timespec};
+use rustix::io::Errno;
+use rustix::net::{recv, RecvFlags};
 use thiserror::Error;
 
 const MAX_REQUEST: usize = 256;
@@ -268,7 +272,7 @@ impl IpcListener {
             .name("kbd53-ipc".into())
             .spawn(move || {
                 while ready(&listener, &closed) {
-                    let mut client = match listener.accept() {
+                    let client = match listener.accept() {
                         Ok((client, _)) => client,
                         Err(error)
                             if matches!(
@@ -285,8 +289,7 @@ impl IpcListener {
                     if client.set_nonblocking(false).is_err() {
                         continue;
                     }
-                    match read_line(&mut client, MAX_REQUEST, IO_TIMEOUT)
-                        .and_then(|line| parse(&line))
+                    match read_line(&client, MAX_REQUEST, IO_TIMEOUT).and_then(|line| parse(&line))
                     {
                         // Check after reading the full line. A client may have
                         // started writing before a login or seat change.
@@ -318,20 +321,18 @@ impl IpcListener {
 
 // A listening socket cannot be shut down portably. Waking poll with a
 // private descriptor also works after the path was replaced or unlinked.
-#[allow(unsafe_code)]
 fn ready(listener: &UnixListener, closed: &UnixStream) -> bool {
-    let mut fds = [listener.as_raw_fd(), closed.as_raw_fd()].map(|fd| libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    });
+    let mut fds = [
+        PollFd::new(listener, PollFlags::IN),
+        PollFd::new(closed, PollFlags::IN),
+    ];
     loop {
-        // SAFETY: both descriptors and the two-element array are live throughout poll.
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } >= 0 {
-            return fds[1].revents == 0 && fds[0].revents & libc::POLLIN != 0;
-        }
-        if io::Error::last_os_error().kind() != ErrorKind::Interrupted {
-            return false;
+        match poll(&mut fds, None) {
+            Ok(_) => {
+                return fds[1].revents().is_empty() && fds[0].revents().contains(PollFlags::IN)
+            }
+            Err(Errno::INTR) => continue,
+            Err(_) => return false,
         }
     }
 }
@@ -346,18 +347,40 @@ impl Drop for IpcListener {
     }
 }
 
+// A peer may close immediately after writing a complete reply. Darwin can
+// reject setsockopt on that socket even though the reply is still readable.
+// Wait for data without changing socket options or the mode used for writes.
+fn read_chunk(stream: &UnixStream, chunk: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    let mut fds = [PollFd::new(stream, PollFlags::IN)];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        let wait = Timespec::try_from(remaining).map_err(|_| ErrorKind::InvalidInput)?;
+        match poll(&mut fds, Some(&wait)) {
+            Ok(0) => return Err(ErrorKind::TimedOut.into()),
+            Err(Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        // A hangup can arrive with the last bytes. Only recv can tell
+        // a complete message from an empty or truncated one.
+        match recv(stream, &mut *chunk, RecvFlags::DONTWAIT) {
+            Ok((count, _)) => return Ok(count),
+            Err(Errno::AGAIN | Errno::INTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 // Bound the whole message, even when a peer drips one byte per read.
-fn read_line(stream: &mut UnixStream, limit: usize, timeout: Duration) -> Result<String, IpcError> {
+fn read_line(stream: &UnixStream, limit: usize, timeout: Duration) -> Result<String, IpcError> {
     let deadline = Instant::now() + timeout;
     let mut line = Vec::new();
     let mut chunk = [0; 512];
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(io::Error::from(ErrorKind::TimedOut).into());
-        }
-        stream.set_read_timeout(Some(remaining))?;
-        let count = stream.read(&mut chunk)?;
+        let count = read_chunk(stream, &mut chunk, deadline)?;
         if count == 0 {
             return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
         }
@@ -459,7 +482,7 @@ pub fn send(socket: &Path, line: &str) -> Result<String, IpcError> {
     let mut client = UnixStream::connect(socket)?;
     client.set_write_timeout(Some(IO_TIMEOUT))?;
     client.write_all(format!("{line}\n").as_bytes())?;
-    let reply = read_line(&mut client, MAX_RESPONSE, RESPONSE_TIMEOUT)?;
+    let reply = read_line(&client, MAX_RESPONSE, RESPONSE_TIMEOUT)?;
     let reply = reply.trim();
     if !matches!(reply.split_ascii_whitespace().next(), Some("OK" | "ERR")) {
         return Err(IpcError::Malformed(text::ipc_reply().into()));
@@ -479,6 +502,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn buffered_reply_survives_peer_close_across_chunks() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let reply = format!("OK {}", "abc".repeat(512));
+        writeln!(server, "{reply}").unwrap();
+        drop(server);
+        assert_eq!(read_line(&client, MAX_RESPONSE, IO_TIMEOUT).unwrap(), reply);
+    }
+
+    #[test]
+    fn incomplete_messages_distinguish_timeout_from_peer_close() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.write_all(b"OK partial").unwrap();
+        assert!(matches!(
+            read_line(&client, MAX_RESPONSE, Duration::from_millis(20)),
+            Err(IpcError::Io(e)) if e.kind() == ErrorKind::TimedOut
+        ));
+        assert_eq!(client.read_timeout().unwrap(), None);
+        server.write_all(b"OK partial").unwrap();
+        drop(server);
+        assert!(matches!(
+            read_line(&client, MAX_RESPONSE, IO_TIMEOUT),
+            Err(IpcError::Io(e)) if e.kind() == ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
     fn older_service_explains_how_to_enable_a_new_language() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("old.sock");
@@ -490,7 +539,7 @@ mod tests {
             ] {
                 let (mut client, _) = server.accept().unwrap();
                 assert_eq!(
-                    read_line(&mut client, MAX_REQUEST, IO_TIMEOUT).unwrap(),
+                    read_line(&client, MAX_REQUEST, IO_TIMEOUT).unwrap(),
                     "LANGUAGE de"
                 );
                 writeln!(client, "{reply}").unwrap();

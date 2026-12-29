@@ -1,4 +1,4 @@
-# Testing kbd53 9.7.3
+# Testing kbd53 9.7.4
 
 Run commands from the repository root. Start with [build and package checks](#build-and-package-checks).
 For input handling, use the [isolated Linux desktops](#isolated-linux-desktops)
@@ -70,7 +70,7 @@ dpkg database. Set
 `KBD_TEST_PREVIOUS_DEB` to a trusted older package to test an upgrade.
 The host's groups, device permissions and desktop settings stay unchanged.
 
-To check reproducibility, extract `dist/kbd53-9.7.3-source.tar.gz` into an empty
+To check reproducibility, extract `dist/kbd53-9.7.4-source.tar.gz` into an empty
 directory. Repeat `make package` with the same `PLATFORM`, `LINUX_GLIBC` and
 `MACOS_ARCH` and compare `dist/SHA256SUMS` with the original. Match the compiler,
 system libraries and packaging tools. Set the same `SOURCE_DATE_EPOCH` when
@@ -223,6 +223,16 @@ Set `CARGO_MUTANTS_JOBS=3` to use three workers. The script uses a temporary
 home directory and clears desktop environment variables. Find `missed.txt`,
 `caught.txt`, `unviable.txt`, `timeout.txt` and `outcomes.json` in
 `target/verification/mutants.out/` after a run.
+
+### Local service replies in 9.7.4
+
+Run `cargo test --locked -p kbd53-app --lib ipc::`. A fast peer may close
+before the first read. Check a multi-chunk reply buffered before close,
+an incomplete line at EOF and a partial command from a stalled peer.
+Waiting uses one deadline for the entire message. The tests also check
+that waiting leaves the read timeout untouched. On macOS, changing a
+socket option after shutdown can fail even with a complete reply pending.
+See [XNU socket options](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_socket.c#L4491-L4497).
 
 ### Results for 9.7.3
 
@@ -615,7 +625,7 @@ These are manual acceptance steps. Use a separate account and an empty
 TextEdit document. Test on Apple Silicon and repeat the Universal build on
 Intel when available. Record each result separately from CI and simulation.
 
-For 9.7.3, repeat the [session and undo tests](#session-and-undo-regressions)
+For 9.7.4, repeat the [session and undo tests](#session-and-undo-regressions)
 in TextEdit. Try user switching, sleep, a simple screen lock without sleep
 and a permission change separately. Test the same document after return
 and a second field in the same app. Check a multi-batch replacement
@@ -691,7 +701,7 @@ Never use a real password for these checks.
 
 ```sh
 work=$(mktemp -d)
-dpkg-deb -x dist/kbd53_9.7.3_amd64.deb "$work"
+dpkg-deb -x dist/kbd53_9.7.4_amd64.deb "$work"
 KBD53_TEST_DICTS="$work/usr/share/kbd53/dicts" \
   cargo test --locked -p kbd53-app --test real_words -- --nocapture
 ```
@@ -742,7 +752,7 @@ scripts/test-desktop.sh wayland-four
 scripts/test-desktop.sh wayland-settings
 scripts/test-desktop.sh wayland-memory
 scripts/test-desktop.sh x11
-KBD_TEST_PACKAGE="$PWD/dist/kbd53-9.7.3-linux-x86_64.tar.gz" \
+KBD_TEST_PACKAGE="$PWD/dist/kbd53-9.7.4-linux-x86_64.tar.gz" \
   scripts/test-desktop.sh wayland
 ```
 
@@ -863,7 +873,7 @@ desktop-specific shortcut conflicts separately on a test machine.
 
 ## Input recovery and technical text
 
-For 9.7.3, run `scripts/test-desktop.sh wayland` and repeat with `x11`.
+For 9.7.4, run `scripts/test-desktop.sh wayland` and repeat with `x11`.
 Use the isolated [login service](tests/desktop/session.py) for sustained
 and brief login changes. The test checks the daemon's open evdev files and
 the number of unread bytes during restrictions. Simulate a second graphical
