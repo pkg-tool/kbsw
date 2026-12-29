@@ -234,6 +234,19 @@ that waiting leaves the read timeout untouched. On macOS, changing a
 socket option after shutdown can fail even with a complete reply pending.
 See [XNU socket options](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/uipc_socket.c#L4491-L4497).
 
+The boundary tests cover an exact byte limit, a multibyte character
+crossing that limit, and a pending connection when shutdown is already
+signalled. These four isolated tests caught 18 mutations. One other
+mutation failed to compile. Running the listener tests in isolation
+also avoids hanging unrelated tests when a mutant ignores shutdown.
+
+```sh
+./scripts/test-mutants.sh -p kbd53-app -f crates/kbd53-app/src/ipc.rs \
+  -F 'read_chunk|read_line|\bready\b' --cargo-test-arg=--lib --cargo-test-arg=-- \
+  --cargo-test-arg=ipc::tests::buffered_reply --cargo-test-arg=ipc::tests::line_limit \
+  --cargo-test-arg=ipc::tests::incomplete_messages --cargo-test-arg=ipc::tests::shutdown_wins
+```
+
 ### Results for 9.7.3
 
 The first pass exposed seven gaps, including repeated cycle commands,

@@ -511,6 +511,34 @@ mod tests {
     }
 
     #[test]
+    fn line_limit_counts_bytes_across_reads_but_excludes_the_newline() {
+        let line = "x".repeat(512);
+        for suffix in ["", "y", "yz", "é"] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            writeln!(server, "{line}{suffix}").unwrap();
+            drop(server);
+            let result = read_line(&client, line.len() + 1, IO_TIMEOUT);
+            if suffix.len() <= 1 {
+                assert_eq!(result.unwrap(), format!("{line}{suffix}"));
+            } else {
+                assert!(matches!(result, Err(IpcError::Malformed(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_wins_when_a_client_is_already_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("waiting.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (stop, closed) = UnixStream::pair().unwrap();
+        let _client = UnixStream::connect(&path).unwrap();
+        assert!(ready(&listener, &closed));
+        drop(stop);
+        assert!(!ready(&listener, &closed));
+    }
+
+    #[test]
     fn incomplete_messages_distinguish_timeout_from_peer_close() {
         let (client, mut server) = UnixStream::pair().unwrap();
         server.write_all(b"OK partial").unwrap();
