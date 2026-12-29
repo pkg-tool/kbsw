@@ -60,33 +60,47 @@ def doctor(binary, home, profile):
 
 
 def check(binary, home):
-    # With no listener, doctor returns failure even after a successful TIS query.
-    output, _ = doctor(binary, home, PROFILE)
-    if "Служба не отвечает (private.sock)" not in output or "Автоисправление (пары)" not in output:
-        sys.exit("FAIL doctor did not report the configured pairs and private socket")
-    order = re.search(r"^Порядок \(([1-9][0-9]*)\): .+\.$", output, re.MULTILINE)
-    if not order:
-        sys.exit("FAIL doctor did not enumerate any usable TIS keyboard layouts")
-    count = int(order.group(1))
-    if count == 1 and "Добавьте хотя бы две раскладки" not in output:
-        sys.exit("FAIL doctor did not explain how to enable a second input source")
-    english, _ = doctor(binary, home, PROFILE.replace('language = "ru"', 'language = "en"'))
-    if ("Service unavailable (private.sock)" not in english or "Auto-correction pairs" not in english
-            or f"Layout order ({count}):" not in english or "Служба" in english):
-        sys.exit("FAIL English diagnostics did not match the same TIS layouts and service")
-    if count == 1 and "Add at least two input sources" not in english:
-        sys.exit("FAIL English setup instructions for a single input source are missing")
+    # Independent anchors catch untranslated output even if a catalog entry
+    # exists. Only the interface language changes between these queries.
+    cases = {
+        "de": ("Dienst nicht erreichbar", "Paare für die Autokorrektur",
+               "Reihenfolge der Belegungen", "Fügen Sie mindestens zwei Eingabequellen hinzu"),
+        "en": ("Service unavailable", "Auto-correction pairs",
+               "Layout order", "Add at least two input sources"),
+        "ru": ("Служба не отвечает", "Автоисправление (пары)",
+               "Порядок", "Добавьте хотя бы две раскладки"),
+    }
+    layouts = None
+    for code, (offline, pairs, order, setup) in cases.items():
+        profile = PROFILE.replace('language = "ru"', f'language = "{code}"')
+        output, _ = doctor(binary, home, profile)
+        if f"{offline} (private.sock)" not in output or pairs not in output:
+            sys.exit(f"FAIL doctor did not report the configured pairs and private socket ({code})")
+        if any(other[0] in output for key, other in cases.items() if key != code):
+            sys.exit(f"FAIL mixed diagnostic languages ({code})")
+        result = re.search(rf"^{re.escape(order)} \(([1-9][0-9]*)\): (.+)\.$", output, re.MULTILINE)
+        if not result:
+            sys.exit(f"FAIL doctor did not enumerate any usable TIS keyboard layouts ({code})")
+        if layouts is not None and result.groups() != layouts:
+            sys.exit(f"FAIL changing the interface language changed the TIS layout list ({code})")
+        layouts = result.groups()
+        if layouts[0] == "1" and setup not in output:
+            sys.exit(f"FAIL missing setup guidance for a single input source ({code})")
+        print(f"PASS kbd53 doctor read {layouts[0]} TIS layouts ({code})")
 
     conflict = PROFILE.replace('"DoubleShift"', '"F15"')
     malformed = PROFILE.replace('"Kbd53PrivateWord"', '"Kbd53PrivateWord')
-    for profile, reason in [
-        (conflict, "general.hotkey and general.case_hotkey"),
-        (malformed, "failed to parse config"),
+    # A conflict preserves the readable Russian preference. With malformed
+    # TOML the system language applies, even outside an English CI machine.
+    for profile, reasons in [
+        (conflict, ("Назначьте разные клавиши для general.hotkey и general.case_hotkey",)),
+        (malformed, ("failed to parse config", "Не удалось разобрать файл настроек",
+                     "Fehler beim Einlesen der Konfigurationsdatei")),
     ]:
         output, error = doctor(binary, home, profile)
-        if output or reason not in error:
+        if output or not any(reason in error for reason in reasons):
             sys.exit("FAIL doctor did not reject invalid preferences before the desktop query")
-    print(f"PASS kbd53 doctor read {count} TIS layouts in English and Russian and protected private settings")
+    print("PASS kbd53 doctor protected private settings")
     try:
         ui = subprocess.run(
             [binary.with_name("kbd53-ui"), "--check-ui"],
@@ -96,9 +110,13 @@ def check(binary, home):
         sys.exit("FAIL kbd53-ui did not finish its native window check")
     if ui.returncode or b"PASS kbd53-ui rendered all settings pages" not in ui.stdout:
         sys.exit(f"FAIL native window check on macOS (exit {ui.returncode})")
-    if b"PASS AppKit menu refresh, pause and restart" not in ui.stdout:
-        sys.exit("FAIL native menu actions were not checked")
-    print("PASS AppKit menu refresh, pause and restart in Russian and English")
+    for code in cases:
+        if f"PASS kbd53-ui rendered all settings pages ({code})".encode() not in ui.stdout.splitlines():
+            sys.exit(f"FAIL settings were not checked ({code})")
+        message = f"PASS AppKit menu refresh, pause and restart ({code})"
+        if message.encode() not in ui.stdout.splitlines():
+            sys.exit(f"FAIL native menu actions were not checked ({code})")
+        print(message)
     print("PASS kbd53-ui rendered all settings pages on macOS")
 
 

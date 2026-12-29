@@ -21,7 +21,12 @@ NOTICES = ROOT / "scripts" / "notices"
 # https://github.com/rust-windowing/gl-rs/blob/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE
 # dispatch 0.2.0 declares MIT and the same author as the original objc2 license.
 # profiling, zune and newer generated objc2 bindings also offer Apache-2.0.
-APACHE_FALLBACK = {"gl_generator", "khronos_api", "profiling", "zune-core", "zune-jpeg"}
+# AccessKit and atspi-proxies omit workspace license files from their crates.
+APACHE_FALLBACK = {
+    "gl_generator", "khronos_api", "profiling", "zune-core", "zune-jpeg",
+    "accesskit", "accesskit_atspi_common", "accesskit_consumer", "accesskit_macos",
+    "accesskit_unix", "accesskit_winit", "atspi-proxies",
+}
 OBJC2_REPO = "https://github.com/madsmtm/objc2"
 
 # The standalone OFL and Ubuntu license texts omit the copyright lines.
@@ -63,6 +68,7 @@ MARKERS = {
     "BSD-3-Clause": "Redistribution and use",
     "ISC": "Permission to use, copy, modify",
     "Unicode-3.0": "UNICODE LICENSE V3",
+    "Zlib": "This notice may not be removed or altered from any source distribution.",
 }
 
 
@@ -116,6 +122,8 @@ def license_files(package, root):
     choices = re.split(r"\s*(?:/|\bOR\b)\s*", expression or "")
     if "Apache-2.0" in choices and (name in APACHE_FALLBACK or repo == OBJC2_REPO):
         return {NOTICES / "Apache-2.0.txt": "Apache-2.0"}
+    if name == "foldhash" and expression == "Zlib":
+        return {"LICENSE": expression}
     if name == "spellbook" and expression == "MPL-2.0":
         return {"LICENSE": expression}
     if expression in ("ISC", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "Unicode-3.0"):
@@ -131,6 +139,12 @@ def license_files(package, root):
         if (repo.partition("/tree/")[0] == "https://github.com/emilk/egui"
                 and package["version"] == "0.31.1"):
             return {NOTICES / "egui-MIT.txt": "MIT"}
+        # zbus_xml 4.0.0 omits its MIT license. Its sibling zbus_names 3.0.0
+        # publishes the text from the same zbus workspace revision,
+        # 25876f399b068749c337374505c35e92dc9e5872.
+        if (name == "zbus_xml" and package["version"] == "4.0.0"
+                and repo == "https://github.com/dbus2/zbus/"):
+            return {NOTICES / "zbus-MIT.txt": "MIT"}
         if repo == OBJC2_REPO or (
             name == "dispatch" and package["version"] == "0.2.0"
             and repo == "http://github.com/SSheldon/rust-dispatch"
@@ -226,8 +240,9 @@ def notices(package):
         if not path.is_file():
             raise ValueError(f"{name}: missing {filename}")
         text = path.read_text(encoding="utf-8").rstrip()
+        disclaimer = "AS-IS" if files.get(filename) == "Zlib" else "AS IS"
         if not text or (filename in files and
-                        (MARKERS[files[filename]] not in text or "AS IS" not in text.upper())):
+                        (MARKERS[files[filename]] not in text or disclaimer not in text.upper())):
             raise ValueError(f"{name}: incomplete {filename}")
         label = path.name if path.parent == NOTICES else filename
         parts.append(f"{label}\n\n{text}")
@@ -258,6 +273,12 @@ def main():
         raise ValueError("sctk-adwaita: missing shared SIL Open Font License text")
     platform = "Linux x86_64" if target == LINUX else "macOS"
     sections = [f"kbd53 third-party notices\nRust dependencies for {platform}, including build tools"]
+    inter = ROOT / "bin/kbd53-ui/assets/inter"
+    license_text = (inter / "LICENSE.txt").read_text(encoding="utf-8")
+    if "The Inter Project Authors" not in license_text or "SIL Open Font License" not in license_text:
+        raise ValueError("missing Inter copyright or license")
+    sections.append("Inter 4.1 (Regular and SemiBold)\nhttps://github.com/rsms/inter/releases/tag/v4.1\n\n"
+                    + license_text.strip())
     sections.extend(notices(p) for p in packages)
     output = ("\n\n" + "=" * 72 + "\n\n").join(sections) + "\n"
     if any(str(path) + "/" in output for path in (ROOT, Path.home()) if path.parent != path):

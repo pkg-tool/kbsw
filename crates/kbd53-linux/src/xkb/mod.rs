@@ -4,8 +4,9 @@ use std::ffi::{c_char, c_uint, c_void, CStr};
 use std::ptr::{self, NonNull};
 
 use kbd53_core::layout::LayoutMap;
+use kbd53_platform::input::typing_codes;
 
-use crate::ioc::{KEY_LEFTSHIFT, KEY_SPACE};
+use crate::ioc::KEY_LEFTSHIFT;
 
 // The evdev XKB rules reserve keycodes 0–7.
 const XKB_OFFSET: u32 = 8;
@@ -88,14 +89,7 @@ impl Drop for State {
 pub(super) fn compile(layout: &CStr, variant: Option<&CStr>) -> Option<LayoutMap> {
     let mut state = State::new(layout, variant)?;
     let mut map = LayoutMap::new();
-    // Main rows plus Space, ISO and international keys. Keypad characters
-    // depend on Num Lock and cannot be replayed safely from Shift alone.
-    let keys = (2..=13)
-        .chain(16..=27)
-        .chain(30..=41)
-        .chain(43..=53)
-        .chain([u32::from(KEY_SPACE), 86, 89, 124]);
-    for code in keys {
+    for code in typing_codes() {
         let plain = state.character(code);
         state.set_shift(true);
         let shifted = state.character(code);

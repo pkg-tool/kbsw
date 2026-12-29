@@ -7,13 +7,14 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use kbd53_i18n::{io_error, text};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum SingletonError {
-    #[error("kbd53d is already running (PID {pid})")]
+    #[error("{}", text::service_running_pid(.pid))]
     AlreadyRunning { pid: u32 },
-    #[error("cannot lock {path}: {source}")]
+    #[error("{}", text::service_lock_failed(io_error(.source), .path.display()))]
     Io { path: PathBuf, source: io::Error },
 }
 
@@ -55,9 +56,7 @@ pub fn acquire(path: &Path) -> Result<File, SingletonError> {
         .map_err(error)?;
     let meta = file.metadata().map_err(error)?;
     if !meta.is_file() || meta.uid() != uid() || meta.nlink() != 1 {
-        return Err(error(io::Error::other(
-            "expected a private, regular lock file",
-        )));
+        return Err(error(io::Error::other(text::service_lock_invalid())));
     }
     // Rust 1.85 lacks File::try_lock. Linux ties flock to this open file.
     // SAFETY: the descriptor is valid for the duration of the call.

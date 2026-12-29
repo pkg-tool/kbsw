@@ -14,6 +14,7 @@ mod xkb;
 pub use autolaunch::XdgAutoLaunch;
 pub use evdev::EvdevReader;
 pub use uinput::UinputInjector;
+pub use window::SessionAccess;
 
 /// Name of our virtual uinput device. evdev readers use it for
 /// self-filtering.

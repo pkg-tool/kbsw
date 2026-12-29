@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import platform
 import plistlib
-import re
 import shutil
 import stat
 import struct
@@ -17,8 +16,9 @@ import sys
 import tempfile
 import zipfile
 
+from workspace_version import MANIFEST, workspace_version
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = MANIFEST.parent
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
 ARCHES = {"arm64": "aarch64-apple-darwin", "x86_64": "x86_64-apple-darwin"}
 NATIVE = platform.system() == "Darwin"
@@ -56,14 +56,8 @@ def sign(app, epoch):
         # test-macos.py checks CodeDirectory pages without requiring a certificate.
 
 
-def make_app(stage, version, triples, args):
-    app = stage / "kbd53.app"
-    contents = app / "Contents"
-    resources = contents / "Resources"
-    binaries = contents / "MacOS"
-    resources.mkdir(parents=True)
-    binaries.mkdir()
-    plist = {
+def app_info(version):
+    return {
         "CFBundleName": "kbd53",
         "CFBundleDisplayName": "kbd53",
         "CFBundleIdentifier": "io.github.kbd53.ui",
@@ -72,13 +66,27 @@ def make_app(stage, version, triples, args):
         "CFBundlePackageType": "APPL",
         "CFBundleShortVersionString": version,
         "CFBundleVersion": version,
-        "CFBundleDevelopmentRegion": "ru",
+        "CFBundleDevelopmentRegion": "en",
+        # Interface catalogs are compiled into Rust, independently of the
+        # correction dictionaries installed under Contents/Resources.
+        "CFBundleLocalizations": sorted(
+            p.stem for p in (ROOT / "crates/kbd53-i18n/locales").glob("*.toml")
+        ),
         "LSMinimumSystemVersion": "12.0",
         "LSUIElement": True,
         "NSHighResolutionCapable": True,
         "NSHumanReadableCopyright": "Copyright (c) 2026 pkg",
     }
-    (contents / "Info.plist").write_bytes(plistlib.dumps(plist))
+
+
+def make_app(stage, version, triples, args):
+    app = stage / "kbd53.app"
+    contents = app / "Contents"
+    resources = contents / "Resources"
+    binaries = contents / "MacOS"
+    resources.mkdir(parents=True)
+    binaries.mkdir()
+    (contents / "Info.plist").write_bytes(plistlib.dumps(app_info(version)))
     for name in ("kbd53", "kbd53-ui"):
         paths = [TARGET / triple / "release" / name for triple in triples]
         out = binaries / name
@@ -135,9 +143,8 @@ def main():
                         help="include the preceding Linux package checksums")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    manifest = ROOT / "Cargo.toml"
-    version = re.search(r'^version\s*=\s*"(\d+\.\d+\.\d+)"', manifest.read_text(), re.M)[1]
-    epoch = int(os.environ.get("SOURCE_DATE_EPOCH", manifest.stat().st_mtime))
+    version = workspace_version()
+    epoch = int(os.environ.get("SOURCE_DATE_EPOCH", MANIFEST.stat().st_mtime))
     timestamp = datetime.datetime.fromtimestamp(max(epoch, 315532800), datetime.timezone.utc)
     triples = list(ARCHES.values()) if args.arch == "universal" else [ARCHES[args.arch]]
     name = f"kbd53-{version}-macos-{args.arch}.zip"

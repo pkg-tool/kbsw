@@ -3,9 +3,37 @@ use std::error::Error;
 use std::fs;
 
 use kbd53_config::{
-    load, set_apps, set_auto, set_layouts, set_rules, AppMode, AppsConfig, Config, Hotkey,
-    LayoutsConfig, Rule, RulesConfig,
+    load, set_apps, set_auto, set_layouts, set_rules, set_short_words, AppMode, AppsConfig, Config,
+    Hotkey, LayoutsConfig, Rule, RulesConfig,
 };
+
+#[test]
+fn short_words_is_opt_in_and_disabling_restores_the_legacy_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let file = Some(path.as_path());
+    set_short_words(file, false).unwrap();
+    assert!(!path.exists());
+
+    let original = "[general]\nauto = false # manual only\ncycle_word = true\n";
+    fs::write(&path, original).unwrap();
+    let previous = load(file).unwrap().general;
+    assert!(!previous.short_words);
+    set_short_words(file, true).unwrap();
+    let enabled = load(file).unwrap().general;
+    assert!(enabled.short_words && !enabled.auto && enabled.cycle_word);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{original}short_words = true\n")
+    );
+    set_short_words(file, false).unwrap();
+    assert_eq!(load(file).unwrap().general, previous);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    fs::write(&path, format!("{original}short_words = false\n")).unwrap();
+    set_short_words(file, false).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
 
 #[test]
 fn language_follows_the_desktop_unless_explicitly_saved() {
@@ -15,7 +43,11 @@ fn language_follows_the_desktop_unless_explicitly_saved() {
     let original = "# legacy\n[general]\nauto = false # leave this alone\n";
     fs::write(&path, original).unwrap();
     assert_eq!(load(file).unwrap().general.language, Language::System);
-    for language in [Language::English, Language::Russian, Language::System] {
+    for language in kbd53_i18n::LANGUAGES
+        .iter()
+        .copied()
+        .chain([Language::System])
+    {
         kbd53_config::set_language(file, language).unwrap();
         let cfg = load(file).unwrap();
         assert_eq!(cfg.general.language, language);
@@ -23,9 +55,17 @@ fn language_follows_the_desktop_unless_explicitly_saved() {
         assert!(fs::read_to_string(&path).unwrap().starts_with(original));
     }
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    for language in kbd53_i18n::LANGUAGES {
+        let upper = language.code().to_ascii_uppercase();
+        fs::write(&path, format!("{original}language = '{upper}'")).unwrap();
+        assert_eq!(load(file).unwrap().general.language, *language);
+        kbd53_config::set_language(file, *language).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains(language.code()));
+    }
     fs::write(&path, format!("{original}language = 'private-token'")).unwrap();
     let error = load(file).unwrap_err().to_string();
     assert!(error.contains("language"));
+    assert!(error.contains(&kbd53_i18n::CODES.join(", ")));
     assert!(!error.contains("private-token"));
 }
 
@@ -60,9 +100,11 @@ fn export_omits_default_switches_and_restores_disabled_rules_and_case_keys() {
     let saved = toml::to_string(&cfg).unwrap();
     assert!(!saved.contains("language"));
     assert!(!saved.contains("case_hotkey"));
+    assert!(!saved.contains("short_words"));
     assert!(!saved.contains("enabled"));
 
     cfg.general.case_hotkey = Hotkey::F12;
+    cfg.general.short_words = true;
     cfg.rules.entries[0].enabled = false;
     let restored: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
     assert_eq!(restored.general, cfg.general);
@@ -420,12 +462,18 @@ fn toml_errors_do_not_expose_input_in_display_debug_or_sources() {
         "[[rules.entries]]\npattern = 'SecretMarker'\nprefix = 'bad'",
         "[rules]\nentries = [{pattern='ёж', enabled='SecretMarker'}]",
         "[rules]\nSecretMarker = true",
+        "[model]\nSecretMarker = ]",
+        "[ipc]\nsocket = ['/private/SecretMarker.sock']",
         "[general]\nhotkey = 'SecretMarker'",
+        "[general]\nshort_words = 'SecretMarker'",
     ] {
         fs::write(&path, invalid).unwrap();
         let err = load(file).unwrap_err();
         if invalid.contains("prefix") {
             assert!(err.to_string().contains("prefix"));
+        }
+        if invalid.contains("short_words") {
+            assert!(err.to_string().contains("short_words"));
         }
         if invalid.contains("enabled") {
             assert!(

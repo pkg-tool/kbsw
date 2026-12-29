@@ -7,19 +7,20 @@ import os
 from pathlib import Path
 import re
 import sys
-import tomllib
 from urllib.request import Request, urlopen
+
+from workspace_version import MANIFEST, workspace_version
 
 REPO = "pkg-tool/kbsw"
 MARKER = "<!-- kbsw automated release -->"
-NOTES_DIR = Path(__file__).resolve().parents[1] / "releases"
+NOTES_DIR = MANIFEST.parent / "releases"
 
 
 def release_notes(version):
-    try:
-        highlights = (NOTES_DIR / f"{version}.md").read_text(encoding="utf-8").strip()
-    except FileNotFoundError:
-        highlights = ""
+    path = NOTES_DIR / f"{version}.md"
+    highlights = path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+    if not highlights:
+        raise ValueError(f"Missing or empty release notes: {path}")
 
     repo = f"https://github.com/{REPO}"
     download = f"{repo}/releases/download/v{version}"
@@ -39,7 +40,7 @@ def release_notes(version):
 **macOS 12+ (experimental)** — Open the DMG and drag kbd53 to Applications. The app needs Input Monitoring and Accessibility permissions. It has an ad hoc signature and no Apple notarization. Gatekeeper may block it.
 
 {MARKER}"""
-    return f"{highlights}\n\n{downloads}" if highlights else downloads
+    return f"{highlights}\n\n{downloads}"
 
 
 def api(endpoint, method="GET", *, upload=None, **fields):
@@ -135,8 +136,8 @@ def publish(directory, version, commit):
         if ref["ref"] == f"refs/tags/{tag}" and ref["object"]["sha"] != commit:
             raise ValueError(f"{tag} already points to a different commit")
 
-    digests = packages(directory, version)
     notes = release_notes(version)
+    digests = packages(directory, version)
     fields = dict(tag_name=tag, target_commitish=commit, name=f"kbd53 {version}", body=notes)
     if release:
         if any(asset["name"] not in digests for asset in release["assets"]):
@@ -167,6 +168,4 @@ if __name__ == "__main__":
     if (os.getenv("GITHUB_REPOSITORY") != REPO or os.getenv("GITHUB_EVENT_NAME") != "push"
             or os.getenv("GITHUB_REF") != "refs/heads/master"):
         sys.exit("Publishing requires a push to pkg-tool/kbsw master")
-    with open("Cargo.toml", "rb") as manifest:
-        version = tomllib.load(manifest)["workspace"]["package"]["version"]
-    publish(Path("dist"), version, os.environ["GITHUB_SHA"])
+    publish(Path("dist"), workspace_version(), os.environ["GITHUB_SHA"])

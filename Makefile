@@ -60,7 +60,7 @@ ifneq ($(PLATFORM),linux)
 	$(MAKE) check-macos
 endif
 
-MACOS_PACKAGE = $(DIST_DIR)/kbd53-$(shell awk -F '"' '/^version *=/ {print $$2; exit}' Cargo.toml)-macos-$(MACOS_ARCH).zip
+MACOS_PACKAGE = $(DIST_DIR)/kbd53-$(shell python3 scripts/workspace_version.py)-macos-$(MACOS_ARCH).zip
 check-macos:
 ifeq ($(shell uname -s),Darwin)
 	./scripts/test-macos-native.sh "$(MACOS_PACKAGE)"
@@ -108,6 +108,7 @@ install-dicts:
 
 test:
 	cargo test --locked --workspace
+	python3 tests/test_localization.py
 
 install-mutants:
 	cargo install --locked --version 27.1.0 --root target/tools cargo-mutants

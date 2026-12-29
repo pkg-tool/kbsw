@@ -10,3 +10,9 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
+
+[build-dependencies]
+toml.workspace = true
+
+[dev-dependencies]
+libc.workspace = true

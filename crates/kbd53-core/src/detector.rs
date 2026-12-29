@@ -48,6 +48,12 @@ impl Detector {
         self
     }
 
+    /// Manual corrections and previews use the same lexicons as detection.
+    #[must_use]
+    pub fn dictionaries(&self) -> &Dictionaries {
+        &self.dicts
+    }
+
     #[must_use]
     pub fn rules(&self) -> &WordRules {
         &self.rules
@@ -79,11 +85,12 @@ impl Detector {
         word: &Word,
         layouts: impl Iterator<Item = &'a Layout>,
     ) -> (Decision, Option<String>) {
-        if !matches!(
-            word.terminator,
-            Terminator::Whitespace(' ') | Terminator::Punctuation(_)
-        ) || word.text.chars().any(|c| c.is_numeric() || c.is_control())
-        {
+        let separator = match word.terminator {
+            Terminator::Whitespace(' ') => ' ',
+            Terminator::Punctuation(ch) => ch,
+            _ => return (Decision::Keep, None),
+        };
+        if word.text.chars().any(|c| c.is_numeric() || c.is_control()) {
             return (Decision::Keep, None);
         }
 
@@ -92,7 +99,13 @@ impl Detector {
         let selected = match rule {
             Some(rule) => self.rule_plan(word, layouts, rule),
             None if self.dicts.contains(word.layout, &word.text) => return (Decision::Keep, None),
-            None => self.match_word(word, layouts),
+            // A larger dictionary on the other side can recognize an
+            // unchanged word. Keep the keyboard in that case. Each stroke
+            // renders one character, with any untouched leading quote
+            // excluded from the replacement suffix.
+            None => self.match_word(word, layouts).filter(|(layout, plan)| {
+                !word.text.ends_with(&plan.text) || word.separator_in(layout) != Some(separator)
+            }),
         };
         let Some((target, plan)) = selected else {
             return (Decision::Keep, None);
@@ -470,6 +483,9 @@ mod tests {
         let en = typed("test", &layouts[0]);
         let ru = typed("еуые", &layouts[1]);
         let detector = Detector::new(dictionaries(&["test"], &[]), 3);
+        // Manual conversion must see the same source hit as auto-correct.
+        assert!(detector.dictionaries().contains(en.layout, &en.text));
+        assert!(!detector.dictionaries().contains(ru.layout, &ru.text));
         assert_eq!(detector.decide(&en, &layouts), Decision::Keep);
         assert_eq!(
             detector.decide(&ru, &layouts),
@@ -484,6 +500,44 @@ mod tests {
         assert_eq!(both.decide(&ru, &layouts), Decision::Keep);
         let empty = Detector::new(Dictionaries::new(), 3);
         assert_eq!(empty.decide(&ru, &layouts), Decision::Keep);
+    }
+
+    #[test]
+    fn dictionary_match_must_change_the_visible_suffix_or_its_separator() {
+        let [source, mut target] = layouts();
+        target.map = source.map.clone();
+        let mut detector = Detector::new(dictionaries(&[], &["test"]), 3);
+        for input in ["test", "Test", "[test]."] {
+            let word = typed(input, &source);
+            assert_eq!(
+                detector.decide_with_spelling(&word, [&target].into_iter()),
+                (Decision::Keep, None)
+            );
+        }
+
+        // A shared spelling can still end in a different punctuation mark.
+        let mut word = typed("test", &source);
+        word.terminator = Terminator::Punctuation('&');
+        word.terminator_stroke = Some((8, true));
+        target.map.insert(8, '7', '.');
+        assert!(matches!(
+            detector.decide_in(&word, [&target].into_iter()),
+            Decision::Switch { retype, .. } if retype == "test"
+        ));
+
+        // Explicit targets still obey the caller's pair filter.
+        let word = typed("test", &source);
+        for (pattern, prefix) in [("test", false), ("te", true)] {
+            detector.set_rules(one_rule(pattern, prefix, RuleAction::Use(target.id)));
+            assert!(matches!(
+                detector.decide_in(&word, [&target].into_iter()),
+                Decision::Switch { to, .. } if to == target.id
+            ));
+            assert_eq!(
+                detector.decide_in(&word, [&source].into_iter()),
+                Decision::Keep
+            );
+        }
     }
 
     #[test]

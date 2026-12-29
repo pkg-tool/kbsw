@@ -5,7 +5,7 @@ use kbd53_platform::PlatformError;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, Window};
 
-use super::{reply, same_client, unavailable};
+use super::{reply, same_client};
 use crate::layout::primary::{recent, token, Request};
 use x11rb::rust_connection::RustConnection;
 
@@ -26,21 +26,15 @@ pub(super) fn primary(
     if !recent(acquired, now, gesture) {
         return Ok(None);
     }
-    let Some(text) = request.text()?.filter(|text| !text.is_empty()) else {
-        return Ok(None);
-    };
-    if request.timestamp()?.map(|(stamp, _)| stamp) != Some(acquired) {
-        return Err(unavailable("selection changed during conversion"));
-    }
-    let selection = crate::layout::atspi::verify(
-        Selection {
-            text,
-            token: token((window, owner, acquired)),
-        },
-        false,
-    )?;
-    request.check()?;
-    Ok(selection)
+    request.verified_text(acquired, |text| {
+        crate::layout::atspi::verify(
+            Selection {
+                text,
+                token: token((window, owner, acquired)),
+            },
+            false,
+        )
+    })
 }
 
 #[cfg(test)]

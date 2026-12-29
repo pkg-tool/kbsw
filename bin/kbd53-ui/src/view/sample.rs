@@ -1,67 +1,64 @@
 //! Live input on the main page uses the same service as the user's editor.
-use eframe::egui::{self, Align, Layout, Margin, RichText, Ui};
+pub(super) mod keycaps;
+use eframe::egui::{
+    self, vec2, Align, Frame, Layout, Margin, Rect, RichText, Sense, Ui, WidgetInfo, WidgetType,
+};
 use kbd53_config::{AppMode, Hotkey};
-use kbd53_i18n::{tr, tr_format};
+use kbd53_i18n::text;
 
-use super::{accent, key_name, secondary, undo_key};
+use super::{
+    accent, accessible, focus, icon, key_name, reveal, secondary, strong, success, themed,
+    undo_key, Icon,
+};
 use crate::control::Status;
 
 fn inactive_hint(status: Option<&Status>, focused: bool) -> Option<&'static str> {
     let Some(status) = status else {
-        return Some(tr("Запустите kbd53", "Start kbd53"));
+        return Some(text::sample_start());
     };
     if status.paused {
-        Some(tr("Нажмите «Продолжить»", "Click Resume to test"))
+        Some(text::sample_resume())
+    } else if status.layouts_changed {
+        Some(text::status_restart())
     } else if status.restricted && !focused {
-        Some(tr("Нажмите в это поле", "Click the field to test"))
+        Some(text::sample_focus())
     } else if status.restricted {
-        Some(tr("Исправления недоступны", "Corrections unavailable"))
+        Some(text::sample_unavailable())
     } else if status.mode == AppMode::Off {
-        Some(tr("Здесь отключено", "Disabled here"))
+        Some(text::status_disabled())
     } else {
         None
     }
 }
 
-fn hint(status: &Status) -> String {
-    let example = match status.code.as_str() {
-        "ru" | "ru+mac" | "com.apple.keylayout.Russian" | "com.apple.keylayout.RussianWin" => {
-            "руддщ"
-        }
-        "us" | "gb" | "com.apple.keylayout.ABC" | "com.apple.keylayout.US" => "ghbdtn",
-        _ => tr("слово", "a word"),
-    };
+fn hint(status: &Status, typing: bool) -> String {
+    let example = status
+        .example
+        .map_or_else(text::sample_any_word, |(word, _)| word);
     if status.auto && status.mode == AppMode::Global {
-        return tr_format!(
-            "Наберите {example} и пробел",
-            "Type {example} and press Space"
-        );
+        return if typing {
+            text::sample_press_space().into()
+        } else {
+            text::sample_space(example)
+        };
     }
     if !status.word_available {
-        return tr(
-            "Смените клавишу исправления",
-            "Choose another word shortcut",
-        )
-        .into();
+        return text::hint_word_key().into();
     }
     let name = match status.hotkey {
         Hotkey::Off | Hotkey::DoubleRightOption if status.mode == AppMode::Manual => {
-            return tr("Выберите клавишу исправления", "Choose a word shortcut").into()
+            return text::sample_pick_shortcut().into()
         }
-        Hotkey::Off | Hotkey::DoubleRightOption => {
-            return tr(
-                "Включите автоисправление или выберите клавишу",
-                "Enable auto-correct or choose a key",
-            )
-            .into()
-        }
-        Hotkey::DoubleShift => tr("2× левый Shift", "Left Shift twice"),
+        Hotkey::Off | Hotkey::DoubleRightOption => return text::sample_enable().into(),
+        Hotkey::DoubleShift if typing => return text::sample_press_shift().into(),
+        Hotkey::DoubleShift => text::sample_shift(),
         key => key_name(key),
     };
-    tr_format!(
-        "Наберите {example} и нажмите {name}",
-        "Type {example} and press {name}"
-    )
+    if typing {
+        text::sample_press_key(name)
+    } else {
+        text::sample_key(example, name)
+    }
 }
 
 fn undo_hint(status: &Status) -> Option<String> {
@@ -69,7 +66,19 @@ fn undo_hint(status: &Status) -> Option<String> {
         return None;
     }
     let undo = undo_key(status.hotkey)?;
-    Some(tr_format!("Отменить — {undo}", "Undo — {undo}"))
+    Some(text::sample_undo(&undo))
+}
+
+fn field_id() -> egui::Id {
+    egui::Id::new("input-test")
+}
+
+pub(crate) fn reset(ctx: &egui::Context, text: &mut String) {
+    text.clear();
+    let id = field_id();
+    // Discard the widget's undo buffer as well as the visible text.
+    egui::text_edit::TextEditState::default().store(ctx, id);
+    ctx.memory_mut(|m| m.surrender_focus(id));
 }
 
 pub(super) fn show(
@@ -78,56 +87,180 @@ pub(super) fn show(
     status: Option<&Status>,
     focused: bool,
 ) -> egui::Response {
-    let id = ui.make_persistent_id("input-test");
-    let mut clear = false;
+    let id = field_id();
     let active = focused && ui.memory(|m| m.has_focus(id));
     let note = inactive_hint(status, active);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(tr("Проверка ввода", "Input test")).size(15.0));
+    let enabled = status.is_some_and(|s| !s.paused && !s.layouts_changed);
+    // A changed layout alone is not evidence that a correction succeeded.
+    let undo = if active && !text.is_empty() {
+        status.and_then(undo_hint)
+    } else {
+        None
+    };
+    let confirmed = undo.is_some();
+    let description = undo.or_else(|| note.map(str::to_owned)).or_else(|| {
+        status.and_then(|s| {
+            let at_boundary = s.auto
+                && s.mode == AppMode::Global
+                && text
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphanumeric());
+            (!at_boundary).then(|| hint(s, !text.is_empty()))
+        })
+    });
+    // A real conversion can change the active layout mid-test. Keep the
+    // illustration steady until the field is empty. Only fixed strings are cached.
+    let pair = ui.data_mut(|data| {
+        let key = id.with("example");
         if text.is_empty() {
-            return;
+            data.insert_temp(key, status.and_then(|s| s.example));
         }
-        // A pointer press hides the undo hint. Allocate Clear first so
-        // it keeps the same widget ID until the button is released.
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            clear = ui
-                .link(
-                    RichText::new(tr("Очистить", "Clear"))
-                        .size(13.0)
-                        .color(accent(ui)),
-                )
-                .clicked();
-            if let Some(label) = note {
-                ui.label(RichText::new(label).size(13.0).color(secondary(ui)));
-            } else if active {
-                if let Some(label) = status.and_then(undo_hint) {
-                    ui.label(RichText::new(label).size(13.0).color(secondary(ui)));
+        data.get_temp::<Option<(&'static str, &'static str)>>(key)
+            .flatten()
+    });
+    let background = ui.painter().add(egui::Shape::Noop);
+    let frame = Frame::new()
+        .inner_margin(Margin::symmetric(18, 15))
+        .show(ui, |ui| {
+            ui.spacing_mut().interact_size.y = 18.;
+            ui.set_width(ui.available_width());
+            let banner =
+                Rect::from_min_size(ui.next_widget_position(), vec2(ui.available_width(), 55.));
+            let with_keys = banner.width() >= 350.;
+            let room = if with_keys {
+                banner.width() - 138.
+            } else {
+                banner.width()
+            };
+            ui.allocate_ui_with_layout(banner.size(), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_height(banner.height());
+                ui.vertical(|ui| {
+                    ui.set_width(room);
+                    ui.spacing_mut().item_spacing.y = 5.;
+                    let message = if text.is_empty() {
+                        None
+                    } else if status.is_some_and(|s| s.paused) {
+                        Some(text::status_paused())
+                    } else {
+                        description.as_deref()
+                    };
+                    let caption = |ui: &mut Ui, label: &str| {
+                        if confirmed {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.;
+                                icon(ui, Icon::Check, 15., success(ui));
+                                ui.label(strong(label, 13.).color(success(ui)));
+                            });
+                        } else {
+                            ui.label(strong(label, 13.).color(secondary(ui)));
+                        }
+                    };
+                    if let Some((from, to)) = pair {
+                        caption(ui, message.unwrap_or(text::sample_title()));
+                        let size = if room < 275. { 19. } else { 23. };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 11.;
+                            ui.label(strong(from, size));
+                            icon(ui, Icon::ArrowRight, 20., secondary(ui));
+                            ui.label(strong(to, size).color(if enabled {
+                                accent(ui)
+                            } else {
+                                secondary(ui)
+                            }));
+                        });
+                    } else {
+                        ui.label(strong(text::sample_title(), 19.));
+                        if let Some(message) = message {
+                            caption(ui, message);
+                        }
+                    }
+                });
+            });
+            if with_keys {
+                keycaps::draw(
+                    ui,
+                    Rect::from_center_size(banner.right_center() - vec2(67., 1.), vec2(134., 55.)),
+                    pair,
+                    enabled,
+                    confirmed,
+                );
+            }
+            ui.add_space(8.);
+            let empty = text.is_empty();
+            let mut field = egui::TextEdit::singleline(text)
+                .return_key(None)
+                .id(id)
+                .font(egui::FontId::proportional(15.))
+                .margin(Margin {
+                    left: 12,
+                    right: if empty { 12 } else { 39 },
+                    top: 10,
+                    bottom: 10,
+                })
+                .desired_width(f32::INFINITY)
+                .char_limit(512);
+            if empty && enabled {
+                field = field.hint_text(
+                    RichText::new(description.as_deref().unwrap_or_default())
+                        .size(14.)
+                        .color(secondary(ui)),
+                );
+            }
+            // On macOS an editable focus may only become known after a click.
+            ui.visuals_mut().extreme_bg_color = themed(ui, 0x151d2d, 0xffffff);
+            if confirmed {
+                ui.visuals_mut().selection.stroke.color = success(ui);
+            }
+            let response = ui.add_enabled(enabled, field);
+            accessible(&response, text::sample_title(), None);
+            if let Some(help) = description {
+                ui.ctx()
+                    .accesskit_node_builder(id, |node| node.set_description(help.as_str()));
+                if empty && !enabled {
+                    // Keep the instruction legible even with the field disabled.
+                    ui.painter().text(
+                        response.rect.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        help,
+                        egui::FontId::proportional(14.),
+                        secondary(ui),
+                    );
                 }
             }
+            if !empty {
+                // egui 0.31 returns the inner text rectangle, excluding all margins.
+                let rect = Rect::from_center_size(
+                    response.rect.right_center() + vec2(19., 0.),
+                    vec2(28., 28.),
+                );
+                let clear = ui
+                    .interact(rect, id.with("clear"), Sense::click())
+                    .on_hover_text(text::sample_clear());
+                clear.widget_info(|| {
+                    WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text::sample_clear())
+                });
+                focus(ui, &clear);
+                if clear.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 7, ui.visuals().widgets.hovered.weak_bg_fill);
+                }
+                Icon::Close.draw(ui.painter(), rect.center(), 18., secondary(ui));
+                if clear.clicked() {
+                    reset(ui.ctx(), text);
+                    if enabled {
+                        response.request_focus();
+                    }
+                }
+            }
+            reveal(ui, &response);
+            response
         });
-    });
-    if clear {
-        text.clear();
-        egui::text_edit::TextEditState::default().store(ui.ctx(), id);
-    }
-    let empty = text.is_empty();
-    let mut field = egui::TextEdit::singleline(text)
-        .id(id)
-        .font(egui::FontId::proportional(15.0))
-        .margin(Margin::symmetric(10, 8))
-        .desired_width(f32::INFINITY)
-        .char_limit(512);
-    if empty {
-        let label = note.map(str::to_owned).or_else(|| status.map(hint));
-        field = field.hint_text(RichText::new(label.unwrap_or_default()).color(secondary(ui)));
-    }
-    // macOS may not report an editable focus until the user clicks here.
-    // Let the field receive focus even if corrections are currently blocked.
-    let response = ui.add_enabled(status.is_some_and(|s| !s.paused), field);
-    if clear && response.enabled() {
-        response.request_focus();
-    }
-    response
+    ui.painter().set(
+        background,
+        keycaps::surface(ui, frame.response.rect, enabled),
+    );
+    frame.inner
 }
 
 #[cfg(test)]
@@ -136,20 +269,21 @@ mod tests {
     use egui::{pos2, vec2, Context, Event, PointerButton, RawInput, Rect};
 
     fn status() -> Status {
-        Status::parse(r#"OK paused=false layout=Some("ru+mac") app=None events=12 auto=true corrections=1 hotkey=DoubleShift can_undo=true"#).unwrap()
+        Status::parse(r#"OK paused=false layout=Some("ru+mac") app=None events=12 auto=true corrections=1 hotkey=DoubleShift can_undo=true example=en"#).unwrap()
     }
 
     #[test]
     fn hints_follow_the_active_keyboard_and_both_shortcuts() {
         let mut s = status();
-        assert!(hint(&s).contains("руддщ"));
-        assert!(undo_hint(&s)
-            .unwrap()
-            .contains(tr("правый Shift", "Right Shift")));
+        assert!(hint(&s, false).contains("руддщ"));
+        assert_eq!(hint(&s, true), "Press Space to check");
+        assert_eq!(undo_hint(&s).as_deref(), Some("Undo — 2× Right Shift"));
         s.code = "com.apple.keylayout.ABC".into();
+        s.example = kbd53_app::sources::preview::example("ru");
         s.auto = false;
-        assert!(hint(&s).contains("ghbdtn"));
-        assert!(hint(&s).contains(tr("левый Shift", "Left Shift")));
+        assert!(hint(&s, false).contains("ghbdtn"));
+        assert_eq!(hint(&s, false), "Type ghbdtn and press Left Shift twice");
+        assert_eq!(hint(&s, true), "Press Left Shift twice");
         s.hotkey = Hotkey::F12;
         assert!(undo_hint(&s).unwrap().contains("Shift+F12"));
         s.can_undo = false;
@@ -157,7 +291,7 @@ mod tests {
         s.can_undo = true;
         s.hotkey = Hotkey::Off;
         assert!(undo_hint(&s).is_none());
-        assert_eq!(hint(&s), "Включите автоисправление или выберите клавишу");
+        assert_eq!(hint(&s, false), "Enable auto-correct or choose a key");
         s.hotkey = Hotkey::Pause;
         s.paused = true;
         assert!(undo_hint(&s).is_none());
@@ -168,29 +302,35 @@ mod tests {
         let mut s = status();
         s.mode = AppMode::Manual;
         s.hotkey = Hotkey::F12;
-        assert!(hint(&s).contains("F12"));
+        assert!(hint(&s, false).contains("F12"));
+        assert_eq!(hint(&s, true), "Press the F12 key");
         s.case_available = false;
         assert!(undo_hint(&s).unwrap().contains("Shift+F12"));
         s.word_available = false;
-        assert_eq!(hint(&s), "Смените клавишу исправления");
+        assert_eq!(hint(&s, false), "Choose another word shortcut");
+        assert_eq!(hint(&s, true), "Choose another word shortcut");
         assert!(undo_hint(&s).is_none());
         s.word_available = true;
         s.hotkey = Hotkey::Off;
-        assert_eq!(hint(&s), "Выберите клавишу исправления");
+        assert_eq!(hint(&s, false), "Choose a word shortcut");
         s.mode = AppMode::Off;
-        assert_eq!(inactive_hint(Some(&s), true), Some("Здесь отключено"));
+        assert_eq!(inactive_hint(Some(&s), true), Some("Disabled here"));
     }
 
     #[test]
     fn uncertain_focus_allows_typing_and_pause_preserves_the_sample() {
         let ctx = Context::default();
+        crate::view::configure(&ctx);
         let mut s = status();
         s.restricted = true;
         assert!(undo_hint(&s).is_none());
-        assert_eq!(inactive_hint(Some(&s), false), Some("Нажмите в это поле"));
+        assert_eq!(
+            inactive_hint(Some(&s), false),
+            Some("Click the field to test")
+        );
         assert_eq!(
             inactive_hint(Some(&s), true),
-            Some("Исправления недоступны")
+            Some("Corrections unavailable")
         );
         let mut text = String::new();
         let draw = |text: &mut String, s: &Status, events| {
@@ -213,7 +353,7 @@ mod tests {
         assert_eq!(text, "ghbdtn");
         s.restricted = false;
         s.paused = true;
-        assert_eq!(inactive_hint(Some(&s), false), Some("Нажмите «Продолжить»"));
+        assert_eq!(inactive_hint(Some(&s), false), Some("Click Resume to test"));
         draw(&mut text, &s, vec![]);
         s.paused = false;
         draw(&mut text, &s, vec![]);
@@ -223,18 +363,21 @@ mod tests {
     #[test]
     fn clear_survives_an_undo_hint_disappearing_during_the_click() {
         let ctx = Context::default();
+        crate::view::configure(&ctx);
         let mut s = status();
         let mut text = "привет ".to_owned();
         let mut first = true;
+        let clear_pos = std::cell::Cell::new(egui::Pos2::ZERO);
         let mut draw = |text: &mut String, status: &Status, events| {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(444., 96.))),
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(444., 180.))),
                 events,
                 ..Default::default()
             };
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let field = show(ui, text, Some(status), true);
+                    clear_pos.set(field.rect.right_center() + vec2(19., 0.));
                     if first {
                         field.request_focus();
                         first = false;
@@ -242,7 +385,8 @@ mod tests {
                 });
             });
         };
-        let pos = pos2(423., 17.);
+        draw(&mut text, &s, vec![]);
+        let pos = clear_pos.get();
         let button = |pressed| Event::PointerButton {
             pos,
             pressed,

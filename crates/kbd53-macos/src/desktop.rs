@@ -4,11 +4,12 @@
 use std::ffi::CStr;
 
 use kbd53_core::{Layout, LayoutId, LayoutMap, ModState};
-use kbd53_i18n::tr;
+use kbd53_i18n::text;
+use kbd53_platform::input::is_typing_code;
 use kbd53_platform::window::{Focus, Selection, MAX_SELECTION_CHARS};
 use kbd53_platform::PlatformError;
 
-use crate::keys::{is_typing_code, physical_code};
+use crate::keys::physical_code;
 
 pub(crate) const SELECT_ALL_MODIFIER: ModState = ModState::META;
 
@@ -36,18 +37,25 @@ pub struct SourceInfo {
     pub setup_hint: Option<&'static str>,
 }
 
-fn setup_hint(layouts: &[Layout]) -> Option<&'static str> {
-    (layouts.len() < 2).then(|| {
-        tr(
-            "Добавьте хотя бы две раскладки в настройках клавиатуры macOS, например ABC и Русская. Затем в kbd53 нажмите «Запустить».",
-            "Add at least two input sources in macOS Keyboard settings, such as ABC and Russian. Then click Start in kbd53.",
-        )
-    })
+pub fn setup_hint(layouts: &[Layout]) -> Option<&'static str> {
+    (layouts.len() < 2).then(text::mac_add_sources)
 }
 
 // TIS may include an unsupported layout between two usable keyboards.
 fn source_at(layouts: &[Layout], index: isize) -> Option<&Layout> {
     layouts.iter().find(|l| l.id.0 as isize == index)
+}
+
+fn check_snapshot(status: isize) -> Result<(), PlatformError> {
+    match status {
+        1 => Ok(()),
+        0 => Err(PlatformError::LayoutsChanged(
+            text::mac_sources_changed().into(),
+        )),
+        _ => Err(PlatformError::Unavailable(
+            text::mac_sources_denied().into(),
+        )),
+    }
 }
 
 impl SourceInfo {
@@ -63,14 +71,37 @@ impl SourceInfo {
 // AX indexes NSString in UTF-16 units. One Unicode scalar can occupy two.
 const MAX_SELECTION_UNITS: usize = 2 * MAX_SELECTION_CHARS;
 
+// The service supplies single-unit characters. Only unavailable metadata
+// permits fallback to an independently established start of the field.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn check_caret(
+    focus: &Focus,
+    length: usize,
+    minimum: usize,
+    from_start: bool,
+    read: impl FnOnce(u64) -> isize,
+) -> Result<Option<bool>, PlatformError> {
+    if focus.restricted || focus.token == 0 || minimum == 0 || minimum > length {
+        return Err(selection_error());
+    }
+    match read(focus.token) {
+        -2 => Ok(None),
+        offset => {
+            let position = usize::try_from(offset).map_err(|_| selection_error())?;
+            if position < minimum {
+                return Err(selection_error());
+            }
+            Ok(Some(if from_start {
+                position == length
+            } else {
+                position >= length
+            }))
+        }
+    }
+}
+
 fn selection_error() -> PlatformError {
-    PlatformError::Unavailable(
-        tr(
-            "Не удалось подтвердить выделение в текущем поле",
-            "Could not verify selection in the current field",
-        )
-        .into(),
-    )
+    PlatformError::Unavailable(text::mac_selection_unverified().into())
 }
 
 // Keep the focus check ahead of the AX call. A protected field must never
@@ -99,7 +130,7 @@ fn decode_selection(
     let length = usize::try_from(length).map_err(|_| selection_error())?;
     let units = buffer.get(..length).ok_or_else(selection_error)?;
     let text = String::from_utf16(units).map_err(|_| selection_error())?;
-    if text.chars().count() > MAX_SELECTION_CHARS || text.chars().any(char::is_control) {
+    if !Selection::valid_text(&text) {
         return Err(selection_error());
     }
     // Distinguish repeated text at different positions without truncating
@@ -205,9 +236,10 @@ mod native {
     };
 
     use super::{
-        decode_languages, read_selection, setup_hint, source_at, string, tr, Layout, LayoutId,
-        SourceInfo, SourceMap,
+        check_caret, check_snapshot, decode_languages, read_selection, setup_hint, source_at,
+        string, text, Layout, LayoutId, SourceInfo, SourceMap,
     };
+    use crate::input::MacInjector;
     use crate::keys::SystemShortcuts;
 
     unsafe extern "C" {
@@ -217,12 +249,13 @@ mod native {
         fn kbd53_desktop_close(handle: *mut c_void);
         fn kbd53_desktop_watch(
             handle: *mut c_void,
+            session: bool,
             context: *const c_void,
             notify: unsafe extern "C" fn(*const c_void),
         ) -> *mut c_void;
         fn kbd53_desktop_unwatch(subscription: *mut c_void);
         fn kbd53_desktop_map(handle: *mut c_void, index: usize, map: *mut SourceMap) -> bool;
-        fn kbd53_desktop_check_layouts(handle: *mut c_void) -> bool;
+        fn kbd53_desktop_check_layouts(handle: *mut c_void) -> isize;
         fn kbd53_desktop_current(handle: *mut c_void) -> isize;
         fn kbd53_desktop_select(handle: *mut c_void, index: usize, expected: u64) -> bool;
         fn kbd53_desktop_focus(
@@ -231,6 +264,8 @@ mod native {
             size: usize,
             source: *mut isize,
         ) -> u64;
+        fn kbd53_desktop_caret(handle: *mut c_void, expected: u64) -> isize;
+        fn kbd53_desktop_can_write(handle: *mut c_void) -> bool;
         fn kbd53_desktop_selection(
             handle: *mut c_void,
             expected: u64,
@@ -250,16 +285,8 @@ mod native {
             let mut count = 0;
             // SAFETY: count is a writable size_t. The returned handle is retained
             // exactly once and immediately wrapped for automatic release.
-            let handle =
-                NonNull::new(unsafe { kbd53_desktop_open(&mut count) }).ok_or_else(|| {
-                    PlatformError::Unavailable(
-                        tr(
-                            "Нет доступа к раскладкам macOS",
-                            "Cannot access macOS input sources",
-                        )
-                        .into(),
-                    )
-                })?;
+            let handle = NonNull::new(unsafe { kbd53_desktop_open(&mut count) })
+                .ok_or_else(|| PlatformError::Unavailable(text::mac_sources_denied().into()))?;
             let mut desktop = Self {
                 handle,
                 layouts: Vec::new(),
@@ -280,6 +307,30 @@ mod native {
         fn current_index(&self) -> isize {
             // SAFETY: The retained desktop outlives this call.
             unsafe { kbd53_desktop_current(self.handle.as_ptr()) }
+        }
+
+        fn watch(&self, session: bool, notify: Box<dyn Fn() + Send + Sync>) -> Option<Watch> {
+            let wake = Arc::new(Wake(notify));
+            // SAFETY: The desktop is live and the callback address remains
+            // stable while this observer owns the returned subscription.
+            let handle = unsafe {
+                kbd53_desktop_watch(
+                    self.handle.as_ptr(),
+                    session,
+                    Arc::as_ptr(&wake).cast(),
+                    activated,
+                )
+            };
+            NonNull::new(handle).map(|handle| Watch {
+                handle,
+                _wake: wake,
+            })
+        }
+
+        fn can_write(&self) -> bool {
+            // SAFETY: The injector keeps this desktop alive. AppKit state
+            // is inspected only by the native bridge on the main queue.
+            unsafe { kbd53_desktop_can_write(self.handle.as_ptr()) }
         }
     }
 
@@ -304,32 +355,20 @@ mod native {
         }
 
         fn current(&self) -> Result<LayoutId, PlatformError> {
-            source_at(&self.0.layouts, self.0.current_index())
+            let index = self.0.current_index();
+            if index == -2 {
+                return Err(PlatformError::Unavailable(
+                    text::mac_sources_denied().into(),
+                ));
+            }
+            source_at(&self.0.layouts, index)
                 .map(|l| l.id)
-                .ok_or_else(|| {
-                    PlatformError::Unavailable(
-                        tr(
-                            "Выберите обычную раскладку клавиатуры. После изменения списка источников перезапустите kbd53.",
-                            "Select a standard keyboard layout. Restart kbd53 after changing input sources.",
-                        )
-                        .into(),
-                    )
-                })
+                .ok_or_else(|| PlatformError::Unavailable(text::mac_select_standard().into()))
         }
 
         fn check_layouts(&self) -> Result<(), PlatformError> {
             // SAFETY: The retained desktop owns the snapshot being checked.
-            if unsafe { kbd53_desktop_check_layouts(self.0.handle.as_ptr()) } {
-                Ok(())
-            } else {
-                Err(PlatformError::LayoutsChanged(
-                    tr(
-                        "Изменились раскладки или тип клавиатуры macOS. Перезапустите службу kbd53.",
-                        "macOS input sources or keyboard type changed. Restart the kbd53 service.",
-                    )
-                    .into(),
-                ))
-            }
+            check_snapshot(unsafe { kbd53_desktop_check_layouts(self.0.handle.as_ptr()) })
         }
 
         fn switch_to(
@@ -340,7 +379,7 @@ mod native {
         ) -> Result<(), PlatformError> {
             if source_at(&self.0.layouts, id.0 as isize).is_none() {
                 return Err(PlatformError::Unsupported(
-                    tr("Неизвестная раскладка macOS", "Unknown macOS input source").into(),
+                    text::mac_source_unknown().into(),
                 ));
             }
             // SAFETY: The handle is live and the selected index belongs to
@@ -349,13 +388,7 @@ mod native {
                 Ok(())
             } else {
                 self.check_layouts()?;
-                Err(PlatformError::Unavailable(
-                    tr(
-                        "Сменился фокус или macOS не приняла выбор раскладки",
-                        "Focus changed or macOS rejected the layout switch",
-                    )
-                    .into(),
-                ))
+                Err(PlatformError::Unavailable(text::mac_switch_failed().into()))
             }
         }
     }
@@ -363,21 +396,21 @@ mod native {
     struct Wake(Box<dyn Fn() + Send + Sync>);
 
     unsafe extern "C" fn activated(context: *const c_void) {
-        // SAFETY: FocusWatch keeps the allocation alive until unwatch has
+        // SAFETY: Watch keeps the allocation alive until unwatch has
         // excluded queued callbacks and completed any in-flight call.
         let wake = unsafe { &*context.cast::<Wake>() };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (wake.0)()));
     }
 
-    struct FocusWatch {
+    struct Watch {
         handle: NonNull<c_void>,
         _wake: Arc<Wake>,
     }
 
     // SAFETY: The native cancellation gate can be closed from any thread.
-    unsafe impl Send for FocusWatch {}
+    unsafe impl Send for Watch {}
 
-    impl Drop for FocusWatch {
+    impl Drop for Watch {
         fn drop(&mut self) {
             // SAFETY: This registration owns the sole retained subscription.
             // After the call returns the native side cannot reach _wake.
@@ -386,7 +419,8 @@ mod native {
     }
 
     struct Observer {
-        watch: Option<FocusWatch>,
+        watch: Option<Watch>,
+        session: Option<Watch>,
         desktop: Arc<Desktop>,
         shortcut: Arc<AtomicU32>,
         requested: Shortcuts,
@@ -413,21 +447,14 @@ mod native {
 
         fn watch_focus(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
             self.watch = None;
-            let wake = Arc::new(Wake(notify));
-            // SAFETY: The desktop is live and the callback address remains
-            // stable while this observer owns the returned subscription.
-            let handle = unsafe {
-                kbd53_desktop_watch(
-                    self.desktop.handle.as_ptr(),
-                    Arc::as_ptr(&wake).cast(),
-                    activated,
-                )
-            };
-            self.watch = NonNull::new(handle).map(|handle| FocusWatch {
-                handle,
-                _wake: wake,
-            });
+            self.watch = self.desktop.watch(false, notify);
             self.watch.is_some()
+        }
+
+        fn watch_session(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
+            self.session = None;
+            self.session = self.desktop.watch(true, notify);
+            self.session.is_some()
         }
 
         fn focus(&mut self) -> Result<Focus, PlatformError> {
@@ -465,6 +492,21 @@ mod native {
             Ok((focus, source.map(|l| l.display_name.clone())))
         }
 
+        fn typing_matches(
+            &mut self,
+            focus: &Focus,
+            length: usize,
+            minimum: usize,
+            from_start: bool,
+            _last_press: std::time::Instant,
+        ) -> Result<Option<bool>, PlatformError> {
+            check_caret(focus, length, minimum, from_start, |token| {
+                // SAFETY: The observer owns the live desktop. This call returns
+                // a numeric UTF-16 position and receives no text buffer.
+                unsafe { kbd53_desktop_caret(self.desktop.handle.as_ptr(), token) }
+            })
+        }
+
         fn selection(
             &mut self,
             focus: &Focus,
@@ -499,7 +541,11 @@ mod native {
         }
     }
 
-    type Controllers = (Box<dyn LayoutController>, Box<dyn ActiveAppObserver>);
+    type Controllers = (
+        Box<dyn LayoutController>,
+        Box<dyn ActiveAppObserver>,
+        Box<dyn InputInjector>,
+    );
 
     /// Return macOS preferred languages as a bounded colon-separated list.
     /// Safe on any thread without Accessibility or WindowServer access.
@@ -553,11 +599,13 @@ mod native {
             Box::new(Sources(desktop.clone())),
             Box::new(Observer {
                 watch: None,
-                desktop,
+                session: None,
+                desktop: Arc::clone(&desktop),
                 shortcut,
                 requested: Shortcuts::default(),
                 foreground: None,
             }),
+            Box::new(MacInjector::open(move || desktop.can_write())?),
         ))
     }
 }
@@ -565,6 +613,19 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_temporary_tis_failure_does_not_require_a_service_restart() {
+        assert!(matches!(
+            check_snapshot(-1),
+            Err(PlatformError::Unavailable(_))
+        ));
+        assert!(check_snapshot(1).is_ok());
+        assert!(matches!(
+            check_snapshot(0),
+            Err(PlatformError::LayoutsChanged(_))
+        ));
+    }
 
     #[test]
     fn preferred_languages_decoder_rejects_out_of_bounds_and_invalid_utf8() {
@@ -590,6 +651,42 @@ mod tests {
         assert_eq!(pair.current, Some(LayoutId(4)));
         assert!(pair.setup_hint.is_none());
         assert!(SourceInfo::new(vec![], -1).setup_hint.is_some());
+    }
+
+    #[test]
+    fn leading_word_needs_a_single_matching_caret_or_explicitly_missing_metadata() {
+        let mut focus = Focus::default();
+        let forbidden = |_| panic!("must not query Accessibility");
+        assert!(check_caret(&focus, 9, 7, true, forbidden).is_err());
+        focus.token = 7;
+        focus.restricted = true;
+        assert!(check_caret(&focus, 9, 7, true, forbidden).is_err());
+        focus.restricted = false;
+        assert!(check_caret(&focus, 9, 0, true, forbidden).is_err());
+        assert!(check_caret(&focus, 9, 10, true, forbidden).is_err());
+        for (offset, expected) in [(9, Some(true)), (-2, None)] {
+            assert_eq!(
+                check_caret(&focus, 9, 7, true, |token| {
+                    assert_eq!(token, 7);
+                    offset
+                })
+                .unwrap(),
+                expected
+            );
+        }
+        for offset in [7, 8, 10, isize::MAX] {
+            assert_eq!(
+                check_caret(&focus, 9, 7, true, |_| offset).unwrap(),
+                Some(false)
+            );
+            assert_eq!(
+                check_caret(&focus, 9, 7, false, |_| offset).unwrap(),
+                Some(offset >= 9)
+            );
+        }
+        for offset in [-3, -1, 0, 6] {
+            assert!(check_caret(&focus, 9, 7, true, |_| offset).is_err());
+        }
     }
 
     #[test]

@@ -12,7 +12,9 @@ import dbus.mainloop.glib
 import dbus.service
 import gi
 
-from driver import GHBDTN, HELLO, SPACE, Keyboard, cmd, launch, start_daemon
+from driver import (GHBDTN, HELLO, SPACE, Keyboard, check_login_peer, cmd, launch,
+                    session_control, start_daemon, type_with_keyboard_closed, wait_keyboard_access)
+from hotplug import check_hotplug
 
 
 if not __debug__ or not (
@@ -61,6 +63,7 @@ class Tray(dbus.service.Object):
         menu = self.menu(keyboard)
         print("PASS X11 indicator registered with the panel")
         for pref, label, warning, code in [
+                ("de", "Autokorrektur deaktivieren", "Passwortfelder werden nicht erkannt", "de"),
                 ("en", "Disable auto-correct", "Password fields are not detected", "en"),
                 ("auto", "Отключить автоисправление", "Поля паролей не распознаются", "ru")]:
             assert cmd("language", pref) == f"OK language={pref}"
@@ -242,7 +245,62 @@ class Editors:
         print("PASS", label, repr(text), "window", self.active, "group", group)
 
 
-def exercise(ui):
+def check_short_words(ui):
+    keyboard = ui.keyboard
+    b = 48
+
+    def fresh_entry():
+        # Escape clears history but cannot prove the caret is at the start
+        # on X11. Select and delete an actual character in the GTK entry.
+        ui.clear()
+        keyboard.tap(45)  # x
+        keyboard.stroke(29, 1)
+        keyboard.tap(30)  # Ctrl+A
+        keyboard.stroke(29, 0)
+        keyboard.tap(14)  # Backspace
+        assert ui.text() == ""
+
+    assert {"auto=true", "short_words=false", "hotkey=Pause"}.issubset(cmd("status").split())
+    fresh_entry()
+    keyboard.type_keys([b, SPACE] + GHBDTN + [SPACE])
+    ui.expect("X11 short words are opt-in", "b привет ", RU)
+    assert cmd("short-words", "on") == "OK short_words=true"
+    try:
+        for word, prefix, last in [
+            ("quiz", [16, 22, 23], 44),
+            ("web", [17, 18], b),
+            ("pdf", [25, 32], 33),
+        ]:
+            fresh_entry()
+            # Home and End leave the caret in the same place but invalidate
+            # the evidence that the final letter begins a separate word.
+            keyboard.type_keys(prefix + [102, 107, last, SPACE] + GHBDTN + [SPACE])
+            ui.expect("X11 preserves the word across Home and End", word + " привет ", RU)
+
+        fresh_entry()
+        keyboard.type_keys([b, SPACE])
+        ui.expect("X11 a space alone does not confirm b", "b ", US)
+        keyboard.type_keys(GHBDTN + [SPACE])
+        ui.expect("X11 the next word confirms b", "и привет ", RU)
+        keyboard.shift_tap(PAUSE)
+        ui.expect("X11 undo restores both words", "b ghbdtn ", US)
+
+        fresh_entry()
+        for code in GHBDTN + [SPACE, b, SPACE, 47, 48, 35, SPACE]:  # ghbdtn b vbh
+            keyboard.stroke(code, 1)
+            keyboard.pump(0.008)
+            keyboard.stroke(code, 0)
+            keyboard.pump(0.011)
+        ui.expect("X11 fast phrase with a short word", "привет и мир ", RU)
+
+        fresh_entry()
+        keyboard.type_keys([b, PAUSE])
+        ui.expect("X11 manual correction of an isolated b", "и", RU)
+    finally:
+        assert cmd("short-words", "off") == "OK short_words=false"
+
+
+def exercise(ui, daemon):
     keyboard = ui.keyboard
     type_keys = keyboard.type_keys
     print("READY", cmd("version"), cmd("layouts"), cmd("status"))
@@ -254,6 +312,7 @@ def exercise(ui):
     keyboard.shift_tap(PAUSE)
     ui.expect("Shift+Pause undoes auto", "привет руддщ ", RU)
 
+    check_short_words(ui)
     ui.clear()
     cmd("auto", "off")
     type_keys(HELLO + [SPACE] + GHBDTN + [SPACE])
@@ -322,17 +381,38 @@ def exercise(ui):
     assert ui.text(0) == "ghb" and "IsolatedEditor0" in cmd("status")
 
     ui.clear()
-    for mode in ("locked", "inactive"):
-        marker = Path("/tmp") / mode
-        marker.touch(exist_ok=False)
+    check_hotplug(ui, daemon)
+    login = session_control()
+    for mode in ("LockedHint", "Active", "Remote", "PreparingForSleep", "SecondLogin"):
+        wait_keyboard_access(daemon, keyboard, True)
+        login.Change(mode, mode != "Active")
         try:
+            keyboard.wait_status("blocked=true", "can_word=false", "can_undo=false")
+            if mode == "SecondLogin":
+                check_login_peer(login, second=True)
             before = keyboard.injected
-            type_keys(GHBDTN + [SPACE])
+            type_with_keyboard_closed(daemon, keyboard, GHBDTN + [SPACE])
             ui.expect(f"{mode} session blocks correction", "ghbdtn ", US)
             assert keyboard.injected == before and "blocked=true" in cmd("status")
         finally:
-            marker.unlink()
-        keyboard.pump(0.16)
+            login.Change(mode, mode == "Active")
+        keyboard.wait_status("blocked=false", "can_word=false", "can_undo=false")
+        wait_keyboard_access(daemon, keyboard, True)
+        keyboard.tap(PAUSE)
+        ui.expect(f"{mode} session forgets blocked keys", "ghbdtn ", US)
+        assert keyboard.injected == before
+        print(f"PASS X11 {mode} closes evdev, consumes no input and reopens cleanly")
+        ui.clear()
+        type_keys(GHBDTN)
+        keyboard.wait_status("can_word=true")
+        if mode == "SecondLogin":
+            check_login_peer(login, second=False)
+            keyboard.wait_status("can_word=true")
+        login.Pulse(mode)
+        keyboard.wait_status("blocked=false", "can_word=false")
+        wait_keyboard_access(daemon, keyboard, True)
+        keyboard.tap(PAUSE)
+        ui.expect(f"brief {mode} invalidates the last word", "ghbdtn", US)
         ui.clear()
     cmd("cycle", "on")
     type_keys(GHBDTN + [SPACE])
@@ -911,15 +991,7 @@ def check_app_profiles(ui):
     config_file = Path(os.environ["XDG_CONFIG_HOME"]) / "kbd53/config.toml"
     previous = config_file.read_text() if config_file.exists() else None
 
-    def wait_status(*expected):
-        deadline = time.monotonic() + 0.8
-        while True:
-            status = cmd("status")
-            tokens = set(status.split())
-            if all(item in tokens for item in expected):
-                return status
-            assert time.monotonic() < deadline, (expected, status)
-            keyboard.pump(0.025)
+    wait_status = keyboard.wait_status
 
     win = Gtk.Window(title="Global editor")
     win.move(5, 330)
@@ -1057,6 +1129,20 @@ def check_settings():
         settings.wait(timeout=4)
 
 
+def check_invalid_login_startup(login):
+    for mode in ("OtherSeat", "Console", "SecondLogin"):
+        login.Change(mode, True)
+        try:
+            result = subprocess.run(
+                ["kbd53d"], env={**os.environ, "LD_PRELOAD": "/test-devices.so", "LANGUAGE": "en"},
+                text=True, capture_output=True, timeout=4)
+            assert result.returncode == 1 and "logind" in result.stderr, (mode, result)
+            assert not (Path(os.environ["XDG_RUNTIME_DIR"]) / "kbd53.sock").exists()
+            print(f"PASS X11 refuses {mode} before starting the input service")
+        finally:
+            login.Change(mode, False)
+
+
 def main():
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     display = x11.XOpenDisplay(None)
@@ -1075,13 +1161,22 @@ def main():
             text=True, timeout=5)
         assert "Password field detection is unavailable" in english and english.count("Hunspell") >= 2
         print("PASS X11 diagnostics report unprotected input and both dictionaries")
+        login = session_control()
+        check_invalid_login_startup(login)
+        login.FailFirstQueries()
+        login.Change("Unscoped", True)
         daemon = start_daemon()
         try:
+            ui.keyboard.wait_status("blocked=false")
+            wait_keyboard_access(daemon, ui.keyboard, True)
+            print("PASS unscoped service and client share the single graphical login")
+            login.Change("Unscoped", False)
+            print("PASS transient login and subscription failures recover at startup")
             # Login may start the daemon before the desktop panel.
             ui.keyboard.pump(0.4)
             tray = Tray()
             tray.check(ui.keyboard)
-            exercise(ui)
+            exercise(ui, daemon)
             editor_context(ui)
             check_app_profiles(ui)
             cmd("quit")
@@ -1092,12 +1187,33 @@ def main():
                 daemon.wait(timeout=3)
         # Re-read the new XKB groups in a fresh daemon while keeping the
         # same GTK editor and the same isolated X server.
-        for xkb_layouts, check in [("us,de,ru", three_layouts), ("us,de,ru,fr", four_layouts)]:
+        for xkb_layouts, check, lose in [
+            ("us,de,ru", three_layouts, "Reacquire"),
+            ("us,de,ru,fr", four_layouts, "Remove"),
+        ]:
             subprocess.run(["setxkbmap", "-layout", xkb_layouts, "-option", ""], check=True)
             ui.keyboard.pump(0.2)
+            login.Change("PreparingForSleep", True)
             daemon = start_daemon()
             try:
+                ui.keyboard.wait_status("blocked=true")
+                wait_keyboard_access(daemon, ui.keyboard, False)
+                login.Change("PreparingForSleep", False)
+                ui.keyboard.wait_status("blocked=false")
+                wait_keyboard_access(daemon, ui.keyboard, True)
+                print("PASS service starting during sleep waits for wake")
                 check(ui)
+                ui.clear()
+                ui.keyboard.type_keys(GHBDTN)
+                ui.keyboard.wait_status("can_word=true")
+                getattr(login, lose)()
+                ui.keyboard.wait_status("blocked=true", "can_word=false")
+                wait_keyboard_access(daemon, ui.keyboard, False)
+                before = ui.keyboard.injected
+                ui.keyboard.tap(F12)
+                ui.keyboard.tap(SPACE)
+                ui.expect(f"{lose} cannot reuse the previous login", "ghbdtn ", US)
+                assert ui.keyboard.injected == before
                 cmd("quit")
                 assert daemon.wait(timeout=3) == 0
             finally:

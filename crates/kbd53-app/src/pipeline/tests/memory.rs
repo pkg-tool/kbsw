@@ -140,6 +140,23 @@ fn session() -> (TestHarness, Desktop) {
 }
 
 #[test]
+fn an_ambiguous_desktop_source_cannot_authorize_an_edit() {
+    let (mut h, _) = session();
+    h.type_keys(&GHBDTN);
+    let mut duplicate = h.state.layouts[0].clone();
+    duplicate.id = LayoutId(17);
+    h.state.layouts.push(duplicate);
+    assert!(matches!(
+        h.state.refresh_context(),
+        Err(PlatformError::Unavailable(_))
+    ));
+    assert!(h.command("WORD").starts_with("ERR "));
+    assert!(take_calls(&h).is_empty());
+    assert!(h.switches.lock().unwrap().is_empty());
+    assert!(!h.state.has_history());
+}
+
+#[test]
 fn restores_only_the_keyboard_on_a_new_activation_and_learns_completed_edits() {
     let (mut h, mut desktop) = session();
     h.type_keys(&GHBDTN);
@@ -200,6 +217,49 @@ fn returning() -> (TestHarness, Desktop) {
     h.type_keys(&[35]);
     visit_b(&mut h, &mut desktop);
     (h, desktop)
+}
+
+#[test]
+fn a_session_change_cancels_pending_restores_and_forgets_both_apps() {
+    let (mut h, mut desktop) = returning();
+    desktop.install(&mut h);
+    h.state.on_activation(Instant::now(), h.state.processed);
+    assert!(h.state.memory.ready().is_some());
+    let (wake, transitions) = bounded(1);
+    h.state.session_changes = transitions;
+    wake.send(()).unwrap();
+    h.state.restore_app_layout();
+    assert!(desktop.attempts.lock().unwrap().is_empty());
+    h.state.session_changes.try_recv().unwrap();
+    h.state.reset_session();
+    for (name, token, active) in [("B", 4, US), ("A", 5, RU)] {
+        *h.active.lock().unwrap() = active;
+        desktop.focus = app(name, token);
+        desktop.activate(&mut h);
+        assert_eq!(desktop.current().unwrap(), active);
+    }
+    assert!(desktop.attempts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn returning_to_a_new_field_restores_the_app_layout_without_its_prefix() {
+    let (mut h, mut desktop) = session();
+    h.key(30, EventKind::Press, ModState::CTRL);
+    h.key(30, EventKind::Release, ModState::NONE);
+    h.type_keys(&[14, 44, 57]); // Clear the original field and type "z ".
+    assert!(matches!(h.state.run_start, RunStart::Cleared));
+    visit_b(&mut h, &mut desktop);
+    desktop.activate(&mut h);
+    assert_eq!(desktop.attempts.lock().unwrap()[0].0, 3);
+    assert_eq!(h.state.current_layout, US);
+    assert!(matches!(h.state.run_start, RunStart::Unknown));
+    assert!(!h.state.has_history());
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[57]);
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(7), Text("привет ".into())]
+    );
 }
 
 #[test]

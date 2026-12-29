@@ -86,10 +86,16 @@ else
     fi
     # Ubuntu 24.04 normally starts IBus from the GNOME login service.
     # The private desktop has no systemd user manager.
-    if [[ $(gnome-shell --version) == *" 46."* && -x /usr/bin/ibus-daemon ]]; then
-        ibus-daemon --daemonize --panel disable
+    shell_env=()
+    if [[ $(gnome-shell --version) == *" 46."* ]]; then
+        if [[ -x /usr/bin/ibus-daemon ]]; then
+            ibus-daemon --daemonize --panel disable
+        fi
+        if [[ -f /test-unmanaged.so ]]; then
+            shell_env+=(LD_PRELOAD=/test-unmanaged.so)
+        fi
     fi
-    gnome-shell --headless --wayland "${shell_args[@]}" --virtual-monitor 1200x840 \
+    env "${shell_env[@]}" gnome-shell --headless --wayland "${shell_args[@]}" --virtual-monitor 1200x840 \
         --wayland-display "$WAYLAND_DISPLAY" >/results/gnome.log 2>&1 &
     pid=$!
     gdbus wait --session -t 10 org.gnome.Shell

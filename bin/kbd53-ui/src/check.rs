@@ -4,7 +4,7 @@
 use std::sync::mpsc;
 
 use eframe::egui;
-use kbd53_i18n::Language;
+use kbd53_i18n::LANGUAGES;
 
 use crate::editor::{Editor, Page};
 use crate::{system, Client, Settings};
@@ -33,7 +33,8 @@ impl eframe::App for Check {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        const PAGES: [Option<Page>; 6] = [
+        const PAGES: [Option<Page>; 7] = [
+            None,
             None,
             Some(Page::Layouts),
             Some(Page::Rules),
@@ -41,15 +42,14 @@ impl eframe::App for Check {
             None,
             None,
         ];
-        let Some(&language) = [Language::Russian, Language::English].get(self.step / PAGES.len())
-        else {
-            println!("PASS kbd53-ui rendered all settings pages in Russian and English");
+        let Some(&language) = LANGUAGES.get(self.step / PAGES.len()) else {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         };
         let page = PAGES[self.step % PAGES.len()];
         self.settings.state.saved.language = language;
         language.apply();
+        self.settings.system_page = self.step % PAGES.len() == 1;
         self.settings.case_dialog = self.step % PAGES.len() == PAGES.len() - 1;
         self.settings.state.status = if self.step % PAGES.len() == PAGES.len() - 2 {
             Some(crate::control::Status::parse(
@@ -73,6 +73,12 @@ impl eframe::App for Check {
         self.settings.editor = page.map(|p| Box::new(Editor::open(p, Default::default(), false)));
         self.settings.page(ctx);
         self.step += 1;
+        if self.step % PAGES.len() == 0 {
+            println!(
+                "PASS kbd53-ui rendered all settings pages ({})",
+                language.code()
+            );
+        }
         ctx.request_repaint();
     }
 }

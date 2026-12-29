@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use kbd53_config::{AppMode, AppsConfig};
 
-use super::{Focus, IpcResponse, OrchState, PlatformError};
+use super::{Focus, OrchState, PlatformError, RunStart};
+use crate::ipc::IpcResponse;
 
 impl OrchState {
     pub(super) fn app_id(&self) -> Option<&str> {
@@ -46,6 +47,21 @@ impl OrchState {
         }
     }
 
+    // The Settings test field knows when it is empty even on desktops
+    // without IM offsets. An outdated message must never bless an existing
+    // run or a different app. A real caret mismatch still vetoes the prefix.
+    pub(super) fn observe_empty_sample(&mut self) {
+        self.check_foreground();
+        if self.app_id().is_some_and(AppsConfig::is_settings)
+            && !self.blocked()
+            && self.automatic()
+            && !self.has_history()
+            && !self.buffer.is_discarding()
+        {
+            self.run_start = RunStart::Cleared;
+        }
+    }
+
     pub(super) fn mode_name(&self) -> &'static str {
         match self.app_mode() {
             AppMode::Global => "global",
@@ -73,6 +89,7 @@ impl OrchState {
     pub(super) fn blocked(&self) -> bool {
         self.paused
             || self.layouts_changed
+            || !self.session_changes.is_empty()
             || self.focus.restricted
             || self.app_mode() == AppMode::Off
     }
@@ -80,6 +97,7 @@ impl OrchState {
     pub(super) fn automatic(&self) -> bool {
         self.cfg.general.auto
             && !self.paused
+            && self.session_changes.is_empty()
             && !self.focus.restricted
             && self.app_mode() == AppMode::Global
     }
@@ -146,7 +164,7 @@ impl OrchState {
     /// visited applications or fall back to a window title.
     pub(super) fn active_app(&mut self) -> IpcResponse {
         if !self.window.identifies_apps() {
-            return IpcResponse::Err("Application IDs are unavailable".into());
+            return IpcResponse::Err(kbd53_i18n::text::ipc_app_ids().into());
         }
         self.check_foreground();
         if self.focus.restricted {

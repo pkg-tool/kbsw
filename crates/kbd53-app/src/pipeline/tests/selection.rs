@@ -204,6 +204,7 @@ fn typing_or_losing_focus_stops_the_next_batch_and_leaves_no_undo() {
             count: u32,
             _: &str,
             check_input: &dyn Fn() -> Result<(), PlatformError>,
+            _check_field: &mut dyn FnMut() -> Result<(), PlatformError>,
         ) -> Result<(), PlatformError> {
             assert_eq!(count, 0);
             check_input()?;

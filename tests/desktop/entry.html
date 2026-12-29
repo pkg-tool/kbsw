@@ -7,6 +7,8 @@
   h2 {font-size:28px}
   textarea {width:93%; padding:20px; min-height:180px; border:2px solid #6378bf;
     font:32px sans-serif; color:#13173d; border-radius:12px}
+  /* Keep the border visible to the pointer test under Chromium's focus ring. */
+  textarea:focus {outline:2px solid #6378bf}
 </style>
 <h2>kbd53 · Проверка в Chromium</h2>
 <p>Локальное поле ввода</p>
@@ -17,6 +19,7 @@
   // The driver reads the focused test field through the title of this local page.
   const box = document.querySelector('textarea');
   let leakedShortcut = false;
+  let replacement = null;
   function report() {
     const active = document.activeElement;
     const value = active instanceof HTMLInputElement ? active.value : box.value;
@@ -24,10 +27,28 @@
       'kbd53 · ' + JSON.stringify(value).replaceAll(' ', '␣');
   }
   document.addEventListener('focusin', report);
-  document.addEventListener('input', report);
+  document.addEventListener('input', () => {
+    // Simulate an editor changing a short word on Space, with and
+    // without changing the final caret offset.
+    if (replacement && box.value.endsWith(replacement[0])) {
+      box.value = box.value.slice(0, -replacement[0].length) + replacement[1];
+      replacement = null;
+    }
+    report();
+  });
   document.addEventListener('keydown', event => {
-    if (event.code === 'Escape')
+    if (event.code === 'Escape') {
       box.value = '';
+      replacement = null;
+    }
+    if (['F7', 'F8', 'F9'].includes(event.code)) {
+      event.preventDefault();
+      replacement = {
+        F7: ['b ', 'job '],
+        F8: ['b ', 'h '],
+        F9: ['b ghbdtn ', event.shiftKey ? 'b planet ' : 'ok '],
+      }[event.code];
+    }
     if (['F12', 'Pause'].includes(event.code))
       leakedShortcut = true;
     report();

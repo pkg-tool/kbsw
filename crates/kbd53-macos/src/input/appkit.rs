@@ -5,9 +5,13 @@ use std::ptr;
 
 use objc2_core_graphics::CGSessionCopyCurrentDictionary;
 
-use super::{replacement_events, CFRetained, CGEvent, CGEventSource, CGEventSourceStateID, Layout};
+use super::{
+    post_batches, replacement_events, CFRetained, CGEvent, CGEventSource, CGEventSourceStateID,
+    Layout,
+};
 
 unsafe extern "C" {
+    fn kbd53_check_caret_offsets() -> bool;
     fn kbd53_check_text_view(
         before: *const c_char,
         after: *const c_char,
@@ -20,7 +24,16 @@ unsafe extern "C" {
 }
 
 fn pointers(events: &[CFRetained<CGEvent>]) -> Vec<*const CGEvent> {
-    events.iter().map(|e| ptr::from_ref(&**e)).collect()
+    let mut delivered = Vec::with_capacity(events.len());
+    post_batches(
+        events,
+        || Ok(()),
+        &|| Ok(()),
+        |event| delivered.push(ptr::from_ref(&**event)),
+    )
+    .expect("offscreen delivery");
+    assert_eq!(delivered.len(), events.len());
+    delivered
 }
 
 fn round_trip(from: &Layout, to: &Layout, before: &str, after: &str, selected: bool) {
@@ -60,6 +73,8 @@ fn round_trip(from: &Layout, to: &Layout, before: &str, after: &str, selected: b
 /// Run on the AppKit main thread with the three reference TIS layouts.
 /// All events stay in a private, offscreen text view.
 pub fn check_text_view(abc: &Layout, german: &Layout, russian: &Layout) {
+    // SAFETY: this test owns its synthetic AX ranges and never queries a field.
+    assert!(unsafe { kbd53_check_caret_offsets() });
     assert!(
         CGSessionCopyCurrentDictionary().is_some(),
         "NSTextView requires WindowServer"
@@ -76,9 +91,27 @@ pub fn check_text_view(abc: &Layout, german: &Layout, russian: &Layout) {
             round_trip(from, to, before, after, selected);
         }
     }
+    // Verify the physical positions used by the short-word scenarios against
+    // Apple's own maps, then exercise the entire edit and undo in NSTextView.
+    for (before, after) in [
+        ("b ghbdtn ", "и привет "),
+        ("f rfr ", "а как "),
+        ("b z [jxe ", "и я хочу "),
+        ("ghbdtn b vbh ", "привет и мир "),
+    ] {
+        assert!(
+            before
+                .chars()
+                .map(|ch| abc.map.encode(ch).unwrap())
+                .eq(after.chars().map(|ch| russian.map.encode(ch).unwrap())),
+            "{before:?} -> {after:?}"
+        );
+        round_trip(abc, russian, before, after, false);
+    }
     round_trip(russian, russian, "Привет ё", "ПРИВЕТ Ё", true);
     round_trip(abc, abc, "HELLO!", "hello!", true);
     // The correction expands ß to SS. Undo must delete the longer result.
     round_trip(german, german, "äöüß", "ÄÖÜSS", true);
     println!("PASS AppKit word replacement and selection on all six layout pairs, case and undo");
+    println!("PASS AX caret offsets and AppKit short-word phrases with undo");
 }

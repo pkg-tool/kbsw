@@ -46,6 +46,107 @@ fn window(app: &str, token: u64) -> Window {
 }
 
 #[test]
+fn session_round_trip_forgets_work_even_in_the_same_field() {
+    let mut h = typing();
+    h.state.window = Box::new(window("editor", 1));
+    h.state.cfg.general.hotkey = Hotkey::DoubleShift;
+    let (wake, events) = bounded(1);
+    h.state.session_changes = events;
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[42]);
+    // Both lock and unlock can have happened before the next dispatch.
+    // The timer and manual commands may win the select over the wakeup.
+    wake.send(()).unwrap();
+    assert!(edit::apply_word(&mut h.state, 1).is_err());
+    h.state.session_changes.try_recv().unwrap();
+    h.state.reset_session();
+    h.type_keys(&[42, 42]);
+    assert!(take_calls(&h).is_empty());
+    assert!(h.switches.lock().unwrap().is_empty());
+
+    h.type_keys(&GHBDTN);
+    h.key(57, EventKind::Press, ModState::NONE);
+    h.key(57, EventKind::Release, ModState::NONE);
+    assert!(h.state.pending.is_some());
+    wake.send(()).unwrap();
+    h.state.finish_pending().unwrap();
+    h.state.session_changes.try_recv().unwrap();
+    h.state.reset_session();
+    assert!(take_calls(&h).is_empty());
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[42, 42]);
+    assert_eq!(take_calls(&h), [Backspace(6), Text("привет".into())]);
+    h.state.reset_session();
+    h.type_keys(&[54, 54]);
+    assert!(take_calls(&h).is_empty());
+}
+
+#[test]
+fn a_failed_focus_read_on_wake_disables_shortcuts_until_a_fresh_sample() {
+    let mut h = typing();
+    let mut editor = window("editor", 1);
+    h.state.window = Box::new(editor.clone());
+    h.state.cfg.general.hotkey = Hotkey::F12;
+    h.type_keys(&GHBDTN);
+    editor.unavailable = true;
+    h.state.window = Box::new(editor.clone());
+    h.state.reset_session();
+    assert!(h.state.focus.restricted && h.state.blocked());
+    assert_eq!(
+        editor.controls.lock().unwrap().last(),
+        Some(&Shortcuts::default())
+    );
+    editor.unavailable = false;
+    h.state.window = Box::new(editor);
+    h.state.check_idle_focus();
+    assert!(!h.state.blocked());
+    assert!(!h.state.has_history());
+    h.type_keys(&[F12]);
+    assert!(take_calls(&h).is_empty());
+}
+
+#[test]
+fn session_change_drops_held_keys_and_never_reuses_a_selection() {
+    let mut h = typing();
+    // This observer panics if asked for selected text.
+    h.state.window = Box::new(window("editor", 1));
+    h.state.cfg.general.hotkey = Hotkey::F12;
+    h.key(105, EventKind::Press, ModState::SHIFT);
+    assert!(h.state.selection_gesture.is_some());
+    assert!(!h.state.held.is_empty());
+    h.state.reset_session();
+    h.type_keys(&[F12]);
+    assert!(take_calls(&h).is_empty());
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[F12]);
+    assert_eq!(take_calls(&h), [Backspace(6), Text("привет".into())]);
+}
+
+#[test]
+fn an_empty_sample_notice_applies_only_to_an_idle_settings_field() {
+    let mut h = typing();
+    h.state.window = Box::new(window("editor", 1));
+    h.state.observe_empty_sample();
+    assert!(matches!(h.state.run_start, RunStart::Unknown));
+
+    h.state.window = Box::new(window("io.github.kbd53.ui", 2));
+    h.state.guard_editor(true);
+    h.state.observe_empty_sample();
+    assert!(matches!(h.state.run_start, RunStart::Unknown));
+    h.state.guard_editor(false);
+    h.state.observe_empty_sample();
+    assert!(matches!(h.state.run_start, RunStart::Cleared));
+
+    h.type_keys(&[102, 48, 57]);
+    h.state.observe_empty_sample();
+    assert!(matches!(h.state.run_start, RunStart::Unknown));
+    assert_eq!(h.state.sentence_units.len(), 2);
+    h.state.window = Box::new(window("editor", 3));
+    h.state.observe_empty_sample();
+    assert!(matches!(h.state.run_start, RunStart::Unknown));
+}
+
+#[test]
 fn keyboard_changes_release_both_keys_and_never_restore_old_text() {
     let mut h = typing();
     let editor = window("editor", 42);

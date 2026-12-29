@@ -11,6 +11,8 @@ use kbd53_core::{Layout, LayoutId, LayoutMap};
 use kbd53_platform::mock::{
     InjectorCall, MockActiveAppObserver, MockInjector, MockInputSource, MockLayoutController,
 };
+use kbd53_platform::window::{Focus, Shortcuts};
+use kbd53_platform::{ActiveAppObserver, InputSource, PlatformError};
 
 const EN: LayoutId = LayoutId(0);
 const RU: LayoutId = LayoutId(1);
@@ -135,6 +137,55 @@ fn wait_for_input(socket: &Path, expected: &str) -> Result<String, ipc::IpcError
         }
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn input_failure_releases_shortcuts_and_the_socket_before_returning() {
+    use std::sync::{Arc, Mutex};
+
+    struct Disconnected;
+    impl InputSource for Disconnected {
+        fn poll(&mut self, _: Duration) -> Result<Option<kbd53_core::RawKeyEvent>, PlatformError> {
+            Err(PlatformError::Unavailable("disconnected".into()))
+        }
+    }
+
+    struct Panel(Arc<Mutex<Vec<Shortcuts>>>);
+    impl ActiveAppObserver for Panel {
+        fn focus(&mut self) -> Result<Focus, PlatformError> {
+            Ok(Focus::default())
+        }
+
+        fn controls_changed(&mut self, keys: Shortcuts) {
+            self.0.lock().unwrap().push(keys);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("kbd53.sock");
+    let changes = Arc::new(Mutex::new(Vec::new()));
+    let deps = Dependencies {
+        dictionary_dirs: Vec::new(),
+        input: Box::new(Disconnected),
+        injector: Box::new(MockInjector::new()),
+        layout: Box::new(MockLayoutController::new(vec![english(), russian()], EN)),
+        window: Box::new(Panel(changes.clone())),
+        config_path: None,
+        socket_path: socket.clone(),
+        version: "test",
+        layout_toggle_keys: Vec::new(),
+    };
+    let mut cfg = Config::default();
+    cfg.general.hotkey = kbd53_config::Hotkey::F12;
+    cfg.general.case_hotkey = kbd53_config::Hotkey::Off;
+    assert!(matches!(
+        run(deps, cfg),
+        Err(kbd53_app::RunError::Platform(PlatformError::Unavailable(reason))) if reason == "disconnected"
+    ));
+    assert!(!socket.exists());
+    let changes = changes.lock().unwrap();
+    assert!(changes.iter().any(|keys| keys.word == Some(88)));
+    assert_eq!(changes.last(), Some(&Shortcuts::default()));
 }
 
 fn replay(
@@ -313,8 +364,9 @@ fn manual_convert_uses_tracked_layout_when_controller_is_stale() {
 }
 
 #[test]
-fn auto_same_text_us_to_de_activates_target_without_retype_or_return() {
-    // The physical keys spell "haus" in both layouts.
+fn dictionary_only_haus_keeps_us_even_without_an_english_dictionary() {
+    // The physical keys spell "haus" in both layouts. Only German has a
+    // dictionary here, so its unique hit says nothing about the next key.
     let german = layout(
         DE,
         "de",
@@ -325,11 +377,17 @@ fn auto_same_text_us_to_de_activates_target_without_retype_or_return() {
     cfg.rules.dictionaries = vec!["de".into()];
     cfg.detection.return_layout_after_retype = true;
     cfg.detection.switch_settle_ms = 0;
-    let out = replay(EN, &[35, 30, 22, 31, SPACE], german, cfg, &[]);
-    assert!(out.calls.is_empty(), "unexpected edit: {:?}", out.calls);
-    assert_eq!(out.switches, [DE]);
-    assert_eq!(out.contexts, [EN, DE]);
-    assert_eq!(out.current, DE);
+    for retype in [false, true] {
+        cfg.detection.allow_retype = retype;
+        replay(
+            EN,
+            &[35, 30, 22, 31, SPACE],
+            german.clone(),
+            cfg.clone(),
+            &[],
+        )
+        .unchanged(EN);
+    }
 }
 
 #[test]

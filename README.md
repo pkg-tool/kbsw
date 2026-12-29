@@ -7,16 +7,22 @@ replaces the word with `привет`, keeps the space and switches to Russian.
 In the other direction, `руддщ` becomes `hello`. You can also fix an older
 word by selecting it and pressing your correction shortcut.
 
-This guide covers **9.4.0**. Check the version on the download page before
-using the new settings. The [release notes](releases/9.4.0.md) describe
-the changes from 9.3.0. Linux and macOS share the same Settings window.
-The [interface language](#interface-language) can be English or Russian.
-This guide uses the English labels.
+This guide covers **9.7.3**. Check the version on the download page.
+The [release notes](releases/9.7.3.md) cover the changes since 9.4.0.
+Linux and macOS share the same Settings window.
+The [interface language](#interface-language) can be German, English or Russian.
+This guide uses the English labels. The [design study](UX-RESEARCH.md)
+explains the five sections and how we tested the layout.
 
 | System | Package | Input support |
 | --- | --- | --- |
 | [Linux x86-64](#install-on-linux) | Debian package or [portable archive](#portable-linux-archive) | GNOME Wayland and native X11. For Ubuntu 24.04 or later use the glibc 2.39 build. |
 | [macOS 12 or later](#install-on-macos) | Apple Silicon `arm64` or Intel `universal`, DMG or ZIP | Experimental. The Mac app uses native keyboard layouts, Accessibility and a menu bar item. Physical input still needs testing on a Mac. |
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/settings-dark.png">
+  <img src="docs/settings-light.png" width="800" alt="Correction in kbd53 on Linux. Try ghbdtn to get привет. The shortcut list shows Pause to correct and Shift plus Pause to undo.">
+</picture>
 
 ## Install on Linux
 
@@ -27,23 +33,23 @@ to the package you intend to install.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-sudo apt install ./kbd53_9.4.0_amd64.deb
+sudo apt install ./kbd53_9.7.3_amd64.deb
 ```
 
 1. Add at least two XKB keyboards in system settings, for example English (US)
    and Russian (Macintosh).
 2. Run `kbd53 configure` as your regular user. It checks keyboard access,
-   requests `sudo` if needed and enables the extension on GNOME. **Set up**
+   requests `sudo` if needed and enables the extension on GNOME. **System → Set up**
    in Settings runs the same command in a terminal. If prompted, sign out
    completely and sign in again.
 3. Open **kbd53** from the application menu. If the GNOME extension is
    still off, click **Enable…**, review what it does and click **Enable**.
-   The extension adds a keyboard icon to the top bar, identifies the active
+   The extension adds an arrow indicator to the top bar, identifies the active
    app and supports three or more layouts on GNOME Wayland. **On Ubuntu
    24.04 with GNOME 46, enable it even for two keyboards.** Settings
    explains when the [fallback](#troubleshooting) is available.
 4. Click **Start** and [try a correction](#try-a-correction). Turn on
-   **Launch at login** for automatic startup. Closing Settings leaves the
+   **System → Launch at login** for automatic startup. Closing Settings leaves the
    service running.
 
 **Keyboard access matters.** kbd53 reads keyboard events and uses
@@ -54,12 +60,25 @@ The GNOME extension skips password, PIN and private fields when the
 application reports them. On X11 and GNOME without the extension, field
 information can be missing. **Pause kbd53 before entering sensitive data.**
 
+On Linux, use the default seat (`seat0`) with one graphical login per user.
+When logind reports a locked, inactive or remote session, kbd53 closes the
+input devices. A second graphical login for the same account also stops
+corrections. Close the other login and type a fresh word to resume.
+Commands from another login cannot control the running service.
+A reported session change clears the previous word, undo, selection history,
+suggestions and remembered app layouts, even if you return to the same field.
+If logind removes your login or restarts, stop the service and start it
+again in the active local desktop. An app connected to a remote computer
+can still run in a local session. Use **Apps → Disabled** for such an app.
+Where GNOME runs without logind, only the desktop's own protection and
+the local account check are available.
+
 ### Portable Linux archive
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
-tar -xzf kbd53-9.4.0-linux-x86_64.tar.gz
-cd kbd53-9.4.0-linux-x86_64
+tar -xzf kbd53-9.7.3-linux-x86_64.tar.gz
+cd kbd53-9.7.3-linux-x86_64
 ./bin/kbd53 configure
 ./bin/kbd53-ui
 ```
@@ -96,13 +115,17 @@ Use the keyboard to correct text without moving focus.
    kbd53 send keystrokes to the active field. Relaunch if macOS asks.
 6. The service starts when access is ready. If it shows **Stopped**, click
    **Start**. [Try a correction](#try-a-correction), then close Settings
-   to leave kbd53 in the menu bar. Enable **Launch at login** if desired.
+   to leave kbd53 in the menu bar. Enable **System → Launch at login** if desired.
 
 Use ordinary keyboard layouts. The app skips unsupported input methods,
 Secure Input, detected protected fields, uncertain focus and typing with
 Caps Lock enabled. Field detection depends on the foreground app and can
 miss sensitive fields. **Pause kbd53 before entering sensitive data.** If
 a function key runs a system command, check its binding or try the Fn key.
+
+A reported change of user, sleep or loss of input permissions resets the
+editing history. The service rechecks the field and keyboard before each
+batch. macOS may not report a brief screen lock as a change of user.
 
 To use the CLI from this guide, add the app's executable directory to your
 current terminal session.
@@ -126,28 +149,66 @@ regular keyboard layout first.
 
 ## Try a correction
 
-1. In Settings, check that **Auto-correct** is on. Choose English (US)
-   or ABC as the active keyboard and click **Input test**.
+Open **Correction**. The first panel lets you type through the actual
+keyboard service. It suggests an example that works with the active layout
+and your correction settings. The two keycaps show the same physical key.
+For an English and Russian pair, try the following steps.
+
+1. Turn **Auto-correct** on, select English (US) or ABC and click the
+   field under **Try it here**.
 2. Type `ghbdtn` and press Space. You should see `привет` followed by a
    space, with Russian active.
 3. Keep the cursor in the field. Press **Shift+Pause** on Linux or tap
    **right Shift twice** on macOS. Undo restores `ghbdtn` and English.
-   If you changed the shortcut, use the undo hint beside **Input test**.
-   **Clear** empties the field and puts the cursor back for another try.
+   If you changed the shortcut, follow the undo hint above the field.
+   Click **Clear** to empty it and try again.
+
+For a manual test, turn **Auto-correct** off. Type the word and follow the
+prompt above the field. With the default Linux shortcuts, the **Pause** key
+fixes the word. The **Pause** button in the window suspends the service.
+
+The arrows in the GNOME panel show automatic correction. One arrow above
+three keys means manual mode. Two bars indicate that correction is paused
+or unavailable. Open the menu for the current status and shortcuts.
+
+Use the sidebar to go straight to **Layouts**, **Rules**, **Apps** or
+**System**. A narrow window puts these sections across the top. The
+**System** page contains the interface language, startup, permissions,
+diagnostics and the option to stop the service. Closing the window keeps
+the service running.
 
 ## Interface language
 
-Choose **System**, **Русский** or **English** in Settings. The GNOME menu,
-X11 tray and Mac menu bar follow your choice. With the service running,
-use `kbd53 language auto`, `kbd53 language ru` or `kbd53 language en` to
-save the same choice. Keyboard layouts and dictionaries stay unchanged.
+Open **System → Interface language** or use the globe at the bottom of the
+sidebar on another page. Choose
+**Deutsch**, **English** or **Русский**. The first entry, **System**, shows
+the language kbd53 will use automatically. All language names stay in their
+own language, so you can switch back even if you pick the wrong one.
+Use Tab to reach the list and Enter or Space to open it and select an entry.
 
-In `[general]`, `language` accepts `"auto"` (default), `"ru"` or `"en"`.
-Choosing **System** removes this optional key. In automatic mode kbd53
-uses the preferred languages from `NSLocale` on macOS. On Linux it reads
-the first nonempty value of `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` or `LANG`,
-in that order. It uses the first English or Russian entry in the list
-and falls back to English if neither appears.
+Settings, the GNOME menu, the X11 tray and the Mac menu bar follow the new
+choice. You can keep editing a rule while you change languages from a terminal.
+Your keyboards, dictionaries, shortcuts, last word and available undo stay
+the same. An open diagnostic report keeps its original text. Run it again to
+read it in the new language. System permission prompts use the OS language.
+
+| To use | With the service running | In `[general]` |
+| --- | --- | --- |
+| System preference | `kbd53 language auto` | Omit `language`, or set `language = "auto"` |
+| German | `kbd53 language de` | `language = "de"` |
+| English | `kbd53 language en` | `language = "en"` |
+| Russian | `kbd53 language ru` | `language = "ru"` |
+
+**System** removes the saved override. If the service is stopped, use Settings
+to save a choice for the next start. With `kbd53 status`, `language=auto lang=de`
+means that the service follows the system and is currently using German.
+
+macOS supplies its preferred languages in order. Linux uses the first nonempty
+value of `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` or `LANG`. Regional forms such as
+`de_AT.UTF-8` select German. A list such as `fr:ru:de` selects Russian.
+When none of the entries match, kbd53 uses English.
+
+To contribute another language, see [Adding a translation](DESIGN.md#adding-a-translation).
 
 ## Everyday use
 
@@ -163,7 +224,12 @@ and falls back to English if neither appears.
   `я хочу`. During fast typing, kbd53 can wait briefly and correct two
   words together. Pressing Enter or moving the caret during that wait
   cancels the correction. Turn automatic correction off to work manually.
-- Choose **Double Shift**, F12 or Pause (F15 on Mac) for word correction.
+- **[Short words (EN → RU)](#short-words)** can include a conjunction or
+  preposition in the same correction. The option starts off.
+- In **Correction → Fix word or selection**, choose **2× Left Shift**,
+  F12 or Pause (F15 on Mac). The next row shows the matching undo command.
+  Use the arrow keys to browse available choices, Enter to select one or
+  Escape to close the menu.
   Shift plus the chosen function key undoes a change. `kbd53 hotkey off`
   disables the built-in word shortcut. Enable **Cycle layouts**
   or run `kbd53 cycle on` to repeat the same gesture on the same word.
@@ -189,6 +255,58 @@ and falls back to English if neither appears.
 - `kbd53 pause` clears input history and releases reserved shortcuts.
   `kbd53 resume` restores operation. Stop the Linux service with `kbd53 quit`.
 
+### Short words
+
+Turn on **Correction → Short words (EN → RU)** with **Auto-correct** enabled,
+or run `kbd53 short-words on`. This adds seven English key positions for
+Russian words of one letter, in both cases. The keys `b f d c r j e` produce
+`и а в с к о у` on a standard Russian keyboard.
+
+Start in an empty field with English active. Type the keys below, including
+the last Space. The first space stays visible while you type the next word.
+
+| Keys | Result | Reason |
+| --- | --- | --- |
+| `b ` | `b ` | A single letter needs more evidence. Your word shortcut can fix it now. |
+| `b ghbdtn ` | `и привет ` | The dictionary confirms `привет`. |
+| `F rfr ` | `А как ` | The capital letter is preserved. |
+| `f ns ` | `f ns ` | Both words are short. |
+| `b z yt [jxe ` | `и я не хочу ` | A conjunction can introduce other short words. |
+| `ghbdtn b vbh ` | `привет и мир ` | During fast typing, two confirmed words can include the letter between them. |
+| `plan b ghbdtn ` | `plan b привет ` | A label after an English word stays intact. |
+
+Undo restores the whole correction, including spaces and the previous
+keyboard. With cycling enabled, the next word shortcut affects just the
+last word. If the first word was already corrected when you typed the
+next one, each correction has its own scope.
+
+The extra rule needs a continuous stretch of typing and one ordinary space
+between words. A pause of more than two seconds, a double space, a change
+of focus or moving the caret can prevent it. On GNOME Wayland, install the
+matching extension for the best coverage. On a Mac the app checks the
+Accessibility caret. Where positions are unavailable, including X11 and
+GNOME without the extension, an initial letter is left alone unless kbd53
+observed Select All followed by Backspace (Delete on Mac). The test field
+in Settings can confirm its own empty state on desktops that identify
+the app. In other fields, the next full word and the manual shortcut
+still work.
+
+A literal `b` at the start of a field can look exactly like a conjunction.
+If you often type labels, keep the option off or add a **Keep** rule for
+that letter. A change made silently by the editor may go undetected.
+Use `kbd53 short-words off` to return to the default.
+
+### When typing code or commands
+
+Auto-correction skips the value in common forms such as `x = ghbdtn`,
+`name = "ghbdtn"`, `{"id": "ghbdtn"}`, `git add ghbdtn` and
+`SELECT * FROM ghbdtn`. It can still correct the next word. Use your
+word shortcut to change the value deliberately. Explicit rules take
+priority. Ordinary quotes or a single keyword can also appear in prose,
+so `"ghbdtn"` and `select ghbdtn` can still change. For whole files,
+terminals and longer commands choose **Manual only** or **Disabled** in
+**Apps**.
+
 ### Edit selected text
 
 In `hello ghbdtn hello`, highlight `ghbdtn` and use your word shortcut.
@@ -197,7 +315,7 @@ The app prefers the active layout if it can type the whole selection.
 If several other layouts imply different physical keys, choose the source
 layout and select again.
 
-Under **Case…**, choose a free F12 or Pause (F15 on Mac), for example
+Under **Correction → Change selection case**, choose a free F12 or Pause (F15 on Mac), for example
 `kbd53 case-key F12`. If both function keys are busy on Mac, choose
 **2× Right Option** (`kbd53 case-key DoubleRightOption`). Use this only
 if you do not already use that gesture for Dictation or another shortcut.
@@ -225,13 +343,20 @@ selection is still highlighted. Try a shorter phrase and let the edit
 finish before typing. For long passages in Chromium on GNOME Wayland,
 use the browser's native Wayland mode when available.
 
+If a correction stops partway through, check the text before continuing.
+kbd53 cannot reliably tell how much the editor accepted. It skips the
+unfinished word until a space and never tries to erase a partial edit in
+another field. If only the return to your previous layout failed, check
+the keyboard indicator. You can still undo a completed correction in the
+same field.
+
 ## Choose layouts, rules and applications
 
 **Layouts** shows the desktop order, variants and dictionary coverage.
 With US, German and Russian enabled, cycling can produce `Y → Z → Н → Y`.
 Some adjacent layouts produce identical text. To go straight from US to
 Russian, select that pair. German stays available in system settings.
-Click **Configure manual and auto separately** to edit each list. Use the
+Click **Set manual and automatic fixes separately** to edit each list. Use the
 preview to see both results without editing a document.
 
 - **Manual** applies to the last word, selection and cycling. Choose at
@@ -243,13 +368,20 @@ preview to see both results without editing a document.
   standard keyboard. When variants disagree on the letter or separator,
   the detector can leave a word alone.
 
+**Identical spellings.** When both the word and its separator would stay
+the same, a dictionary match leaves the current keyboard active. Type
+`also` and Space on DE and the next German Z still gives `z`. A rule or a
+manual correction can switch keyboards without changing any letters. Undo
+restores the previous keyboard once, even with cycling or retyping off.
+
 After changing the system layout list, its order or XKB options, open
 Settings. If you see **Keyboard layouts changed**, click **Restart**.
 On Mac you can also choose **Restart service** from the menu bar.
 Resume first if paused. While a restart is needed, kbd53 releases its
 shortcuts and leaves your text alone. Restarting clears the last word
 and undo history. Select an existing word to correct it again.
-With an older service, use **Stop service** and **Start** to refresh the list.
+With an older service, choose **System → Stop**, confirm and click **Start**
+to refresh the list.
 
 In **Rules**, choose **Keep unchanged** or a destination layout for a
 word or prefix. Matching ignores case. Any matching **Keep unchanged**
@@ -257,10 +389,13 @@ rule wins. Among destination rules, an exact match wins, followed by the
 longest matching prefix. An exact destination rule can override a dictionary
 entry and the minimum word length. A missing destination or excluded pair
 leaves the text unchanged. The preview includes a valid draft. Click
-**Save** to apply changes. If someone edited the same settings on disk,
-the draft stays open for review.
+**Save**, press Ctrl+S on Linux or press Command+S on macOS to apply changes.
+The current valid word is included. Use **Add** to keep entering rules
+before saving. When you change sections with a draft open, you can save,
+discard or stay. Escape keeps the draft. If someone edited the same
+settings on disk, the draft stays open for review.
 
-**Suggest an exception after two undos** is off by default. When enabled,
+**Suggest exceptions after two undos** is off by default. When enabled,
 undo the same automatic single-word correction twice with kbd53 to receive
 an offer in the menu and Settings. Review it in **Rules**. Acceptance saves
 an exact **Keep unchanged** rule across layouts. Dismissal leaves the file
@@ -280,7 +415,7 @@ When the desktop provides no app ID, the strongest configured restriction
 applies. GNOME Wayland without the extension cannot identify apps. A
 blocklist then disables correction everywhere.
 
-**Remember layout until kbd53 exits** requires GNOME Wayland, the updated
+**Remember each app’s layout** requires GNOME Wayland, the updated
 extension, XKB sources only and [per-window switching](https://help.gnome.org/gnome-help/keyboard-layouts.html)
 turned off. It remembers up to 64 app and layout IDs in memory. New input,
 a held key or a manual switch cancels an attempt. On X11 another client can
@@ -326,8 +461,8 @@ Dictionary licenses accompany the files. Rust dependency notices are in
 
 ## Build from source
 
-Use the repository root or unpack `kbd53-9.4.0-source.tar.gz`. The project
-requires Rust and Cargo 1.85 or later, Make, Bash and Python 3. Cargo uses
+Use the repository root or unpack `kbd53-9.7.3-source.tar.gz`. The project
+requires Rust and Cargo 1.85 or later, Make, Bash and Python 3.11+. Cargo uses
 `Cargo.lock`. Packaging downloads two dictionaries and checks their SHA-256
 digests. An installed copy can run offline.
 
@@ -441,8 +576,21 @@ GTK desktops, see [TESTING.md](TESTING.md).
 
 ## Upgrades and removal
 
-Settings from 9.3.0 work without migration. Back up your file before editing.
-Before downgrading, restore the backup or remove `general.language`,
+Settings from 9.3.0 through 9.7.2 work without migration. If you still see
+the old icon or language after updating the GNOME extension, sign out and
+back in.
+
+**Going back to 9.6.0 or earlier** after enabling short words requires
+`kbd53 short-words off` while the new service is running. This removes
+`short_words` from `[general]`. If you already downgraded, remove that key
+from the profile before launching the older version.
+
+**Going back to 9.4.0** with German selected requires one step first. Choose
+**System** in Settings or run `kbd53 language auto` while 9.7.3 is running.
+If you have already downgraded, remove `language = "de"` from `[general]`.
+
+**Going back to 9.3.0 or earlier** also requires removing newer settings.
+Back up your file before editing. Restore a compatible backup or remove `general.language`,
 `general.case_hotkey`, `layouts.manual`, `rules.entries`,
 `rules.suggest_exceptions`, `apps.manual_only` and `apps.remember_layout`.
 Replace `=` selectors in `layouts.pairs` with

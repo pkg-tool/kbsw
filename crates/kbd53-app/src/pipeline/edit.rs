@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use kbd53_core::buffer::Terminator;
 use kbd53_core::rules::{
     best_layout_for_replacement_units, cycle_word_text, cycle_word_units, previous_word_plan,
-    sentence_plan, short_prefix_with_rules,
+    russian_short_prefix, sentence_plan, short_prefix_with_rules,
 };
 use kbd53_core::{LayoutId, ReplacementUnit, Word};
-use kbd53_platform::window::{Selection, MAX_SELECTION_CHARS};
+use kbd53_i18n::text;
+use kbd53_platform::window::{Focus, Selection};
 use kbd53_platform::{InputInjector, PlatformError};
 
-use super::{find_layout, sync_layout_context, OrchState};
+use super::{find_layout, sync_layout_context, OrchState, RunStart};
 
 pub(super) struct Undo {
     pub(super) when: Instant,
@@ -41,16 +42,23 @@ pub(super) struct LastWord {
 }
 
 impl Undo {
-    fn new(layout: LayoutId, text_layout: LayoutId, original: String, text: &str) -> Self {
+    fn layout_only(layout: LayoutId) -> Self {
         Self {
             when: Instant::now(),
             layout,
             automatic: None,
+            replacement: None,
+        }
+    }
+
+    fn new(layout: LayoutId, text_layout: LayoutId, original: String, text: &str) -> Self {
+        Self {
             replacement: (original != text).then(|| RestoreText {
                 layout: text_layout,
                 original,
                 corrected_len: text.chars().count() as u32,
             }),
+            ..Self::layout_only(layout)
         }
     }
 
@@ -68,11 +76,15 @@ fn unavailable(reason: &str) -> PlatformError {
 }
 
 fn check_caret(state: &mut OrchState, expected: Option<LayoutId>) -> Result<(), PlatformError> {
-    if state.refresh_context()? || state.blocked() || state.caps_interrupted {
-        return Err(unavailable("focus changed, restricted or paused"));
+    if state.refresh_context()?
+        || state.blocked()
+        || state.caps_interrupted
+        || !state.session_changes.is_empty()
+    {
+        return Err(unavailable(text::edit_blocked()));
     }
     if expected.is_some_and(|id| id != state.current_layout) {
-        return Err(unavailable("layout changed during correction"));
+        return Err(unavailable(text::input_layout_changed()));
     }
     // A word typed before a physical toggle has an independent source.
     // Confirm where the keyboard ended up before planning another switch.
@@ -83,7 +95,7 @@ fn check_caret(state: &mut OrchState, expected: Option<LayoutId>) -> Result<(), 
         confirm_layout(state, state.current_layout)?;
     }
     if !state.held.is_empty() {
-        return Err(unavailable("input continued during correction"));
+        return Err(unavailable(text::edit_more_input()));
     }
     if state.latest.load(Ordering::Acquire) != state.processed {
         return Err(PlatformError::InputQueued);
@@ -112,9 +124,7 @@ pub(super) fn confirm_layout(state: &mut OrchState, target: LayoutId) -> Result<
         let remaining = (budget + window).saturating_sub(start.elapsed());
         if remaining.is_zero() {
             current?;
-            return Err(unavailable(
-                "layout switch was not confirmed; text left untouched",
-            ));
+            return Err(unavailable(text::edit_unconfirmed()));
         }
         std::thread::sleep(Duration::from_millis(4).min(remaining));
     }
@@ -171,16 +181,36 @@ pub(super) fn guarded_edit(
     text: &str,
     undo_text: &str,
 ) -> Result<(), PlatformError> {
-    let layout = find_layout(&state.layouts, target)?;
     if text.is_empty() || matches!(range, EditRange::Previous(0)) {
-        return Err(unavailable("empty correction"));
+        return Err(unavailable(text::empty_correction()));
     }
+    let delay = prepare(state, target, text, undo_text)?;
+    commit(state, target, range, text, undo_text, delay)
+}
+
+fn prepare(
+    state: &OrchState,
+    target: LayoutId,
+    text: &str,
+    undo_text: &str,
+) -> Result<Duration, PlatformError> {
+    let layout = find_layout(&state.layouts, target)?;
     state.injector.validate_text(layout, text)?;
-    let commit_delay = if text.is_ascii() && undo_text.is_ascii() {
-        Duration::ZERO
+    if text.is_ascii() && undo_text.is_ascii() {
+        Ok(Duration::ZERO)
     } else {
-        state.window.commit_delay()?
-    };
+        state.window.commit_delay()
+    }
+}
+
+fn commit(
+    state: &mut OrchState,
+    target: LayoutId,
+    range: EditRange<'_>,
+    text: &str,
+    undo_text: &str,
+    commit_delay: Duration,
+) -> Result<(), PlatformError> {
     if !commit_delay.is_zero() {
         let count = match range {
             EditRange::Previous(count) => count,
@@ -192,10 +222,9 @@ pub(super) fn guarded_edit(
             || !fits_delivery(undo_text, commit_delay, erase_on_undo)
         {
             state.clear_history();
-            return Err(PlatformError::Unsupported(state.hint(
-                "shorter-selection",
-                "select less text to replace it safely",
-            )));
+            return Err(PlatformError::Unsupported(
+                state.hint("shorter-selection", text::panel_hint_shorter_selection()),
+            ));
         }
     }
     let original_layout = state.current_layout;
@@ -213,17 +242,19 @@ pub(super) fn guarded_edit(
             // Recheck the range, its entire contents and the input queue.
             let gesture = state
                 .selection_gesture
-                .ok_or_else(|| unavailable("selection lost"))?;
+                .ok_or_else(|| unavailable(text::edit_selection_lost()))?;
             let current = state.window.selection(&state.focus, gesture);
             if !matches!(&current, Ok(Some(selection)) if selection == expected) {
                 // A failed range check must not leave the keyboard switched
                 // when focus and physical input are still unchanged.
                 if original_layout != target {
-                    switch(state, original_layout)?;
+                    if let Err(error) = switch(state, original_layout) {
+                        tracing::warn!(%error, "could not restore the keyboard after a selection change");
+                    }
                 }
                 return Err(current
                     .err()
-                    .unwrap_or_else(|| unavailable("selection changed during correction")));
+                    .unwrap_or_else(|| unavailable(text::edit_selection_changed())));
             }
             check_caret(state, Some(target))?;
             0
@@ -233,16 +264,18 @@ pub(super) fn guarded_edit(
     // A replacement can span multiple writes. If a click or another
     // key arrives, don't send the rest to a potentially different field.
     let check_input = || {
-        if state.focus_events.load(Ordering::Acquire) != focus_events {
-            return Err(unavailable("focus changed during correction"));
+        if !state.session_changes.is_empty()
+            || state.focus_events.load(Ordering::Acquire) != focus_events
+        {
+            return Err(unavailable(text::input_context_changed()));
         }
         if state.latest.load(Ordering::Acquire) != state.processed {
-            return Err(unavailable("input continued during correction"));
+            return Err(unavailable(text::edit_more_input()));
         }
         Ok(())
     };
     check_input()?;
-    deliver_text(
+    let delivery = deliver_text(
         state.injector.as_mut(),
         count,
         text,
@@ -251,19 +284,34 @@ pub(super) fn guarded_edit(
         || {
             let (field, source) = state.window.context()?;
             if field != state.focus {
-                return Err(unavailable("focus changed between words"));
+                return Err(unavailable(text::input_context_changed()));
             }
             let same_layout = match source {
-                Some(code) => code == find_layout(&state.layouts, target)?.display_name,
+                Some(code) => crate::sources::target_layout(&state.layouts, &code)
+                    .is_ok_and(|layout| layout.id == target),
                 None => state.layout_ctl.current()? == target,
             };
             if !same_layout {
-                return Err(unavailable("layout changed between words"));
+                return Err(unavailable(text::input_layout_changed()));
             }
             Ok(())
         },
-    )?;
-    check_input()
+    )
+    .and_then(|()| check_input());
+    if let Err(error) = delivery {
+        // The client may already have consumed Backspace or a prefix.
+        // Never replay it, roll it back blindly or correct the next suffix.
+        state.buffer.discard_until_space();
+        state.hint("edit-interrupted", text::panel_hint_edit_interrupted());
+        return Err(error);
+    }
+    state.clear_hint();
+    // A completed replacement (including Undo) can itself establish the
+    // next boundary. Never rely on a partially delivered replacement.
+    if text.ends_with(' ') {
+        state.run_start = RunStart::AfterSpace;
+    }
+    Ok(())
 }
 
 // A selection starts with no Backspaces and the first write must replace
@@ -277,30 +325,59 @@ fn deliver_text(
     mut check_field: impl FnMut() -> Result<(), PlatformError>,
 ) -> Result<(), PlatformError> {
     if commit_delay.is_zero() {
-        return injector.replace(count, text, check_input);
+        return injector.replace(count, text, check_input, &mut check_field);
     }
     let mut start = 0;
     for index in unicode_starts(text, count > 0) {
-        injector.replace(count, &text[start..index], check_input)?;
+        injector.replace(count, &text[start..index], check_input, &mut check_field)?;
         std::thread::sleep(commit_delay);
         check_input()?;
-        if index != 0 {
-            // After a busy client receives a word and its space, recheck
-            // the field and source before sending the next word.
-            check_field()?;
-            check_input()?;
-        }
+        // Even the first pause, after Backspace alone, can move focus.
+        // Some clients change the field without notifying the watcher.
+        check_field()?;
+        check_input()?;
         start = index;
         count = 0;
     }
-    injector.replace(count, &text[start..], check_input)
+    injector.replace(count, &text[start..], check_input, &mut check_field)
+}
+
+// A transient error is recoverable only if the *same* field, keymap,
+// source and physical input are still observable after the failure.
+fn unchanged(
+    state: &mut OrchState,
+    layout: LayoutId,
+    field: &Focus,
+    focus: u64,
+) -> Result<(), PlatformError> {
+    state.check_layouts()?;
+    check_caret(state, Some(layout))?;
+    if &state.focus != field || state.focus_events.load(Ordering::Acquire) != focus {
+        return Err(unavailable(text::input_context_changed()));
+    }
+    Ok(())
 }
 
 fn restore_keyboard(state: &mut OrchState, layout: LayoutId) -> Result<(), PlatformError> {
     if state.current_layout != layout {
+        let current = state.current_layout;
+        let focus = state.focus_events.load(Ordering::Acquire);
+        let field = state.focus.clone();
         // Keep the new keymap through the final synthetic release.
         std::thread::sleep(Duration::from_millis(12));
-        switch(state, layout)?;
+        if let Err(error) = switch(state, layout) {
+            if !matches!(
+                error,
+                PlatformError::Unavailable(_) | PlatformError::Io { .. }
+            ) {
+                return Err(error);
+            }
+            // Text has already been delivered. A failed layout restore
+            // with a stable caret does not undo that successful change.
+            unchanged(state, current, &field, focus)?;
+            tracing::warn!(%error, "could not restore the previous keyboard layout");
+            state.hint("layout-retained", text::panel_hint_layout_retained());
+        }
     }
     Ok(())
 }
@@ -318,7 +395,7 @@ fn write_change(
         return Ok(false);
     }
     let count =
-        u32::try_from(original.chars().count()).map_err(|_| unavailable("edit too large"))?;
+        u32::try_from(original.chars().count()).map_err(|_| unavailable(text::edit_too_large()))?;
     guarded_edit(state, target, EditRange::Previous(count), text, undo_text)?;
     state.statistics.corrections += 1;
     Ok(true)
@@ -335,11 +412,19 @@ fn replace(
 ) -> Result<bool, PlatformError> {
     let layout = state.current_layout;
     let changed = write_change(state, target, &original, text, &original)?;
-    if changed || cycle.is_some() {
+    if changed || state.current_layout != layout {
         state.undo = Some(Undo::new(layout, source, original, text));
         state.last_word = cycle;
     }
     Ok(changed)
+}
+
+#[derive(Clone, Copy)]
+struct CheckedPrefix {
+    // Drop these one-to-one mappings if the input method disagrees.
+    length: usize,
+    // A letter at the start has no independent left neighbour.
+    from_start: bool,
 }
 
 pub(super) struct AutoEdit {
@@ -347,6 +432,9 @@ pub(super) struct AutoEdit {
     to: LayoutId,
     original: String,
     text: String,
+    prefix: Option<CheckedPrefix>,
+    // Only dictionary-confirmed words may anchor an ambiguous connector.
+    confirmed: bool,
     spelling: Option<String>,
 }
 
@@ -408,6 +496,8 @@ fn automatic_cycle_requires_matching_keystrokes_and_visible_length() {
         to: LayoutId(1),
         original: "z ".into(),
         text: "я ".into(),
+        prefix: None,
+        confirmed: false,
         spelling: None,
     };
     assert!(edit.last_word(&keys).is_some());
@@ -471,7 +561,7 @@ impl LastWord {
             &state.sentence_units,
             state.current_layout,
             state.manual_layouts(),
-            &state.dicts,
+            state.detector.dictionaries(),
         )?;
         Some(Self {
             keys: keys.to_vec(),
@@ -482,23 +572,13 @@ impl LastWord {
     }
 
     fn selected(state: &OrchState, text: &str, keyboard: LayoutId) -> Result<Self, SelectionIssue> {
-        if text.chars().count() > MAX_SELECTION_CHARS
-            || text.chars().any(char::is_control)
-            || !text.chars().any(char::is_alphabetic)
-        {
+        if !Selection::valid_text(text) || !text.chars().any(char::is_alphabetic) {
             return Err(SelectionIssue::Invalid);
         }
         // A selection may predate this process or use a different alphabet
         // from the active keyboard. Require one source for the entire range.
         let current = find_layout(&state.layouts, keyboard).map_err(|_| SelectionIssue::Invalid)?;
-        let encode = |source: &kbd53_core::Layout| {
-            text.chars()
-                .map(|ch| {
-                    let (code, shift) = source.map.encode(ch)?;
-                    Some(ReplacementUnit::new(code, shift, ch))
-                })
-                .collect::<Option<Vec<_>>>()
-        };
+        let encode = |source: &kbd53_core::Layout| crate::correction::encode(source, text);
         let (source, keys) = if let Some(keys) = encode(current) {
             (current.id, keys)
         } else {
@@ -540,13 +620,11 @@ impl LastWord {
         state: &OrchState,
         after: LayoutId,
     ) -> Result<Option<(LayoutId, String)>, PlatformError> {
-        let layouts = state.manual_layouts();
-        let index = layouts
-            .clone()
-            .position(|layout| layout.id == after)
-            .ok_or_else(|| unavailable("word layout is no longer available"))?;
-        for next in layouts.clone().skip(index + 1).chain(layouts.take(index)) {
-            let text = cycle_word_text(&self.keys, self.source, next, &state.dicts);
+        let candidates = crate::correction::cycle_layouts(state.manual_layouts(), after)
+            .ok_or_else(|| unavailable(text::edit_word_layout()))?;
+        for next in candidates {
+            let text =
+                cycle_word_text(&self.keys, self.source, next, state.detector.dictionaries());
             // Some XKB variants have dead keys or cannot type the preserved
             // punctuation. Try the next group without touching the editor.
             match state.injector.validate_text(next, &text) {
@@ -622,6 +700,35 @@ fn word_result(changed: bool) -> String {
     .into()
 }
 
+/// Retain a possible left neighbour without authorizing any retyping.
+/// A separate word in the same target must confirm the connector.
+pub(super) fn can_bridge(state: &OrchState) -> bool {
+    let Some((end, prev)) = &state.overlap else {
+        return false;
+    };
+    if !state.cfg.general.short_words
+        || !prev.confirmed
+        || !prev.original.ends_with(' ')
+        || !prev.matches_history(state, *end)
+    {
+        return false;
+    }
+    let (Ok(source), Ok(target)) = (
+        find_layout(&state.layouts, prev.from),
+        find_layout(&state.layouts, prev.to),
+    ) else {
+        return false;
+    };
+    russian_short_prefix(
+        &state.sentence_units[*end..],
+        source,
+        target,
+        state.detector.dictionaries(),
+        state.detector.rules(),
+    )
+    .is_some()
+}
+
 /// A space can arrive before an earlier separator is replayed. Keep that
 /// separator and any extra spaces. A short word is safe only when the entire
 /// suffix passes the same language checks used for a short prefix.
@@ -639,8 +746,13 @@ pub(super) fn continue_at_space(state: &mut OrchState) -> Option<AutoEdit> {
         }
         let source = find_layout(&state.layouts, prev.from).ok()?;
         let target = find_layout(&state.layouts, prev.to).ok()?;
-        let part =
-            short_prefix_with_rules(tail, source, target, &state.dicts, state.detector.rules())?;
+        let part = short_prefix_with_rules(
+            tail,
+            source,
+            target,
+            state.detector.dictionaries(),
+            state.detector.rules(),
+        )?;
         if part.backspaces != tail.len() {
             return None;
         }
@@ -648,6 +760,7 @@ pub(super) fn continue_at_space(state: &mut OrchState) -> Option<AutoEdit> {
         prev.spelling = None;
     }
     prev.original.extend(tail.iter().map(|u| u.original));
+    prev.confirmed = false;
     Some(prev)
 }
 
@@ -671,11 +784,20 @@ pub(super) fn plan_switch(
         .chars()
         .count()
         .checked_sub(backspaces)
-        .ok_or_else(|| unavailable("correction exceeds word length"))?;
+        .ok_or_else(|| unavailable(text::edit_word_length()))?;
     let mut original: String = word.text.chars().skip(skip).collect();
     original.push(sep);
     let mut text = retype.to_string();
     text.push(word.separator_in(layout).unwrap_or(sep));
+    let mut checked = None;
+    let core = retype.trim_end_matches(['.', ',', '!', '?', ':', ';']);
+    let rules = state.detector.rules();
+    let confirmed = state.cfg.general.short_words
+        && skip == 0
+        && core.chars().count() >= state.cfg.detection.min_word_len.max(3)
+        && core.chars().all(char::is_alphabetic)
+        && rules.resolve_at_boundary(&word.text).is_none()
+        && state.detector.dictionaries().contains(to, core);
 
     // The entire edit, including adjacent words, must match a contiguous
     // suffix of the live history. The cursor is checked again after switching.
@@ -700,18 +822,43 @@ pub(super) fn plan_switch(
             });
             let floor = previous.map_or(0, |(pos, _)| *pos);
             let mut end = start;
-            if let Some(prefix) = short_prefix_with_rules(
-                &history[floor..end],
-                source,
-                layout,
-                &state.dicts,
-                state.detector.rules(),
-            ) {
+            let gap = &history[floor..end];
+            // The new exception must cover the entire leading phrase or
+            // the entire gap. "plan b" is never a candidate for "и".
+            let extended = if confirmed
+                && previous.map_or(state.run_start != RunStart::AfterSpace, |(_, p)| {
+                    p.confirmed
+                }) {
+                russian_short_prefix(gap, source, layout, state.detector.dictionaries(), rules)
+            } else {
+                None
+            };
+            let has_connector = extended.is_some();
+            let prefix = extended.or_else(|| {
+                short_prefix_with_rules(gap, source, layout, state.detector.dictionaries(), rules)
+            });
+            if let Some(prefix) = prefix.filter(|p| start - p.backspaces >= state.short_floor) {
                 end -= prefix.backspaces;
+                if end == 0 {
+                    checked = Some(CheckedPrefix {
+                        length: prefix.backspaces,
+                        from_start: true,
+                    });
+                }
                 original = history[end..].iter().map(|u| u.original).collect();
                 text.insert_str(0, &prefix.text);
             }
             if let Some((_, prev)) = previous.filter(|(pos, _)| *pos == end) {
+                checked = if has_connector {
+                    // A client can change the connector at the same offset.
+                    // Only the final independent word remains safe then.
+                    Some(CheckedPrefix {
+                        length: prev.original.chars().count() + gap.len(),
+                        from_start: prev.prefix.is_some_and(|p| p.from_start),
+                    })
+                } else {
+                    prev.prefix
+                };
                 original.insert_str(0, &prev.original);
                 text.insert_str(0, &prev.text);
             }
@@ -722,18 +869,51 @@ pub(super) fn plan_switch(
         to,
         original,
         text,
+        prefix: checked,
+        confirmed,
         spelling: None,
     }))
 }
 
-pub(super) fn apply_switch(state: &mut OrchState, edit: AutoEdit) -> Result<(), PlatformError> {
+pub(super) fn apply_switch(state: &mut OrchState, mut edit: AutoEdit) -> Result<(), PlatformError> {
     if state.current_layout != edit.from {
-        return Err(unavailable("source layout changed before correction"));
+        return Err(unavailable(text::input_layout_changed()));
     }
     if !state.cfg.detection.allow_retype {
         switch(state, edit.to)?;
         state.clear_history();
+        if state.current_layout != edit.from {
+            state.undo = Some(Undo::layout_only(edit.from));
+        }
         return Ok(());
+    }
+
+    // The IM can still be processing Space when the edit is planned.
+    // Check at delivery time, before switching or sending a Backspace.
+    if let Some(prefix) = edit.prefix {
+        let length = edit.original.chars().count();
+        let end = state.sentence_units.len();
+        let matches = if let Some(last) = state
+            .sentence_last_event
+            .filter(|_| (!prefix.from_start || length == end) && edit.matches_history(state, end))
+        {
+            state
+                .window
+                .typing_matches(
+                    &state.focus,
+                    length,
+                    length - prefix.length,
+                    prefix.from_start,
+                    last,
+                )?
+                .unwrap_or(!prefix.from_start || state.run_start != RunStart::Unknown)
+        } else {
+            false
+        };
+        if !matches {
+            edit.original = edit.original.chars().skip(prefix.length).collect();
+            edit.text = edit.text.chars().skip(prefix.length).collect();
+        }
     }
 
     // Only the final word of a multiword auto-correction can be cycled.
@@ -808,19 +988,24 @@ pub(super) fn apply_word_from(
         Some(word) => (&word.keys, word.source),
         None => (&state.sentence_units, state.current_layout),
     };
-    let Some(plan) = previous_word_plan(keys, source, state.manual_layouts(), &state.dicts) else {
+    let Some(plan) = previous_word_plan(
+        keys,
+        source,
+        state.manual_layouts(),
+        state.detector.dictionaries(),
+    ) else {
         return Ok("nothing to convert".into());
     };
     let start = keys
         .len()
         .checked_sub(plan.backspaces)
-        .ok_or_else(|| unavailable("correction exceeds input history"))?;
+        .ok_or_else(|| unavailable(text::edit_history()))?;
     let original = keys[start..].iter().map(|u| u.original).collect();
     replace(state, source, plan.target, original, &plan.text, None).map(word_result)
 }
 
 fn toggle_case(text: &str) -> Option<String> {
-    if text.chars().count() > MAX_SELECTION_CHARS || text.chars().any(char::is_control) {
+    if !Selection::valid_text(text) {
         return None;
     }
     let upper = text.to_uppercase();
@@ -829,7 +1014,7 @@ fn toggle_case(text: &str) -> Option<String> {
     } else {
         upper
     };
-    (result != text && result.chars().count() <= MAX_SELECTION_CHARS).then_some(result)
+    (result != text && Selection::valid_text(&result)).then_some(result)
 }
 
 /// A selection-only operation. Require both the change and its undo to be
@@ -851,32 +1036,26 @@ pub(super) fn change_case(state: &mut OrchState) -> Result<String, PlatformError
         return Ok("nothing to change".into());
     };
     let layout = find_layout(&state.layouts, id)?;
-    if selection
-        .text
-        .chars()
-        .chain(text.chars())
-        .any(|ch| layout.map.encode(ch).is_none())
+    // Validate the undo as well as the change. Platform checks also cover
+    // dead keys and modifiers that the layout map alone cannot represent.
+    let delay = match state
+        .injector
+        .validate_text(layout, &selection.text)
+        .and_then(|()| prepare(state, id, &text, &selection.text))
     {
-        state.clear_history();
-        return Ok(state.hint("case-layout", "current layout cannot type both cases"));
-    }
-    // Some characters need an extra modifier or a dead key. A glyph in
-    // the map alone does not guarantee a safe sequence on this platform.
-    for candidate in [&selection.text, &text] {
-        match state.injector.validate_text(layout, candidate) {
-            Err(PlatformError::Unsupported(_)) => {
-                state.clear_history();
-                return Ok(state.hint("case-layout", "current layout cannot type both cases"));
-            }
-            other => other?,
+        Err(PlatformError::Unsupported(_)) => {
+            state.clear_history();
+            return Ok(state.hint("case-layout", "current layout cannot type both cases"));
         }
-    }
-    guarded_edit(
+        other => other?,
+    };
+    commit(
         state,
         id,
         EditRange::Selected(&selection),
         &text,
         &selection.text,
+        delay,
     )?;
     state.undo = Some(Undo::new(id, id, selection.text, &text));
     state.statistics.corrections += 1;
@@ -888,16 +1067,19 @@ pub(super) fn apply_convert(state: &mut OrchState) -> Result<String, PlatformErr
     if state.sentence_units.is_empty() {
         return Ok("nothing to convert".into());
     }
-    let target =
-        best_layout_for_replacement_units(&state.sentence_units, &state.layouts, &state.dicts)
-            .or_else(|| {
-                state
-                    .layouts
-                    .iter()
-                    .find(|l| l.id != state.current_layout)
-                    .map(|l| l.id)
-            })
-            .ok_or_else(|| unavailable("no alternative layout"))?;
+    let target = best_layout_for_replacement_units(
+        &state.sentence_units,
+        &state.layouts,
+        state.detector.dictionaries(),
+    )
+    .or_else(|| {
+        state
+            .layouts
+            .iter()
+            .find(|l| l.id != state.current_layout)
+            .map(|l| l.id)
+    })
+    .ok_or_else(|| unavailable(text::edit_no_layout()))?;
     execute_convert(state, target)
 }
 
@@ -906,7 +1088,7 @@ pub(super) fn execute_convert(
     target: LayoutId,
 ) -> Result<String, PlatformError> {
     let layout = find_layout(&state.layouts, target)?;
-    let plan = sentence_plan(&state.sentence_units, layout, &state.dicts);
+    let plan = sentence_plan(&state.sentence_units, layout, state.detector.dictionaries());
     let original: String = state.sentence_units.iter().map(|u| u.original).collect();
     if !replace(
         state,
@@ -921,18 +1103,56 @@ pub(super) fn execute_convert(
     Ok(format!("converted {} chars", plan.backspaces))
 }
 
+pub(super) fn undo_queued(
+    state: &mut OrchState,
+    steps: usize,
+    keyboard: Option<LayoutId>,
+) -> Result<String, PlatformError> {
+    if steps > 1 {
+        apply_word_from(state, steps - 1, keyboard)?;
+    } else if let Some(keyboard) = keyboard {
+        switch(state, keyboard)?;
+    }
+    state.clear_history();
+    Ok("undone".into())
+}
+
 pub(super) fn undo(state: &mut OrchState) -> Result<String, PlatformError> {
+    // The IPC command may precede the timer for the user's most recent
+    // space. Do not let a queued word reappear after they asked to undo.
+    let pending = state.pending.take();
+    state.overlap = None;
     check_caret(state, None)?;
+    if let Some(super::Pending {
+        action: super::Action::Word(steps),
+        original_keyboard,
+        ..
+    }) = pending
+    {
+        // A command can land in the same quiet interval as another
+        // cycle step. Match the behavior of the physical undo shortcut.
+        return undo_queued(state, steps, original_keyboard);
+    }
     let Some(edit) = state.undo.take() else {
         return Ok("nothing to undo".into());
     };
-    if let Some(text) = edit.replacement {
-        guarded_edit(
+    if let Some(text) = &edit.replacement {
+        let focus = state.focus_events.load(Ordering::Acquire);
+        let delay = match prepare(state, text.layout, &text.original, "") {
+            Err(error @ (PlatformError::Unavailable(_) | PlatformError::Io { .. })) => {
+                unchanged(state, state.current_layout, &state.focus.clone(), focus)?;
+                state.undo = Some(edit);
+                return Err(PlatformError::BeforeWrite(Box::new(error)));
+            }
+            result => result?,
+        };
+        commit(
             state,
             text.layout,
             EditRange::Previous(text.corrected_len),
             &text.original,
             "",
+            delay,
         )?;
         restore_keyboard(state, edit.layout)?;
         if let Some((to, word)) = edit.automatic {

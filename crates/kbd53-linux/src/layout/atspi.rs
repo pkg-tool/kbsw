@@ -8,6 +8,7 @@ use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
 use dbus::blocking::{Connection, Proxy};
 use dbus::strings::BusName;
 use dbus::Path;
+use kbd53_i18n::text;
 use kbd53_platform::window::{Selection, MAX_SELECTION_CHARS};
 use kbd53_platform::PlatformError;
 
@@ -308,7 +309,9 @@ fn resolve(
         Ok(selection) => Ok(selection),
         Err(Unknown) if !primary.text.is_empty() => Ok(Some(primary)),
         Err(Unknown) => Ok(None),
-        Err(Denied) => Err(PlatformError::Unavailable("unsafe GTK selection".into())),
+        Err(Denied) => Err(PlatformError::Unavailable(
+            text::input_gtk_restricted().into(),
+        )),
     }
 }
 

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use dbus::blocking::Connection;
+use kbd53_i18n::text;
 use kbd53_platform::PlatformError;
 
 use super::{
@@ -40,7 +41,7 @@ impl Monitor {
                     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config"))
                 })
                 .ok_or_else(|| {
-                    PlatformError::Unavailable("missing GNOME settings directory".into())
+                    PlatformError::Unavailable(text::platform_gnome_settings().into())
                 })?;
             Watch::Keyfile(Keyfile::open(config.join("glib-2.0/settings/keyfile"))?)
         } else if let Some((shell, settings)) = snapshot {
@@ -61,7 +62,7 @@ impl Monitor {
         );
         if snapshot.is_some_and(|(_, current)| current != settings) {
             return Err(PlatformError::Unavailable(
-                "GNOME Shell has not applied the input source settings".into(),
+                text::platform_gnome_pending().into(),
             ));
         }
         Ok((Self(Mutex::new(Some(watch))), settings))
@@ -85,7 +86,7 @@ impl Monitor {
             *guard = None;
         }
         Err(PlatformError::LayoutsChanged(
-            "GNOME input sources or XKB options changed, restart kbd53d".into(),
+            text::platform_gnome_changed().into(),
         ))
     }
 }
@@ -172,7 +173,7 @@ impl Keyfile {
 }
 
 fn settings_io(error: std::io::Error) -> PlatformError {
-    PlatformError::io("read GNOME input source settings", error)
+    PlatformError::io(text::platform_gnome_read(), error)
 }
 
 #[cfg(test)]

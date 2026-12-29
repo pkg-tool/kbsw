@@ -8,6 +8,8 @@ use crate::keys::{physical_code, typing_key};
 unsafe extern "C" {
     fn kbd53_reference_map(name: *const c_char, keyboard: u32, map: *mut SourceMap) -> bool;
     fn kbd53_check_secure_fields() -> bool;
+    fn kbd53_check_session() -> bool;
+    fn kbd53_check_focus_timeout() -> bool;
     fn kbd53_check_symbolic_shortcuts() -> bool;
     fn kbd53_check_tis_switches() -> bool;
 }
@@ -67,6 +69,12 @@ fn check_keyboard(keyboard: u32) -> [Layout; 3] {
 /// Run on the AppKit main thread. Both ANSI and ISO hardware types go
 /// through the same UCKeyTranslate, filtering and reverse lookup as the app.
 pub fn check_native_layouts() -> [Layout; 3] {
+    // SAFETY: private serial queue only. No desktop settings or real input.
+    assert!(unsafe { kbd53_check_focus_timeout() });
+    println!("PASS delayed focus actions cancelled before resuming the test queue");
+    // SAFETY: synthetic notifications on a private center, on the main thread.
+    assert!(unsafe { kbd53_check_session() });
+    println!("PASS sleep, user activation, permission changes and observer teardown");
     // SAFETY: local AppKit controls only. The test binary runs on the main thread.
     assert!(unsafe { kbd53_check_secure_fields() });
     println!("PASS Secure and ordinary AppKit fields and their field editors");

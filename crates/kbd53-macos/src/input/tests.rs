@@ -53,7 +53,10 @@ pub(crate) fn devices(
         tap: Tap::new(shortcut, 1),
     };
     let injector = RecordingInjector {
-        mac: MacInjector { map: None },
+        mac: MacInjector {
+            map: None,
+            can_write: Box::new(|| panic!("fixture must never post events")),
+        },
         recorder,
     };
     (Some(quartz), Box::new(injector))
@@ -138,11 +141,12 @@ impl InputInjector for RecordingInjector {
         count: u32,
         text: &str,
         check_input: &dyn Fn() -> Result<(), PlatformError>,
+        check_field: &mut dyn FnMut() -> Result<(), PlatformError>,
     ) -> Result<(), PlatformError> {
         let map = self.mac.map.as_ref().expect("missing injector layout");
         let events = replacement_events(&source(), map, count, text)?;
         check_fields(&events, map, count, text);
-        self.recorder.replace(count, text, check_input)
+        self.recorder.replace(count, text, check_input, check_field)
     }
 }
 
@@ -306,6 +310,81 @@ fn macbook_fn_and_repeats_keep_the_original_reservation_until_key_up() {
         }
     }
     assert!(!q.send(0x3f, None, 0));
+    assert!(q.tap.backlog.is_empty());
+}
+
+#[test]
+fn only_a_timeout_with_current_access_can_reenable_the_tap() {
+    let timeout = CGEventType::TapDisabledByTimeout;
+    let denied = CGEventType::TapDisabledByUserInput;
+    let mut enabled = 0;
+    let result = recover_tap(denied, || panic!("user disabled tap"), || enabled += 1);
+    assert!(result.is_err());
+    let revoked = || Err(PlatformError::PermissionDenied("revoked".into()));
+    let result = recover_tap(timeout, revoked, || enabled += 1);
+    assert!(matches!(result, Err(PlatformError::PermissionDenied(_))));
+    assert_eq!(enabled, 0);
+    recover_tap(timeout, || Ok(()), || enabled += 1).unwrap();
+    assert_eq!(enabled, 1);
+}
+
+#[test]
+fn interruption_in_the_second_batch_delivers_only_complete_quartz_pairs() {
+    if !window_server() {
+        return;
+    }
+    let source = source();
+    let mut map = LayoutMap::new();
+    map.insert(34, 'п', 'П');
+    let events = replacement_events(&source, &map, 12, "пПпПпПпПпПпП").unwrap();
+    let tap = Tap::new(Arc::default(), 8);
+    let mut delivered = Vec::new();
+    let result = post_batches(
+        &events,
+        || Ok(()),
+        &|| {
+            if tap.backlog.is_empty() {
+                return Ok(());
+            }
+            Err(PlatformError::InputQueued)
+        },
+        |event| {
+            let ty = CGEvent::r#type(Some(event));
+            assert!(!dispatch(&tap, ty, event));
+            delivered.push(ty);
+            if delivered.len() == 35 {
+                // Simulate a tap timeout between this key's down and up.
+                assert!(!dispatch(&tap, CGEventType::TapDisabledByTimeout, event));
+            }
+        },
+    );
+    assert!(matches!(result, Err(PlatformError::InputQueued)));
+    assert_eq!(delivered.len(), 36);
+    for pair in delivered.chunks_exact(2) {
+        assert_eq!(pair, [CGEventType::KeyDown, CGEventType::KeyUp]);
+    }
+    assert_eq!(tap.backlog.try_recv().unwrap().raw_code, 0);
+    assert!(tap.backlog.is_empty());
+}
+
+#[test]
+fn a_second_timeout_cannot_undo_an_explicit_tap_disable() {
+    if !window_server() {
+        return;
+    }
+    let q = Quartz {
+        source: source(),
+        tap: Tap::new(Arc::new(AtomicU32::new(88)), 4),
+    };
+    let event = CGEvent::new_keyboard_event(Some(&q.source), 0x6f, true).unwrap();
+    let timeout = CGEventType::TapDisabledByTimeout;
+    let denied = CGEventType::TapDisabledByUserInput;
+    for reason in [timeout, denied, timeout] {
+        assert!(!dispatch(&q.tap, reason, &event));
+        assert!(!q.send(0x6f, Some(EventKind::Press), 0));
+    }
+    assert_eq!(q.tap.disabled.get(), Some(denied));
+    assert_eq!(q.tap.backlog.try_recv().unwrap().raw_code, 0);
     assert!(q.tap.backlog.is_empty());
 }
 

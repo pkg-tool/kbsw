@@ -1,6 +1,6 @@
 ## Use ~/.config/kbd53/config.toml or $XDG_CONFIG_HOME/kbd53/config.toml.
-## All settings are optional. This file keeps the defaults on 9.3.0 and 9.4.0.
-## On 9.4.0 uncomment the examples for your platform, then run kbd53 reload.
+## All settings are optional. Uncomment examples for your platform and version,
+## then run kbd53 reload.
 
 [general]
 auto = true
@@ -8,11 +8,17 @@ paused = false
 cycle_word = false          # Set true to cycle with repeated word shortcuts.
 log_level = "info"
 
-## Interface and menus only. Use "en", "ru" or "auto" (default, omitted).
+## Since 9.7.0, include и, а, в, с, к, о or у with a confirmed English-to-Russian
+## correction. Wait for the next word. A single space never confirms a letter.
+## Off by default. Run kbd53 short-words off before downgrading.
+# short_words = true
+
+## Interface and menus only. Use "de", "en", "ru" or "auto" (default, omitted).
 ## Auto follows NSLocale on macOS. Linux checks LANGUAGE, LC_ALL, LC_MESSAGES
 ## and LANG in order, using the first nonempty value. English is the fallback.
 ## With the service running, kbd53 language auto restores the system choice.
-# language = "en"
+## Choose auto before downgrading to 9.4.0 if German is selected.
+# language = "de"
 
 ## The word shortcut defaults to "Pause" on Linux and "DoubleShift" on macOS.
 ## Other choices include "F12" and "off". The Mac equivalent of Pause is "F15".

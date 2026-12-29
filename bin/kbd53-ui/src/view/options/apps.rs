@@ -1,10 +1,12 @@
 //! Pick a foreground application without saving any part of its window title.
 
+use crate::control::State;
 use kbd53_config::{AppMode, AppsConfig};
-use kbd53_i18n::{tr, tr_format};
+use kbd53_i18n::text;
 use kbd53_platform::layout::LayoutMemory;
 
-use super::{accent, button, egui, link, note, panel, section, Action, Editor, RichText, Ui};
+use super::super::{accent, accessible, button, chip, choose, combo, row, strong, toggle_row};
+use super::{egui, link, note, panel, section, Action, Editor, RichText, Ui};
 
 fn assign(apps: &mut AppsConfig, id: &str, mode: AppMode) {
     for values in [&mut apps.manual_only, &mut apps.blocklist] {
@@ -19,39 +21,73 @@ fn assign(apps: &mut AppsConfig, id: &str, mode: AppMode) {
 
 fn describe(mode: AppMode) -> &'static str {
     match mode {
-        AppMode::Global => tr("Общий режим", "Default mode"),
-        AppMode::Manual => tr("Только вручную", "Manual only"),
-        AppMode::Off => tr("Не исправлять", "Disabled"),
+        AppMode::Global => text::app_global(),
+        AppMode::Manual => text::mode_manual(),
+        AppMode::Off => text::app_disabled(),
     }
 }
 
 fn memory_note(memory: LayoutMemory, x11: bool) -> &'static str {
     match memory {
-        LayoutMemory::Available => tr(
-            "При возвращении в приложение kbd53 может вернуть его последнюю раскладку. Если вы уже начали печатать, переключения не будет.",
-            "When you return to an app, kbd53 can restore its last layout. It will not switch if you already started typing.",
-        ),
-        LayoutMemory::SystemManaged => tr(
-            "В GNOME уже включена отдельная раскладка для каждого окна. Переключением управляет система.",
-            "GNOME already uses a separate layout per window and manages switching itself.",
-        ),
-        LayoutMemory::Unavailable if cfg!(target_os = "macos") => tr(
-            "Чтобы macOS запоминала раскладку документа, откройте «Системные настройки» → «Клавиатура» → «Ввод текста» → «Изменить» и включите автоматическое переключение на источник ввода документа.",
-            "To have macOS remember the layout for each document, open System Settings → Keyboard → Text Input → Edit and enable automatic switching to a document’s input source.",
-        ),
-        LayoutMemory::Unavailable if x11 => tr(
-            "В X11 раскладка может смениться уже после первой буквы. Настройте её запоминание в параметрах рабочего стола.",
-            "X11 can switch layouts after you start typing. Check your desktop’s layout settings to remember a layout per app.",
-        ),
-        LayoutMemory::Unavailable => tr(
-            "Доступно в GNOME Wayland с обновлённым расширением и раскладками XKB. Запустите службу для проверки.",
-            "Available on GNOME Wayland with the updated extension and XKB layouts. Start the service to check.",
-        ),
+        LayoutMemory::Available => text::memory_description(),
+        LayoutMemory::SystemManaged => text::memory_gnome(),
+        LayoutMemory::Unavailable if cfg!(target_os = "macos") => text::memory_macos(),
+        LayoutMemory::Unavailable if x11 => text::memory_x11(),
+        LayoutMemory::Unavailable => text::memory_requirements(),
     }
+}
+
+fn app_row(ui: &mut Ui, id: &str, mode: AppMode, picked: bool) -> AppMode {
+    let mut title = strong(id, 14.0);
+    if picked {
+        title = title.color(accent(ui));
+    }
+    let compact = ui.available_width() < 448.0;
+    if compact {
+        ui.add(egui::Label::new(title.clone()).wrap());
+    }
+    let mut selected = mode;
+    ui.horizontal(|ui| {
+        // Keep controls aligned without truncating a reverse-DNS bundle ID.
+        if !compact {
+            let width = ui.available_width() - 260.0;
+            ui.allocate_ui(egui::vec2(width, ui.spacing().interact_size.y), |ui| {
+                ui.set_width(width);
+                ui.add(egui::Label::new(title).wrap());
+            });
+        }
+        let control = combo(("app-mode", id))
+            .width(168.0)
+            .selected_text(describe(mode));
+        let choices = [AppMode::Manual, AppMode::Off, AppMode::Global].map(|m| (m, describe(m)));
+        let picker = choose(ui, control, &mut selected, choices, 0.);
+        let name = format!("{} · {id}", text::app_explanation());
+        accessible(&picker, &name, Some(describe(selected)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if link(ui, text::app_remove()) {
+                selected = AppMode::Global;
+            }
+        });
+    });
+    selected
+}
+
+fn mode_help(ui: &mut Ui, mode: AppMode, detail: &str) {
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui(egui::vec2(134.0, 0.0), |ui| {
+            ui.set_width(134.0);
+            ui.add(egui::Label::new(strong(describe(mode), 13.0)).wrap());
+        });
+        ui.vertical(|ui| note(ui, detail));
+    });
 }
 
 impl Editor {
     pub(crate) fn pick(&mut self, id: String) {
+        // A pick already in flight must not change the draft a dialog refers to.
+        if self.discard.is_some() {
+            return;
+        }
         if self.cfg.apps.mode(Some(&id)) == AppMode::Global {
             assign(&mut self.cfg.apps, &id, AppMode::Manual);
             self.invalidate();
@@ -59,113 +95,68 @@ impl Editor {
         self.picked = Some(id);
     }
 
-    pub(super) fn apps_page(
-        &mut self,
-        ui: &mut Ui,
-        ids: Option<bool>,
-        memory: LayoutMemory,
-        picking: bool,
-        x11: bool,
-        action: &mut Option<Action>,
-    ) {
+    pub(super) fn apps_page(&mut self, ui: &mut Ui, state: &State, action: &mut Option<Action>) {
+        let status = state.status.as_ref();
+        let ids = status.and_then(|s| s.app_ids);
+        let memory = status.map(|s| s.memory).unwrap_or_default();
+        #[cfg(target_os = "linux")]
+        let x11 = state.desktop.x11;
+        #[cfg(not(target_os = "linux"))]
+        let x11 = false;
+        let apps = &self.cfg.apps;
+        let mut change = None;
         panel(ui, |ui| {
-            if picking {
-                ui.label(tr(
-                    "Переключитесь в нужное приложение, затем вернитесь сюда.",
-                    "Switch to the target app, then return here.",
-                ));
-                note(
-                    ui,
-                    tr(
-                        "Выбор доступен в течение 20 секунд. Вводить текст не нужно.",
-                        "Picking stays active for 20 seconds. No typing required.",
-                    ),
-                );
-                if link(ui, tr("Отменить выбор", "Cancel")) {
+            if state.picking {
+                if row(ui, text::pick_focus(), text::pick_timeout(), |ui| {
+                    button(ui, text::pick_cancel(), false)
+                }) {
                     *action = Some(Action::Pick(false));
                 }
             } else if ids == Some(true) {
-                if button(ui, tr("Выбрать приложение", "Pick app"), true) {
+                if row(ui, text::app_modes(), text::pick_instructions(), |ui| {
+                    button(ui, text::pick_app(), true)
+                }) {
                     self.picked = None;
                     *action = Some(Action::Pick(true));
                 }
-                note(
-                    ui,
-                    tr(
-                        "Перейдите в нужное окно и вернитесь. Проверьте идентификатор и режим перед сохранением.",
-                        "Focus the target window and come back. Check the ID and mode before saving.",
-                    ),
-                );
             } else if ids == Some(false) {
-                ui.label(tr(
-                    "Без расширения GNOME определить приложение нельзя.",
-                    "Apps cannot be identified without the GNOME extension.",
-                ));
-                note(
-                    ui,
-                    tr(
-                        "Включите расширение и перезапустите службу. Существующие ограничения можно снять здесь.",
-                        "Enable the extension and restart the service. Existing limits can be removed here.",
-                    ),
-                );
+                ui.label(strong(text::pick_requires_extension(), 14.0));
+                note(ui, text::pick_extension_help());
             } else {
-                ui.label(tr(
-                    "Для выбора приложения запустите новую версию службы.",
-                    "Start the new service version to pick an app.",
-                ));
+                ui.label(strong(text::app_modes(), 15.0));
+                let help = if status.is_some() {
+                    text::pick_upgrade()
+                } else if state.starting {
+                    text::starting()
+                } else {
+                    text::pick_start()
+                };
+                note(ui, help);
+            }
+            let mut ids = Vec::<&str>::new();
+            for id in self
+                .picked
+                .iter()
+                .chain(&apps.blocklist)
+                .chain(&apps.manual_only)
+            {
+                if !ids.iter().any(|entry| entry.eq_ignore_ascii_case(id)) {
+                    ids.push(id);
+                }
+            }
+            if ids.is_empty() {
+                ui.separator();
+                note(ui, text::app_no_modes());
+            }
+            for id in ids {
+                ui.separator();
+                let mode = apps.mode(Some(id));
+                let selected = app_row(ui, id, mode, self.picked.as_deref() == Some(id));
+                if selected != mode {
+                    change = Some((id.to_owned(), selected));
+                }
             }
         });
-        let apps = &self.cfg.apps;
-        section(ui, tr("Режимы исправления", "App modes"));
-        let mut ids = Vec::<&str>::new();
-        for id in self
-            .picked
-            .iter()
-            .chain(&apps.blocklist)
-            .chain(&apps.manual_only)
-        {
-            if !ids.iter().any(|entry| entry.eq_ignore_ascii_case(id)) {
-                ids.push(id);
-            }
-        }
-        if ids.is_empty() {
-            note(
-                ui,
-                tr(
-                    "Все приложения следуют общим настройкам.",
-                    "All apps follow the global settings.",
-                ),
-            );
-        }
-        let mut change = None;
-        for id in ids {
-            let mode = apps.mode(Some(id));
-            panel(ui, |ui| {
-                let picked = self.picked.as_deref() == Some(id);
-                let mut title = RichText::new(id).strong();
-                if picked {
-                    title = title.color(accent(ui));
-                }
-                ui.add(egui::Label::new(title).wrap());
-                ui.horizontal(|ui| {
-                    let mut new_mode = mode;
-                    egui::ComboBox::from_id_salt(("app-mode", id))
-                        .width(176.0)
-                        .selected_text(describe(mode))
-                        .show_ui(ui, |ui| {
-                            for choice in [AppMode::Manual, AppMode::Off, AppMode::Global] {
-                                ui.selectable_value(&mut new_mode, choice, describe(choice));
-                            }
-                        });
-                    if link(ui, tr("Убрать", "Remove")) {
-                        new_mode = AppMode::Global;
-                    }
-                    if mode != new_mode {
-                        change = Some((id.to_owned(), new_mode));
-                    }
-                });
-            });
-        }
         if let Some((id, mode)) = change {
             assign(&mut self.cfg.apps, &id, mode);
             if self.picked.as_ref() == Some(&id) && mode == AppMode::Global {
@@ -173,60 +164,53 @@ impl Editor {
             }
             self.invalidate();
         }
-        section(ui, tr("Раскладка приложения", "Per-app layout"));
+        let fallback = match self.cfg.apps.mode(None) {
+            AppMode::Off => Some(text::app_unknown_disabled()),
+            AppMode::Manual => Some(text::app_unknown_manual()),
+            AppMode::Global => None,
+        };
+        if let Some(message) = fallback {
+            ui.label(
+                RichText::new(message)
+                    .size(13.0)
+                    .color(ui.visuals().warn_fg_color),
+            );
+        }
+
+        ui.add_space(6.0);
         panel(ui, |ui| {
             let enabled = &mut self.cfg.apps.remember_layout;
-            ui.add_enabled(
+            let title = text::memory_enable();
+            let detail = memory_note(memory, x11);
+            if memory == LayoutMemory::SystemManaged && !*enabled {
+                row(ui, title, detail, |ui| {
+                    chip(ui, text::memory_managed(), false);
+                    false
+                });
+            } else if toggle_row(
+                ui,
+                title,
+                detail,
+                *enabled,
                 memory == LayoutMemory::Available || *enabled,
-                egui::Checkbox::new(
-                    enabled,
-                    tr(
-                        "Запоминать раскладку до выхода из kbd53",
-                        "Remember layout until kbd53 exits",
-                    ),
-                ),
-            );
-            note(ui, memory_note(memory, x11));
+            ) {
+                *enabled = !*enabled;
+            }
         });
-        section(ui, tr("Как это работает", "How it works"));
+
+        section(ui, text::app_explanation());
         let global = if self.cfg.general.auto {
-            tr("автоисправление включено", "auto-correct on")
+            text::app_auto_on()
         } else {
-            tr("автоисправление выключено", "auto-correct off")
+            text::app_auto_off()
         };
-        note(
-            ui,
-            tr_format!(
-                "Общий режим — {global}. Чтобы вернуться к нему, уберите приложение из списка.",
-                "Default mode — {global}. Remove an app from the list to reset it."
-            ),
-        );
-        note(
-            ui,
-            tr(
-                "Только вручную — исправляйте слово или выделение своей клавишей. Отмена доступна.",
-                "Manual only — fix a word or selection with your shortcut. Undo stays available.",
-            ),
-        );
-        note(
-            ui,
-            tr(
-                "Не исправлять — без истории ввода. Клавиши остаются приложению.",
-                "Disabled — no input history. Keys pass straight to the app.",
-            ),
-        );
-        let fallback = match self.cfg.apps.mode(None) {
-            AppMode::Off => tr(
-                "Если приложение не определено, исправления тоже отключаются.",
-                "When an app cannot be identified, fixes are disabled too.",
-            ),
-            AppMode::Manual => tr(
-                "Если приложение не определено, доступно только ручное исправление.",
-                "When an app cannot be identified, only manual fixes are available.",
-            ),
-            AppMode::Global => return,
-        };
-        ui.label(RichText::new(fallback).color(ui.visuals().warn_fg_color));
+        panel(ui, |ui| {
+            mode_help(ui, AppMode::Global, &text::app_default_help(global));
+            ui.separator();
+            mode_help(ui, AppMode::Manual, text::app_manual_help());
+            ui.separator();
+            mode_help(ui, AppMode::Off, text::app_disabled_help());
+        });
     }
 }
 

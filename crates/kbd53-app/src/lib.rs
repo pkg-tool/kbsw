@@ -2,6 +2,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod cli;
+mod correction;
 pub mod dictionary;
 pub mod ipc;
 pub mod pipeline;

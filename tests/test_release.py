@@ -5,13 +5,36 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import plistlib
+import runpy
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
 import publish
+from workspace_version import workspace_version
+
+
+class PackageVersionTest(unittest.TestCase):
+    def test_reads_workspace_version_even_when_another_version_comes_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "Cargo.toml"
+            manifest.write_text(
+                '[workspace.dependencies.serde]\nversion = "1"\n'
+                "[workspace.package]\nversion = '1.2.3'\n", encoding="utf-8"
+            )
+            self.assertEqual(workspace_version(manifest), "1.2.3")
+
+    def test_both_mac_versions_must_match_the_archive(self):
+        info = runpy.run_path(SCRIPTS / "package-macos.py")["app_info"]("1.2.3")
+        check = runpy.run_path(SCRIPTS / "test-macos.py")["check_info_plist"]
+        check(plistlib.dumps(info), "1.2.3")
+        for key in ("CFBundleVersion", "CFBundleShortVersionString"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                check(plistlib.dumps({**info, key: "1.2.2"}), "1.2.3")
 
 
 class ReleaseTest(unittest.TestCase):
@@ -22,6 +45,7 @@ class ReleaseTest(unittest.TestCase):
         self.directory.mkdir()
         self.notes = Path(tmp.name) / "releases"
         self.notes.mkdir()
+        (self.notes / "1.2.3.md").write_text("Release highlights", encoding="utf-8")
         self.enterContext(patch.object(publish, "NOTES_DIR", self.notes))
         self.names = {
             "kbd53_1.2.3_amd64.deb", "kbd53-1.2.3-source.tar.gz", "kbd53-1.2.3-linux-x86_64.tar.gz",
@@ -124,12 +148,20 @@ class ReleaseTest(unittest.TestCase):
             self.assertIn(f"](https://github.com/pkg-tool/kbsw/releases/download/v1.2.3/{name})", body)
         self.assertFalse(self.release["draft"])
 
-    def test_missing_notes_still_publish_downloads(self):
+    def test_missing_or_blank_notes_prevent_draft_creation_and_updates(self):
         (self.notes / "1.2.2.md").write_text("Earlier release", encoding="utf-8")
-        self.run_release()
-        self.assertTrue(self.release["body"].startswith("## Downloads"))
-        self.assertNotIn("Earlier release", self.release["body"])
-        self.assertFalse(self.release["draft"])
+        path = self.notes / "1.2.3.md"
+        path.unlink()
+        for text in (None, "", " \n\t "):
+            if text is not None:
+                path.write_text(text, encoding="utf-8")
+            for draft in (False, True):
+                self.release = self.draft() if draft else None
+                with self.subTest(text=text, draft=draft), self.assertRaisesRegex(
+                    ValueError, r"Missing or empty release notes: .*1\.2\.3\.md"
+                ):
+                    self.run_release()
+                self.assertEqual(self.writes, [])
 
     def test_changed_notes_prevent_publication(self):
         self.edit_notes = True

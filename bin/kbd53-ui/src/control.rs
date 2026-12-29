@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use kbd53_app::ipc;
+pub(crate) use kbd53_app::sources::layout_name;
 use kbd53_config::{AppMode, Config, GeneralConfig, Hotkey};
-use kbd53_i18n::{tr, tr_format, Language};
+use kbd53_i18n::{text, Language};
 #[cfg(target_os = "linux")]
 use kbd53_linux::XdgAutoLaunch as LoginItem;
 #[cfg(target_os = "macos")]
@@ -35,12 +36,9 @@ pub fn case_keys(macos: bool) -> &'static [Hotkey] {
 
 pub fn case_shortcut_hint(macos: bool) -> &'static str {
     if macos {
-        tr("Выберите 2× правый Option", "Try 2× Right Option for case")
+        text::hint_case_option()
     } else {
-        tr(
-            "Выберите другую клавишу регистра",
-            "Choose another case shortcut",
-        )
+        text::hint_case_key()
     }
 }
 
@@ -60,6 +58,7 @@ pub enum Action {
     Stop,
     Restart,
     Auto,
+    ShortWords(bool),
     Cycle,
     Hotkey(Hotkey),
     CaseKey(Hotkey),
@@ -68,6 +67,7 @@ pub enum Action {
     Doctor,
     Open(Page),
     Editing(bool),
+    SampleEmpty,
     Pick(bool),
     Save(Box<Save>),
     Review(u64),
@@ -81,11 +81,31 @@ pub enum Action {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hint {
+    Restricted,
+    Excluded,
+    Ambiguous,
+    ShorterSelection,
+    EditInterrupted,
+    LayoutRetained,
+    CaseLayout,
+    WordUnavailable,
+    CaseUnavailable,
+    AppOff,
+    AppManual,
+    UnknownOff,
+    UnknownManual,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     pub language: Option<Language>,
+    resolved_language: Option<Language>,
+    system_language: Option<Language>,
     pub paused: bool,
     pub auto: bool,
+    pub short_words: Option<bool>,
     pub mode: AppMode,
     pub restricted: bool,
     pub layouts_changed: bool,
@@ -97,35 +117,63 @@ pub struct Status {
     pub code: String,
     pub corrections: u64,
     pub can_undo: bool,
+    pub example: Option<(&'static str, &'static str)>,
     pub panel: bool,
     pub offer: Option<u64>,
-    pub hint: Option<&'static str>,
+    hint: Option<Hint>,
     pub supports_rules: bool,
     pub app_ids: Option<bool>,
     pub memory: LayoutMemory,
 }
 
+// The daemon prints each identifier as a Rust Debug Option<&str>. Consume
+// the whole quoted value before looking for the next field, even when the
+// identifier contains a closing delimiter or something resembling a flag.
+fn status_identifier(input: &str, mut emit: impl FnMut(char)) -> Option<&str> {
+    if let Some(rest) = input.strip_prefix("None") {
+        return Some(rest);
+    }
+    let mut chars = input.strip_prefix("Some(\"")?.chars();
+    loop {
+        emit(match chars.next()? {
+            '"' => return chars.as_str().strip_prefix(')'),
+            '\\' => match chars.next()? {
+                '"' => '"',
+                '\\' => '\\',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '0' => '\0',
+                'u' => {
+                    let (hex, rest) = chars.as_str().strip_prefix('{')?.split_once('}')?;
+                    chars = rest.chars();
+                    char::from_u32(u32::from_str_radix(hex, 16).ok()?)?
+                }
+                _ => return None,
+            },
+            c => c,
+        });
+    }
+}
+
 impl Status {
-    // STATUS contains a debug-quoted application identifier. Only decode the
-    // fixed prefix and the final counters, never treat the identifier as flags.
     pub(super) fn parse(reply: &str) -> Option<Self> {
         Self::parse_with_probe(reply, false)
     }
 
     fn parse_with_probe(reply: &str, layouts_failed: bool) -> Option<Self> {
         let (paused, rest) = reply.strip_prefix("OK paused=")?.split_once(" layout=")?;
-        let (code, rest) = rest.split_once(" app=")?;
-        let (_, flags) = rest.rsplit_once(" events=")?;
+        let mut code = String::new();
+        let rest = status_identifier(rest, |c| code.push(c))?;
+        let rest = status_identifier(rest.strip_prefix(" app=")?, |_| {})?;
+        let (events, flags) = rest.strip_prefix(" events=")?.split_once(' ')?;
+        events.parse::<u64>().ok()?;
         let field = |key| {
             flags.split_ascii_whitespace().find_map(|pair| {
                 let (name, value) = pair.split_once('=')?;
                 (name == key).then_some(value)
             })
         };
-        let code = code
-            .strip_prefix("Some(\"")
-            .and_then(|s| s.strip_suffix("\")"))
-            .unwrap_or("");
         let paused: bool = paused.parse().ok()?;
         let hint = field("hint");
         // Only services before 9.4 need the fallback. The current service
@@ -151,10 +199,18 @@ impl Status {
             field("case_available").map_or(hint != Some("case-unavailable"), |v| v != "false");
         let case_key =
             field("case_key").and_then(|key| parse_key(key, case_keys(cfg!(target_os = "macos"))));
+        let explicit_language = |key| {
+            field(key)
+                .and_then(Language::from_code)
+                .filter(|lang| !lang.is_system())
+        };
         Some(Self {
             language: field("language").and_then(Language::from_code),
+            resolved_language: explicit_language("lang"),
+            system_language: explicit_language("system_lang"),
             paused,
             auto: field("auto")?.parse().ok()?,
+            short_words: field("short_words").and_then(|v| v.parse().ok()),
             mode,
             restricted,
             layouts_changed,
@@ -163,9 +219,10 @@ impl Status {
             cycle: field("cycle_word").and_then(|v| v.parse().ok()),
             hotkey: parse_key(field("hotkey")?, &WORD_KEYS)?,
             corrections: field("corrections")?.parse().ok()?,
+            example: field("example").and_then(kbd53_app::sources::preview::example),
             can_undo: field("can_undo") == Some("true"),
             case_key,
-            code: code.to_owned(),
+            code,
             panel: field("panel") == Some("true"),
             app_ids: field("app_ids").and_then(|v| v.parse().ok()),
             memory: match field("memory") {
@@ -179,46 +236,41 @@ impl Status {
                 .filter(|id| *id != 0),
             hint: match hint {
                 _ if paused || layouts_changed => None,
-                _ if restricted => Some(tr(
-                    "Здесь исправления недоступны",
-                    "Corrections are unavailable here",
-                )),
-                Some("excluded") => Some(tr(
-                    "Ручная правка раскладки отключена",
-                    "Manual fixes off for this layout",
-                )),
-                Some("ambiguous") => Some(tr(
-                    "Укажите раскладку и выделите снова",
-                    "Pick a layout and select text again",
-                )),
-                Some("shorter-selection") => Some(tr("Выделите меньше текста", "Select less text")),
-                Some("case-layout") => Some(tr(
-                    "Выберите раскладку выделения",
-                    "Choose the layout for the selected text",
-                )),
-                _ if !word_available => Some(tr(
-                    "Смените клавишу исправления",
-                    "Choose another word shortcut",
-                )),
-                _ if !case_available => Some(case_shortcut_hint(cfg!(target_os = "macos"))),
-                Some("app-off") => Some(tr(
-                    "Здесь исправления отключены",
-                    "Fixes are disabled in this app",
-                )),
-                Some("app-manual") => Some(tr(
-                    "Здесь только ручное исправление",
-                    "Only manual fixes in this app",
-                )),
-                Some("unknown-off") => Some(tr(
-                    "Приложение неизвестно. Отключено",
-                    "App not identified. Fixes are disabled",
-                )),
-                Some("unknown-manual") => Some(tr(
-                    "Приложение не определено. Вручную",
-                    "App not identified. Manual fixes only",
-                )),
+                _ if restricted => Some(Hint::Restricted),
+                Some("excluded") => Some(Hint::Excluded),
+                Some("ambiguous") => Some(Hint::Ambiguous),
+                Some("shorter-selection") => Some(Hint::ShorterSelection),
+                Some("edit-interrupted") => Some(Hint::EditInterrupted),
+                Some("layout-retained") => Some(Hint::LayoutRetained),
+                Some("case-layout") => Some(Hint::CaseLayout),
+                _ if !word_available => Some(Hint::WordUnavailable),
+                _ if !case_available => Some(Hint::CaseUnavailable),
+                Some("app-off") => Some(Hint::AppOff),
+                Some("app-manual") => Some(Hint::AppManual),
+                Some("unknown-off") => Some(Hint::UnknownOff),
+                Some("unknown-manual") => Some(Hint::UnknownManual),
                 _ => None,
             },
+        })
+    }
+
+    // The service can change the language and the hint in the same reply.
+    // Resolve the message only when drawing the UI or updating the menu.
+    pub fn hint(&self) -> Option<&'static str> {
+        Some(match self.hint? {
+            Hint::Restricted => text::hint_restricted(),
+            Hint::Excluded => text::hint_excluded(),
+            Hint::Ambiguous => text::hint_ambiguous(),
+            Hint::ShorterSelection => text::hint_selection(),
+            Hint::EditInterrupted => text::panel_hint_edit_interrupted(),
+            Hint::LayoutRetained => text::panel_hint_layout_retained(),
+            Hint::CaseLayout => text::hint_case_layout(),
+            Hint::WordUnavailable => text::hint_word_key(),
+            Hint::CaseUnavailable => case_shortcut_hint(cfg!(target_os = "macos")),
+            Hint::AppOff => text::hint_off(),
+            Hint::AppManual => text::hint_manual(),
+            Hint::UnknownOff => text::hint_unknown_off(),
+            Hint::UnknownManual => text::hint_unknown_manual(),
         })
     }
 
@@ -228,33 +280,23 @@ impl Status {
 
     pub fn mode_title(&self) -> &'static str {
         if self.paused {
-            tr("На паузе", "Paused")
+            text::status_paused()
         } else if self.layouts_changed {
-            tr("Нужен перезапуск", "Restart needed")
+            text::status_restart()
         } else if self.restricted {
-            tr("Ввод ограничен", "Restricted input")
+            text::status_restricted()
         } else {
             match self.mode {
-                AppMode::Off => tr("Здесь отключено", "Disabled here"),
-                AppMode::Manual => tr("Только вручную", "Manual only"),
-                AppMode::Global if self.auto => tr("Авторежим", "Automatic"),
-                AppMode::Global => tr("Ручной режим", "Manual"),
+                AppMode::Off => text::status_disabled(),
+                AppMode::Manual => text::mode_manual(),
+                AppMode::Global if self.auto => text::mode_automatic(),
+                AppMode::Global => text::mode_here_manual(),
             }
         }
     }
 
     pub fn layout(&self) -> &str {
-        match self.code.as_str() {
-            "us" | "com.apple.keylayout.ABC" | "com.apple.keylayout.US" => {
-                tr("Английская", "English")
-            }
-            "gb" => tr("Английская (UK)", "English (UK)"),
-            "ru" | "com.apple.keylayout.Russian" => tr("Русская", "Russian"),
-            "de" | "com.apple.keylayout.German" => tr("Немецкая", "German"),
-            "ru+mac" => tr("Русская (Mac)", "Russian (Mac)"),
-            "" => tr("Раскладка неизвестна", "Unknown layout"),
-            other => other.strip_prefix("com.apple.keylayout.").unwrap_or(other),
-        }
+        layout_name(&self.code)
     }
 }
 
@@ -266,6 +308,55 @@ pub struct State {
     pub picking: bool,
     pub startup: Option<bool>,
     pub desktop: Desktop,
+}
+
+impl State {
+    // Predict what selecting System will do even with an explicit override.
+    // A login service and a Settings window can have different environments.
+    pub fn system_language(&self) -> Language {
+        if self.saved.language.is_system() {
+            return kbd53_i18n::current();
+        }
+        self.status
+            .as_ref()
+            .and_then(|status| status.system_language)
+            .unwrap_or_else(kbd53_i18n::system_language)
+    }
+
+    // The picker reflects the preference. Only a connected service resolves
+    // "auto" on our behalf, as its login environment may differ from ours.
+    pub fn effective_language(&self) -> Language {
+        match self.status.as_ref() {
+            Some(s) if s.language == Some(Language::System) => {
+                s.resolved_language.unwrap_or_default()
+            }
+            Some(s) => s.language.unwrap_or(self.saved.language),
+            None => self.saved.language,
+        }
+        .resolve()
+    }
+
+    fn set_status(&mut self, status: Option<Status>) {
+        self.status = status;
+        if let Some(s) = &self.status {
+            self.starting = false;
+            if let Some(language) = s.language {
+                self.saved.language = language;
+            }
+            self.saved.hotkey = s.hotkey;
+            if let Some(key) = s.case_key {
+                self.saved.case_hotkey = key;
+            }
+            self.saved.auto = s.auto;
+            if let Some(enabled) = s.short_words {
+                self.saved.short_words = enabled;
+            }
+            if let Some(enabled) = s.cycle {
+                self.saved.cycle_word = enabled;
+            }
+        }
+        self.effective_language().apply();
+    }
 }
 
 pub struct Update {
@@ -298,7 +389,7 @@ impl Client {
                         worker.pick_until.is_some() || matches!(action, Some(Action::Pick(_)));
                     let message = worker.process(action).unwrap_or_else(Some);
                     #[cfg(target_os = "macos")]
-                    if quit {
+                    if quit && message.is_none() {
                         system::quit();
                         break;
                     }
@@ -366,15 +457,11 @@ impl Worker {
         let settings = kbd53_config::load(self.config.as_deref()).map_err(|e| e.to_string())?;
         let socket = ipc::socket_path(&settings);
         if self.state.status.is_some() && self.socket.as_ref() != Some(&socket) {
-            return Err(tr(
-                "Адрес службы изменился в файле. Перезапустите службу и настройки.",
-                "The service socket changed in the config file. Restart the service and settings.",
-            )
-            .into());
+            return Err(text::socket_changed().into());
         }
         self.socket = Some(socket);
-        settings.general.language.apply();
         self.state.saved = settings.general.clone();
+        self.state.effective_language().apply();
         Ok(settings)
     }
 
@@ -395,9 +482,16 @@ impl Worker {
         let socket = self
             .socket
             .as_deref()
-            .ok_or_else(|| tr("Служба недоступна", "Service is unavailable"))?;
+            .ok_or_else(|| text::service_unavailable())?;
         let reply = ipc::send(socket, line).map_err(|e| e.to_string())?;
-        reply.strip_prefix("OK ").map(str::to_owned).ok_or(reply)
+        if let Some(message) = reply.strip_prefix("OK ") {
+            Ok(message.to_owned())
+        } else {
+            Err(reply
+                .strip_prefix("ERR ")
+                .unwrap_or_else(|| text::ipc_reply())
+                .to_owned())
+        }
     }
 
     fn send(&self, line: &str) -> Result<(), String> {
@@ -420,22 +514,14 @@ impl Worker {
             Save::Rules(old, new) => kbd53_config::set_rules(path, &old, &new),
             Save::Apps(old, new) => kbd53_config::set_apps(path, &old, &new),
         }
-        .map_err(|error| tr_format!("Сохранить не удалось. {error}", "Could not save. {error}"))?;
+        .map_err(|error| text::save_failed(&error))?;
         self.event = Some(Event::Saved);
         if let Some(status) = &self.state.status {
             if !status.supports_rules {
-                return Err(tr(
-                    "Сохранено. Запущена предыдущая версия службы. Остановите её и запустите новую версию.",
-                    "Saved. An older service version is running. Stop it and start the new version.",
-                )
-                .into());
+                return Err(text::save_upgrade().into());
             }
-            self.send("RELOAD").map_err(|e| {
-                tr_format!(
-                    "Настройки сохранены. Служба не смогла их применить. {e}",
-                    "Settings saved. The service could not apply them. {e}"
-                )
-            })?;
+            self.send("RELOAD")
+                .map_err(|e| text::save_reload_failed(&e))?;
         }
         Ok(())
     }
@@ -459,11 +545,7 @@ impl Worker {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(tr(
-                    "Служба ещё завершает работу. Повторите через несколько секунд.",
-                    "The service is still stopping. Try again in a few seconds.",
-                )
-                .into());
+                return Err(text::still_stopping().into());
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -479,6 +561,9 @@ impl Worker {
                 if !enabled {
                     let _ = self.send("EDITING OFF");
                 }
+            }
+            Action::SampleEmpty => {
+                let _ = self.send("SAMPLE EMPTY");
             }
             Action::Pick(enabled) => {
                 self.pick_until = enabled.then(|| Instant::now() + Duration::from_secs(20));
@@ -515,10 +600,10 @@ impl Worker {
                     .socket
                     .as_deref()
                     .and_then(query_status)
-                    .ok_or_else(|| tr("Служба не отвечает", "Service is not responding"))?;
+                    .ok_or_else(|| text::service_unresponsive())?;
                 if !current.paused {
                     self.stop()?;
-                    self.state.status = None;
+                    self.state.set_status(None);
                     self.state.starting = false;
                     self.start()?;
                 }
@@ -534,6 +619,15 @@ impl Worker {
                     self.send(if s.auto { "AUTO OFF" } else { "AUTO ON" })?;
                 }
             }
+            Action::ShortWords(enabled) => {
+                if status.and_then(|s| s.short_words).is_some() {
+                    self.send(if enabled {
+                        "SHORT-WORDS ON"
+                    } else {
+                        "SHORT-WORDS OFF"
+                    })?;
+                }
+            }
             Action::Cycle => {
                 if let Some(cycle) = status.and_then(|s| s.cycle) {
                     self.send(if cycle { "CYCLE OFF" } else { "CYCLE ON" })?;
@@ -544,17 +638,14 @@ impl Worker {
             Action::Language(language) => {
                 if let Some(status) = status {
                     if status.language.is_none() {
-                        return Err(tr(
-                            "Чтобы сменить язык, остановите старую службу и запустите новую.",
-                            "To change the language, stop the old service and start the new version.",
-                        ).into());
+                        return Err(text::language_upgrade().into());
                     }
                     self.send(&format!("LANGUAGE {}", language.code()))?;
                 } else {
                     kbd53_config::set_language(self.config.as_deref(), language)?;
                 }
+                // Apply the resolved language when STATUS arrives below.
                 self.state.saved.language = language;
-                language.apply();
             }
             Action::Startup => {
                 let entry = self.login()?;
@@ -574,7 +665,7 @@ impl Worker {
                 return Ok(Some(message));
             }
             #[cfg(target_os = "linux")]
-            Action::Configure => system::configure()?,
+            Action::Configure => system::configure(self.config.as_deref())?,
         }
         Ok(None)
     }
@@ -591,7 +682,7 @@ impl Worker {
         let reply = self.request("ACTIVEAPP")?;
         let id = reply
             .strip_prefix("id=")
-            .ok_or_else(|| tr("Обновите службу kbd53.", "Update the kbd53 service."))?;
+            .ok_or_else(|| text::update_service())?;
         if !kbd53_config::AppsConfig::usable_id(id) || kbd53_config::AppsConfig::is_settings(id) {
             self.pick_until = Some(deadline);
         } else {
@@ -623,23 +714,13 @@ impl Worker {
                 .status
                 .as_ref()
                 .is_some_and(|s| s.layouts_changed);
-        self.state.status = self.socket.as_deref().and_then(|socket| {
+        let status = self.socket.as_deref().and_then(|socket| {
             // Ask the daemon to check its snapshot before reading the hint.
             let failed = recheck
                 && ipc::send(socket, "LAYOUTS").is_ok_and(|reply| reply.starts_with("ERR "));
             Status::parse_with_probe(&ipc::send(socket, "STATUS").ok()?, failed)
         });
-        if let Some(s) = &mut self.state.status {
-            self.state.starting = false;
-            if let Some(language) = s.language.filter(|&v| v != self.state.saved.language) {
-                self.state.saved.language = language;
-                language.apply();
-            }
-            self.state.saved.hotkey = s.hotkey;
-            self.state.saved.case_hotkey = s.case_key.unwrap_or(Hotkey::Off);
-            self.state.saved.auto = s.auto;
-            self.state.saved.cycle_word = s.cycle.unwrap_or_default();
-        }
+        self.state.set_status(status);
         if let Some(exit) = self.service.finished() {
             self.state.starting = false;
             exit?;
@@ -652,7 +733,7 @@ impl Worker {
                 self.start()?;
             } else if ready && !self.state.desktop.ready() && self.service.running() {
                 self.stop()?;
-                self.state.status = None;
+                self.state.set_status(None);
             }
         }
         let message = result?;
@@ -665,7 +746,7 @@ impl Action {
     pub fn changes_state(&self) -> bool {
         !matches!(
             self,
-            Self::Refresh | Self::Status | Self::Pick(false) | Self::Editing(_)
+            Self::Refresh | Self::Status | Self::Pick(false) | Self::Editing(_) | Self::SampleEmpty
         )
     }
 }
@@ -674,9 +755,81 @@ fn query_status(socket: &Path) -> Option<Status> {
     Status::parse(&ipc::send(socket, "STATUS").ok()?)
 }
 
+// Changing the interface language affects every thread in this process.
+#[cfg(test)]
+pub(crate) fn isolated_language_test(name: &str, run: impl FnOnce()) {
+    const CHILD: &str = "KBD53_UI_LANGUAGE_TEST";
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return run();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(CHILD, name)
+        .env("LANGUAGE", "ru")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_is_saved_offline_and_never_reported_saved_on_failure() {
+        isolated_language_test(
+            "control::tests::language_is_saved_offline_and_never_reported_saved_on_failure",
+            || {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("work profile.toml");
+                let mut worker = Worker::new(Some(path.clone()));
+                // Skip the platform status probe. On a Mac it can start a service.
+                for code in [
+                    Language::Russian,
+                    Language::German,
+                    Language::English,
+                    Language::System,
+                ] {
+                    worker.action(Action::Language(code)).unwrap();
+                    worker.state.set_status(None);
+                    assert_eq!(worker.state.saved.language, code);
+                    assert_eq!(
+                        kbd53_config::load(Some(&path)).unwrap().general.language,
+                        code
+                    );
+                    let effective = if code.is_system() {
+                        Language::Russian
+                    } else {
+                        code
+                    };
+                    assert_eq!(kbd53_i18n::current(), effective);
+                }
+
+                let good = std::fs::read_to_string(&path).unwrap();
+                assert!(!good.contains("language"));
+                worker.state.status = Status::parse(
+                    "OK paused=false layout=None app=None events=1 auto=true corrections=0 hotkey=off panel=false",
+                );
+                let error = worker
+                    .action(Action::Language(Language::German))
+                    .unwrap_err();
+                assert_eq!(error, text::language_upgrade());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+
+                worker.state.set_status(None);
+                let invalid = "language = [";
+                std::fs::write(&path, invalid).unwrap();
+                assert!(worker.action(Action::Language(Language::German)).is_err());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+                assert_eq!(worker.state.saved.language, Language::System);
+                assert_eq!(kbd53_i18n::current(), Language::Russian);
+            },
+        );
+    }
 
     // On Mac a permission transition may start the integrated service.
     // Use the Linux worker to test the shared failure path with no socket.
@@ -684,6 +837,7 @@ mod tests {
     #[test]
     fn picker_error_cannot_keep_a_stale_running_status() {
         let mut worker = Worker::new(None);
+        worker.state.saved.language = kbd53_i18n::current();
         worker.state.status = Status::parse(
             "OK paused=false layout=None app=None events=1 auto=true corrections=0 hotkey=off panel=false",
         );
@@ -697,7 +851,7 @@ mod tests {
     fn ignores_arguments_in_window_identifier() {
         let line = r#"OK paused=true layout=Some("ru+mac") app=Some("test auto=true events=10 hotkey=Pause panel=true") events=54 words=2 switches=1 blocked=false auto=false corrections=33 hotkey=DoubleShift can_word=false can_undo=true panel=false cycle_word=true"#;
         let s = Status::parse(line).unwrap();
-        assert_eq!(s.layout(), "Русская (Mac)");
+        assert_eq!(s.layout(), "Russian (Mac)");
         assert_eq!(s.corrections, 33);
         assert!(s.can_undo);
         assert!(s.paused && !s.auto && !s.panel);
@@ -706,14 +860,77 @@ mod tests {
     }
 
     #[test]
+    fn status_consumes_debug_identifiers_before_parsing_flags() {
+        let layout = "custom\\\") app=None events=12 auto=false\nде\u{7}\r\t\0";
+        let app = Some("editor\\path\") events=3 auto=false hotkey=Pause corrections=5\\");
+        let line = format!(
+            "OK paused=false layout={layout:?} app={app:?} events=42 words=2 switches=1 \
+             blocked=false auto=true corrections=1 hotkey=DoubleShift can_word=true",
+            layout = Some(layout),
+        );
+        let status = Status::parse(&line).unwrap();
+        assert_eq!(status.code, layout);
+        assert_eq!(status.hotkey, Hotkey::DoubleShift);
+        assert!(status.auto);
+        assert_eq!(status.corrections, 1);
+        // A truncated identifier must never promote embedded flags to status.
+        let truncated = line.split_once(" events=42").unwrap().0;
+        assert!(Status::parse(truncated).is_none());
+        assert!(Status::parse(&line.replace("\") events=42", " events=42")).is_none());
+    }
+
+    #[test]
+    fn only_known_status_fields_can_change_saved_preferences() {
+        let mut worker = Worker::new(None);
+        worker.state.saved.language = kbd53_i18n::current();
+        let status = |flag: &str| {
+            Status::parse(&format!(
+                r#"OK paused=true layout=None app=Some("short_words=true") events=7 auto=false corrections=1 hotkey=Pause {flag}"#
+            )).unwrap()
+        };
+        assert!(!worker.state.saved.short_words);
+        worker.state.set_status(Some(status(
+            "short_words=true case_key=F12 cycle_word=true",
+        )));
+        assert!(worker.state.saved.short_words);
+        assert!(!worker.state.saved.auto);
+        for flag in [
+            "",
+            "short_words=unknown case_key=unknown cycle_word=unknown",
+        ] {
+            let old = status(flag);
+            assert_eq!(old.short_words, None);
+            assert_eq!(old.case_key, None);
+            assert_eq!(old.cycle, None);
+            worker.state.set_status(Some(old));
+            // There is no socket. Sending a command would fail the test.
+            worker.action(Action::ShortWords(false)).unwrap();
+            worker.action(Action::Cycle).unwrap();
+        }
+        worker.state.set_status(None);
+        assert!(worker.state.saved.short_words);
+        assert_eq!(worker.state.saved.case_hotkey, Hotkey::F12);
+        assert!(worker.state.saved.cycle_word);
+        worker.state.set_status(Some(status(
+            "short_words=false case_key=off cycle_word=false",
+        )));
+        assert!(!worker.state.saved.short_words);
+        assert_eq!(worker.state.saved.case_hotkey, Hotkey::Off);
+        assert!(!worker.state.saved.cycle_word);
+    }
+
+    #[test]
     fn reads_shortcuts_offers_and_effective_limits_without_parsing_app_ids_as_controls() {
         let line = r#"OK paused=false layout=Some("com.apple.keylayout.ABC") app=Some("app_ids=true hint=case-layout offer=6 events=2") events=7 auto=true corrections=1 hotkey=F12 case_key=F15 offer=41 app_ids=false hint=unknown-manual"#;
         let s = Status::parse(line).unwrap();
-        assert_eq!(s.layout(), "Английская");
+        assert_eq!(s.layout(), "English");
         assert_eq!(s.case_key, Some(Hotkey::Pause));
         assert_eq!(s.app_ids, Some(false));
         assert_eq!(s.offer, Some(41));
-        assert!(s.hint.unwrap().starts_with("Приложение не определено"));
+        assert!(s
+            .hint()
+            .unwrap()
+            .starts_with("App not identified. Manual fixes only"));
         let s = Status::parse(
             &line
                 .replace("offer=41", "offer=0")
@@ -722,9 +939,9 @@ mod tests {
         .unwrap();
         assert!(s.offer.is_none());
         if cfg!(target_os = "macos") {
-            assert_eq!(s.hint, Some("Выберите 2× правый Option"));
+            assert_eq!(s.hint(), Some("Try 2× Right Option for case"));
         } else {
-            assert_eq!(s.hint, Some("Выберите другую клавишу регистра"));
+            assert_eq!(s.hint(), Some("Choose another case shortcut"));
         }
         assert!(!s.case_available && s.word_available);
     }
@@ -768,7 +985,7 @@ mod tests {
                 let status =
                     Status::parse_with_probe(&format!("{legacy} hint={hint}"), failed).unwrap();
                 assert_eq!(status.layouts_changed, hint == "layouts-changed");
-                assert_eq!(status.hint.is_some(), hint == "ambiguous");
+                assert_eq!(status.hint().is_some(), hint == "ambiguous");
             }
         }
     }
@@ -778,11 +995,11 @@ mod tests {
         let line = "OK paused=false layout=None app=None events=12 auto=true corrections=1 hotkey=F12 blocked=true shortcuts=false hint=layouts-changed";
         let s = Status::parse(line).unwrap();
         assert!(s.layouts_changed && !s.restricted && !s.allows_fixes());
-        assert_eq!(s.mode_title(), "Нужен перезапуск");
-        assert!(s.hint.is_none());
+        assert_eq!(s.mode_title(), "Restart needed");
+        assert!(s.hint().is_none());
         let paused = Status::parse(&line.replace("paused=false", "paused=true")).unwrap();
         assert!(paused.layouts_changed && !paused.allows_fixes());
-        assert_eq!(paused.mode_title(), "На паузе");
+        assert_eq!(paused.mode_title(), "Paused");
         let resumed = Status::parse(&line.replace(
             "blocked=true shortcuts=false hint=layouts-changed",
             "hint=none",
@@ -799,28 +1016,28 @@ mod tests {
         )).unwrap()
         };
         let global = parse(false, "mode=global blocked=false shortcuts=true");
-        assert_eq!(global.mode_title(), "Авторежим");
+        assert_eq!(global.mode_title(), "Automatic");
         assert!(global.allows_fixes());
         let manual = parse(
             false,
             "mode=manual blocked=false shortcuts=true hint=app-manual",
         );
-        assert_eq!(manual.mode_title(), "Только вручную");
+        assert_eq!(manual.mode_title(), "Manual only");
         assert!(manual.auto && manual.allows_fixes());
         let off = parse(false, "mode=off blocked=true shortcuts=false hint=app-off");
-        assert_eq!(off.mode_title(), "Здесь отключено");
+        assert_eq!(off.mode_title(), "Disabled here");
         assert!(!off.allows_fixes() && !off.restricted);
         let paused = parse(
             true,
             "mode=global blocked=true shortcuts=false hint=case-layout",
         );
-        assert_eq!(paused.mode_title(), "На паузе");
-        assert_eq!(paused.hint, None);
+        assert_eq!(paused.mode_title(), "Paused");
+        assert_eq!(paused.hint(), None);
         assert!(!paused.allows_fixes() && !paused.restricted);
         for flags in ["hint=restricted", "blocked=true", "shortcuts=false"] {
             let restricted = parse(false, flags);
-            assert_eq!(restricted.mode_title(), "Ввод ограничен");
-            assert_eq!(restricted.hint, Some("Здесь исправления недоступны"));
+            assert_eq!(restricted.mode_title(), "Restricted input");
+            assert_eq!(restricted.hint(), Some("Corrections are unavailable here"));
             assert!(!restricted.allows_fixes() && restricted.word_available);
         }
     }
@@ -833,19 +1050,25 @@ mod tests {
         )).unwrap()
         };
         let s = parse("hint=word-unavailable word_available=false case_available=true");
-        assert_eq!(s.mode_title(), "Ручной режим");
+        assert_eq!(s.mode_title(), "Manual");
         assert_eq!((s.hotkey, s.case_key), (Hotkey::F12, Some(Hotkey::Pause)));
         assert!(!s.word_available && s.case_available);
-        assert_eq!(s.hint, Some("Смените клавишу исправления"));
+        assert_eq!(s.hint(), Some("Choose another word shortcut"));
         let case = parse("word_available=true case_available=false");
         assert!(case.word_available && !case.case_available);
-        assert!(case.hint.unwrap().contains("Выберите"));
+        assert_eq!(
+            case.hint(),
+            Some(case_shortcut_hint(cfg!(target_os = "macos")))
+        );
         let selection = parse("hint=ambiguous word_available=true case_available=false");
-        assert_eq!(selection.hint, Some("Укажите раскладку и выделите снова"));
+        assert_eq!(
+            selection.hint(),
+            Some("Pick a layout and select text again")
+        );
         assert!(!selection.case_available);
         let restored = parse("hint=word-unavailable word_available=true case_available=true");
         assert!(restored.word_available && restored.case_available);
-        assert_eq!(restored.hint, None);
+        assert_eq!(restored.hint(), None);
         assert!(parse("").word_available && parse("").case_available);
     }
 
@@ -862,18 +1085,19 @@ mod tests {
             "hotkey=Pause panel=true cycle_word=false hint=none offer=0 case_key=F12 app_ids=true memory=system language=auto lang=en",
         );
         assert_eq!(gnome.language, Some(Language::System));
-        assert_eq!(gnome.layout(), tr("Немецкая", "German"));
+        assert_eq!(gnome.resolved_language, Some(Language::English));
+        assert_eq!(gnome.layout(), "German");
         assert_eq!(gnome.hotkey, Hotkey::Pause);
         assert_eq!(gnome.case_key, Some(Hotkey::F12));
         assert_eq!(gnome.memory, LayoutMemory::SystemManaged);
-        assert!(gnome.panel && gnome.supports_rules && gnome.hint.is_none());
+        assert!(gnome.panel && gnome.supports_rules && gnome.hint().is_none());
 
         let mac = status(
             "com.apple.keylayout.Russian",
             "hotkey=F15 case_key=off memory=on language=en lang=en",
         );
         assert_eq!(mac.language, Some(Language::English));
-        assert_eq!(mac.layout(), tr("Русская", "Russian"));
+        assert_eq!(mac.layout(), "Russian");
         assert_eq!(mac.hotkey, Hotkey::Pause);
         assert_eq!(mac.case_key, Some(Hotkey::Off));
         assert_eq!(mac.memory, LayoutMemory::Available);
@@ -883,29 +1107,101 @@ mod tests {
             "hotkey=F12 case_key=Pause memory=off language=ru lang=ru",
         );
         assert_eq!(x11.language, Some(Language::Russian));
-        assert_eq!(x11.layout(), tr("Английская (UK)", "English (UK)"));
+        assert_eq!(x11.layout(), "English (UK)");
         assert_eq!(x11.hotkey, Hotkey::F12);
         assert_eq!(x11.case_key, Some(Hotkey::Pause));
         assert_eq!(x11.memory, LayoutMemory::Available);
     }
 
     #[test]
+    fn follows_service_language_until_disconnect() {
+        isolated_language_test(
+            "control::tests::follows_service_language_until_disconnect",
+            || {
+                let prefix = r#"OK paused=false layout=Some("us") app=Some("language=en lang=en") events=7 auto=true corrections=1 hotkey=Pause hint=shorter-selection"#;
+                let reply = |fields: &str| Status::parse(&format!("{prefix} {fields}")).unwrap();
+                let mut state = State::default();
+                Language::System.apply();
+                let first = reply("language=auto lang=en");
+                assert_eq!(kbd53_i18n::current(), Language::Russian);
+                state.set_status(Some(first));
+                assert_eq!(state.saved.language, Language::System);
+                assert_eq!(kbd53_i18n::current(), Language::English);
+                assert_eq!(
+                    state.status.as_ref().unwrap().hint(),
+                    Some("Select less text")
+                );
+
+                let before = state.clone();
+                state.set_status(Some(reply("language=auto lang=de")));
+                assert!(state != before);
+                assert_eq!(state.saved.language, Language::System);
+                assert_eq!(kbd53_i18n::current(), Language::German);
+                state.set_status(None);
+                assert_eq!(kbd53_i18n::current(), Language::Russian);
+                assert_eq!(
+                    before.status.unwrap().hint(),
+                    Some("Выделите меньше текста")
+                );
+
+                for fields in [
+                    "",
+                    "language=auto",
+                    "language=auto lang=auto",
+                    "language=auto lang=invalid",
+                ] {
+                    state.set_status(Some(reply(fields)));
+                    assert_eq!(kbd53_i18n::current(), Language::Russian);
+                }
+                state.set_status(Some(reply("language=en lang=ru")));
+                assert_eq!(state.saved.language, Language::English);
+                assert_eq!(kbd53_i18n::current(), Language::English);
+                assert_eq!(state.system_language(), Language::Russian);
+                state.set_status(Some(reply("language=en lang=en system_lang=de")));
+                assert_eq!(state.system_language(), Language::German);
+                assert_eq!(kbd53_i18n::current(), Language::English);
+                state.set_status(None);
+                assert_eq!(state.system_language(), Language::Russian);
+                assert_eq!(kbd53_i18n::current(), Language::English);
+            },
+        );
+    }
+
+    #[test]
     fn distinguishes_layout_guidance_from_app_restrictions() {
         let editor = Some("org.example.Editor");
         for (app, hint, phrase) in [
-            (editor, "excluded", "Ручная правка раскладки отключена"),
-            (editor, "ambiguous", "раскладку и выделите снова"),
-            (editor, "shorter-selection", "Выделите меньше текста"),
-            (editor, "case-layout", "раскладку выделения"),
-            (editor, "app-off", "исправления отключены"),
-            (editor, "app-manual", "только ручное исправление"),
-            (None, "unknown-off", "неизвестно. Отключено"),
+            (editor, "excluded", "Manual fixes off for this layout"),
+            (editor, "ambiguous", "Pick a layout and select text again"),
+            (editor, "shorter-selection", "Select less text"),
+            (
+                editor,
+                "edit-interrupted",
+                "Correction interrupted. Check the text",
+            ),
+            (
+                editor,
+                "layout-retained",
+                "Couldn’t restore the previous layout",
+            ),
+            (
+                editor,
+                "case-layout",
+                "Choose the layout for the selected text",
+            ),
+            (editor, "app-off", "Fixes are disabled in this app"),
+            (editor, "app-manual", "Only manual fixes in this app"),
+            (
+                None,
+                "unknown-off",
+                "App not identified. Fixes are disabled",
+            ),
         ] {
             let reply = format!(
                 r#"OK paused=false layout=Some("us") app={app:?} events=7 auto=true corrections=0 hotkey=DoubleShift hint={hint} offer=0 case_key=F12 language=ru lang=ru"#
             );
-            let message = Status::parse(&reply).unwrap().hint.unwrap();
-            assert!(message.contains(phrase), "hint={hint} message={message}");
+            let message = Status::parse(&reply).unwrap().hint().unwrap();
+            assert_eq!(message, phrase, "hint={hint}");
         }
     }
 
@@ -919,7 +1215,7 @@ mod tests {
         assert!(!s.supports_rules);
         assert!(s.allows_fixes() && s.word_available && s.case_available);
         assert!(!s.can_undo);
-        assert_eq!(s.layout(), "Раскладка неизвестна");
+        assert_eq!(s.layout(), "Unknown layout");
         assert!(Status::parse("ERR no service").is_none());
         assert!(Status::parse(&line.replace("off", "Ctrl")).is_none());
     }

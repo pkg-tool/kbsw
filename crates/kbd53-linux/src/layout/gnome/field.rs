@@ -53,13 +53,15 @@ impl Field {
         {
             return false;
         }
-        let Ok((IBUS, changes)) = message.read2::<&str, PropMap>() else {
+        let Ok((IBUS, changes, invalidated)) = message.read3::<&str, PropMap, Vec<&str>>() else {
             return false;
         };
-        if changes
+        // An invalidation carries no replacement value. In either case
+        // the previous field's edit history is no longer trustworthy.
+        let changed = changes
             .get("ContentType")
-            .is_none_or(|v| &*v.0.signature() != "(uu)")
-        {
+            .is_some_and(|v| &*v.0.signature() == "(uu)");
+        if !changed && !invalidated.contains(&"ContentType") {
             return false;
         }
         self.revision.fetch_add(1, Ordering::Release);
@@ -145,8 +147,25 @@ mod tests {
         let mut malformed = PropMap::new();
         malformed.insert("ContentType".into(), Variant(Box::new(8u32)));
         let message = Message::new_signal(path, PROPERTIES, "PropertiesChanged").unwrap();
-        assert!(!field.changed(&message.append2(IBUS, malformed)));
+        assert!(!field.changed(&message.append3(IBUS, malformed, Vec::<String>::new())));
         assert_eq!(field.token(2), initial);
+    }
+
+    #[test]
+    fn invalidating_content_type_without_a_new_value_forgets_the_field() {
+        let field = Field::default();
+        let initial = field.token(2);
+        let invalidate = |context, key: &str| {
+            let path = format!("/org/freedesktop/IBus/InputContext_{context}");
+            Message::new_signal(&path, PROPERTIES, "PropertiesChanged")
+                .unwrap()
+                .append3(IBUS, PropMap::new(), vec![key])
+        };
+        assert!(!field.changed(&invalidate(3, "ContentType")));
+        assert!(!field.changed(&invalidate(2, "GlobalEngine")));
+        assert_eq!(field.token(2), initial);
+        assert!(field.changed(&invalidate(2, "ContentType")));
+        assert_ne!(field.token(2), initial);
     }
 
     #[test]

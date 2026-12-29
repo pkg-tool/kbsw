@@ -69,6 +69,18 @@ pub struct Selection {
     pub token: u64,
 }
 
+impl Selection {
+    /// Validate decoded text before a manual edit. A backend may impose
+    /// additional restrictions or use an empty transfer to request a fallback.
+    pub fn valid_text(text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .chars()
+                .enumerate()
+                .all(|(index, ch)| index < MAX_SELECTION_CHARS && !ch.is_control())
+    }
+}
+
 /// Physical shortcuts reserved from applications, in evdev key codes.
 /// Only word correction owns its Shift combination for undo.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,6 +108,13 @@ pub trait ActiveAppObserver: Send {
         false
     }
 
+    /// Notify on both edges of a login, lock or sleep transition. The
+    /// previous edit must expire even if the same field regains focus
+    /// before the event loop can sample it. The observer owns the watch.
+    fn watch_session(&mut self, _notify: Box<dyn Fn() + Send + Sync>) -> bool {
+        false
+    }
+
     /// Return the current context. An error must invalidate pending edits.
     fn focus(&mut self) -> Result<Focus, PlatformError>;
 
@@ -115,6 +134,24 @@ pub trait ActiveAppObserver: Send {
     /// commit. Most clients use one queue and do not require a delay.
     fn commit_delay(&self) -> Result<Duration, PlatformError> {
         Ok(Duration::ZERO)
+    }
+
+    /// Check a run of single-unit characters using caret metadata only.
+    /// A leading letter needs the start of the field. A connector between
+    /// two dictionary words can also occur in the middle of a line.
+    /// No text or selection contents may be requested for this check.
+    /// None means this client cannot report a position. False permits
+    /// only the independent suffix. If even that minimum length cannot
+    /// be verified, or the field has a selection, abort the entire edit.
+    fn typing_matches(
+        &mut self,
+        _focus: &Focus,
+        _length: usize,
+        _minimum: usize,
+        _from_start: bool,
+        _last_press: Instant,
+    ) -> Result<Option<bool>, PlatformError> {
+        Ok(None)
     }
 
     /// Read only the active selection on a manual request. An unsafe or
@@ -144,5 +181,22 @@ pub trait ActiveAppObserver: Send {
     /// Pass the hardware event time for clicks, or None for a focus check.
     fn on_panel(&self, _event: Option<Instant>) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_limits_count_scalars_and_exclude_controls() {
+        for ch in ["a", "я", "😀"] {
+            assert!(Selection::valid_text(&ch.repeat(MAX_SELECTION_CHARS)));
+            assert!(!Selection::valid_text(&ch.repeat(MAX_SELECTION_CHARS + 1)));
+        }
+        for invalid in ["", "a\0b", "a\nb", "a\tb", "a\u{85}b"] {
+            assert!(!Selection::valid_text(invalid));
+        }
+        assert!(Selection::valid_text("123 *"));
     }
 }

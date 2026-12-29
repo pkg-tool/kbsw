@@ -42,13 +42,8 @@ fn set_rules(h: &mut TestHarness, entries: Vec<Rule>) {
 fn typing_with_hochu() -> TestHarness {
     let mut h = typing();
     let ru_words = HashSet::from(["привет".into(), "мир".into(), "я".into(), "хочу".into()]);
-    h.state.dicts.insert(RU, ru_words);
-    h.state.detector = Detector::new(h.state.dicts.clone(), h.state.cfg.detection.min_word_len);
+    h.state.set_dictionary(RU, ru_words);
     h
-}
-
-fn take_calls(h: &TestHarness) -> Vec<kbd53_platform::mock::InjectorCall> {
-    std::mem::take(&mut *h.calls.lock().unwrap())
 }
 
 fn shifted(h: &mut TestHarness, codes: &[u32]) {
@@ -410,6 +405,51 @@ fn offer_after_undos(h: &mut TestHarness) -> u64 {
         assert_eq!(take_calls(h), [Backspace(7), Text("ghbdtn ".into())]);
     }
     h.state.suggestions.pending(Instant::now()).unwrap().0
+}
+
+#[test]
+fn session_change_expires_both_the_offer_and_its_undo_count() {
+    let (mut h, _dir) = with_suggestions(Vec::new());
+    let id = offer_after_undos(&mut h);
+    let initial = std::fs::read(h.state.config_path.as_ref().unwrap()).unwrap();
+    let (wake, events) = bounded(1);
+    h.state.session_changes = events;
+    wake.send(()).unwrap();
+    assert!(h.state.offer_action(OfferAction::Review, id).is_err());
+    h.state.session_changes.try_recv().unwrap();
+    h.state.reset_session();
+    assert!(h.state.suggestions.pending(Instant::now()).is_none());
+    assert!(h.state.offer_action(OfferAction::Accept, id).is_err());
+    assert_eq!(
+        std::fs::read(h.state.config_path.as_ref().unwrap()).unwrap(),
+        initial
+    );
+    // The next two undos still produce a fresh, independent offer.
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[KEY_SPACE]);
+    undo(&mut h.state).unwrap();
+    assert!(h.state.suggestions.pending(Instant::now()).is_none());
+    h.type_keys(&GHBDTN);
+    h.type_keys(&[KEY_SPACE]);
+    undo(&mut h.state).unwrap();
+    assert_ne!(h.state.suggestions.pending(Instant::now()).unwrap().0, id);
+}
+
+#[test]
+fn input_example_refreshes_after_accepting_an_exception_and_reloading() {
+    let (mut h, _dir) = with_suggestions(Vec::new());
+    assert_eq!(h.state.input_example(Some(US), true), "ru");
+    let id = offer_after_undos(&mut h);
+    h.state.offer_action(OfferAction::Accept, id).unwrap();
+    assert_eq!(h.state.input_example(Some(US), true), "none");
+    kbd53_config::set_rules(
+        h.state.config_path.as_deref(),
+        &h.state.cfg.rules,
+        &kbd53_config::RulesConfig::default(),
+    )
+    .unwrap();
+    h.state.reload().unwrap();
+    assert_eq!(h.state.input_example(Some(US), true), "ru");
 }
 
 #[test]

@@ -13,14 +13,22 @@ fn default_profile_discovery() {
     if let Ok(expected) = env::var(EXPECTED) {
         kbd53_config::init_language();
         assert_eq!(
-            kbd53_i18n::tr("ru", "en"),
+            kbd53_i18n::current().code(),
             env::var("KBD53_TEST_LANG").unwrap()
         );
         let result = load(None);
-        if expected == "io-error" {
-            assert!(matches!(result, Err(ConfigError::Io { .. })));
-        } else {
-            assert_eq!(result.unwrap().general.log_level, expected);
+        match expected.as_str() {
+            "io-error" => {
+                let error = result.unwrap_err();
+                assert!(matches!(error, ConfigError::Io { .. }));
+                assert!(error.to_string().contains("failed to read config"));
+            }
+            "parse-error" => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("failed to parse config"));
+                assert!(!error.contains("SecretMarker"));
+            }
+            _ => assert_eq!(result.unwrap().general.log_level, expected),
         }
         return;
     }
@@ -63,9 +71,12 @@ fn default_profile_discovery() {
     fs::write(broken.join("kbd53"), "not a directory").unwrap();
     check(&broken, "io-error", "en");
 
+    let path = home.join("xdg/kbd53/config.toml");
+    fs::write(&path, "[general]\nlanguage = 'SecretMarker'").unwrap();
+    check(&home.join("xdg"), "parse-error", "en");
+
     #[cfg(unix)]
     {
-        let path = home.join("xdg/kbd53/config.toml");
         fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink("missing.toml", &path).unwrap();
         check(&home.join("xdg"), "io-error", "en");
@@ -89,6 +100,9 @@ fn explicit_missing_and_unreadable_files_are_not_default_profiles() {
         panic!("invalid UTF-8 must fail to load");
     };
     assert_eq!(source.kind(), ErrorKind::InvalidData);
-    assert_eq!(set_auto(file, false).unwrap_err(), source.to_string());
+    assert_eq!(
+        set_auto(file, false).unwrap_err(),
+        "Could not read the settings before saving. Save the settings file as UTF-8."
+    );
     assert_eq!(fs::read(path).unwrap(), invalid);
 }

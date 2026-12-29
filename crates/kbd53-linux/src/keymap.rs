@@ -3,6 +3,7 @@
 use std::ffi::CString;
 
 use kbd53_core::layout::LayoutMap;
+use kbd53_i18n::text;
 use kbd53_platform::error::PlatformError;
 
 use crate::xkb;
@@ -19,9 +20,7 @@ pub fn build_for_code(code: &str) -> Result<LayoutMap, PlatformError> {
     let layout = component(layout)?;
     let variant = variant.map(component).transpose()?;
     xkb::compile(&layout, variant.as_deref()).ok_or_else(|| {
-        PlatformError::Unavailable(format!(
-            "libxkbcommon could not compile {code:?}; check the installed XKB layouts"
-        ))
+        PlatformError::Unavailable(text::platform_keymap_compile(format_args!("{code:?}")))
     })
 }
 
@@ -33,8 +32,8 @@ fn component(value: &str) -> Result<CString, PlatformError> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        return Err(PlatformError::Malformed(format!(
-            "invalid XKB name {value:?}"
+        return Err(PlatformError::Malformed(text::platform_keymap_invalid(
+            format_args!("{value:?}"),
         )));
     }
     CString::new(value).map_err(|e| PlatformError::Malformed(e.to_string()))

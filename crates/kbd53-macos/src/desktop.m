@@ -42,6 +42,55 @@ static void onMain(dispatch_block_t operation) {
         dispatch_sync(dispatch_get_main_queue(), scoped);
 }
 
+// A focus action can borrow Rust output buffers or select a TIS source.
+// Cancel a queued action on timeout. An action already executing must
+// finish before its caller releases those buffers.
+static bool runBefore(dispatch_queue_t queue, dispatch_time_t deadline, dispatch_block_t operation) {
+    NSObject *gate = [NSObject new];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block dispatch_block_t pending = operation;
+    dispatch_async(queue, ^{
+        @autoreleasepool {
+            @synchronized (gate) {
+                if (pending) pending();
+                pending = nil;
+            }
+        }
+        dispatch_semaphore_signal(done);
+    });
+    if (dispatch_semaphore_wait(done, deadline) == 0) return true;
+    @synchronized (gate) {
+        bool completed = !pending;
+        pending = nil;
+        return completed;
+    }
+}
+
+static bool onMainForFocus(dispatch_block_t operation) {
+    if (NSThread.isMainThread) {
+        onMain(operation);
+        return true;
+    }
+    return runBefore(dispatch_get_main_queue(), dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC),
+                     operation);
+}
+
+#ifdef KBD53_NATIVE_CHECK
+bool kbd53_check_focus_timeout(void) {
+    // The test queue cannot run the first action until after cancellation.
+    // No AppKit queue, TIS input source or external editor is affected.
+    dispatch_queue_t queue = dispatch_queue_create("kbd53.test.focus", DISPATCH_QUEUE_SERIAL);
+    __block unsigned edits = 0;
+    dispatch_suspend(queue);
+    bool ran = runBefore(queue, DISPATCH_TIME_NOW, ^{ edits++; });
+    dispatch_resume(queue);
+    dispatch_sync(queue, ^{});
+    if (ran || edits) return false;
+    return runBefore(queue, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), ^{ edits++; }) &&
+           edits == 1;
+}
+#endif
+
 // Mirrors keys::SystemShortcuts. CopySymbolicHotKeys lists system shortcuts
 // only. Never register a temporary global key to probe other applications.
 typedef struct {
@@ -99,6 +148,7 @@ static void releaseOnMain(dispatch_block_t operation) {
         dispatch_async(dispatch_get_main_queue(), ^{ @autoreleasepool { operation(); } });
 }
 
+@class Kbd53Watch;
 @interface Kbd53Desktop : NSObject
 @property(copy) NSArray<NSString *> *identifiers;
 @property(copy) NSDictionary<NSString *, NSData *> *maps;
@@ -111,6 +161,11 @@ static void releaseOnMain(dispatch_block_t operation) {
 @property uint64_t generation;
 @property uint64_t inspectedGeneration;
 @property(weak) id activation;
+@property(weak) Kbd53Watch *session;
+@property BOOL active;
+@property BOOL sleeping;
+@property BOOL authorized;
+@property BOOL secureInput;
 @end
 @implementation Kbd53Desktop
 @end
@@ -182,23 +237,34 @@ void kbd53_desktop_close(void *handle) {
 // The run loop delivers workspace and AX events on the main queue. A serial
 // queue handles potentially slow IPC with the foreground app. The gate only
 // protects the Rust callback, which can be detached from a service thread.
-@interface Kbd53Activation : NSObject
-@property(strong) id token;
+@interface Kbd53Watch : NSObject
+@property(strong) NSNotificationCenter *center;
+@property(strong) NSMutableArray *tokens;
 @property(strong) NSLock *gate;
-@property(strong) dispatch_queue_t registrations;
 @property(weak) Kbd53Desktop *desktop;
-@property BOOL stopped;
 @property const void *context;
 @property void (*notify)(const void *);
+- (BOOL)invalidate;
+- (void)remove;
+@end
+
+@interface Kbd53Activation : Kbd53Watch
+@property(strong) dispatch_queue_t registrations;
+@property BOOL stopped;
 @property pid_t desiredPid;
+@property NSTimeInterval retryAfter;
 @property(atomic) uint64_t epoch;
 @property AXObserverRef observer;
 - (void)requestPid:(pid_t)pid force:(BOOL)force;
-- (BOOL)invalidate;
 @end
 
-static pid_t frontExternalPid(void) {
-    if (!AXIsProcessTrusted()) return 0;
+static bool sessionReady(Kbd53Desktop *desktop) {
+    return desktop.active && !desktop.sleeping;
+}
+
+static pid_t frontExternalPid(Kbd53Desktop *desktop) {
+    if (!sessionReady(desktop) || !desktop.authorized ||
+        !AXIsProcessTrusted() || IsSecureEventInputEnabled()) return 0;
     pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
     return pid > 0 && pid != getpid() ? pid : 0;
 }
@@ -211,7 +277,7 @@ static void focusNotification(AXObserverRef observer, AXUIElementRef element,
     Kbd53Desktop *desktop = watch.desktop;
     // Ignore duplicates while the worker is already fetching the new field.
     if (desktop && watch.observer == observer && desktop.generation == desktop.inspectedGeneration &&
-        watch.desiredPid == frontExternalPid())
+        watch.desiredPid == frontExternalPid(desktop))
         [watch invalidate];
 }
 
@@ -234,7 +300,7 @@ static AXObserverRef observeApp(pid_t pid, void *context) {
     return NULL;
 }
 
-@implementation Kbd53Activation
+@implementation Kbd53Watch
 - (BOOL)invalidate {
     Kbd53Desktop *desktop = self.desktop;
     if (!desktop || ![self.gate tryLock]) return NO;
@@ -251,6 +317,24 @@ static AXObserverRef observeApp(pid_t pid, void *context) {
     return connected;
 }
 
+- (void)remove {
+    for (id token in self.tokens) [self.center removeObserver:token];
+    [self.tokens removeAllObjects];
+    if (self.desktop.session == self) {
+        self.desktop.session = nil;
+        self.desktop.active = NO;
+    }
+}
+@end
+
+@implementation Kbd53Activation
+- (void)remove {
+    [super remove];
+    self.stopped = YES;
+    if (self.desktop.activation == self) self.desktop.activation = nil;
+    [self requestPid:0 force:YES];
+}
+
 - (void)retire:(AXObserverRef)observer {
     // The refcon is borrowed. Keep the subscription alive until the last
     // observer reference is released, even after shutdown on the main queue.
@@ -261,10 +345,29 @@ static AXObserverRef observeApp(pid_t pid, void *context) {
     });
 }
 
+- (BOOL)tracksPid:(pid_t)pid {
+    return self.desiredPid == pid &&
+        (!self.retryAfter || NSProcessInfo.processInfo.systemUptime < self.retryAfter);
+}
+
+- (void)attach:(AXObserverRef)created pid:(pid_t)pid epoch:(uint64_t)epoch {
+    if (!created || self.epoch != epoch || frontExternalPid(self.desktop) != pid) {
+        // A slow app can miss the first registration. Retry on a later
+        // focus sample, without hammering apps that lack AX notifications.
+        if (self.epoch == epoch)
+            self.retryAfter = NSProcessInfo.processInfo.systemUptime + 1.0;
+        if (created) [self retire:created];
+        return;
+    }
+    self.observer = created;
+    CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), kCFRunLoopCommonModes);
+}
+
 - (void)requestPid:(pid_t)pid force:(BOOL)force {
     if (self.stopped && pid != 0) return;
-    if (!force && self.desiredPid == pid) return;
+    if (!force && [self tracksPid:pid]) return;
     self.desiredPid = pid;
+    self.retryAfter = 0;
     // A previous registration can finish after a rapid A → B → A switch.
     uint64_t epoch = ++self.epoch;
     AXObserverRef old = self.observer;
@@ -277,84 +380,137 @@ static AXObserverRef observeApp(pid_t pid, void *context) {
     dispatch_async(self.registrations, ^{
         if (self.epoch != epoch) return;
         AXObserverRef created = observeApp(pid, (__bridge void *)self);
-        if (!created) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (self.epoch != epoch || frontExternalPid() != pid) {
-                [self retire:created];
-                return;
-            }
-            self.observer = created;
-            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), kCFRunLoopCommonModes);
+            [self attach:created pid:pid epoch:epoch];
         });
     });
 }
 @end
 
-void *kbd53_desktop_watch(void *handle, const void *context, void (*notify)(const void *)) {
+// A service may start after the previous session lost the console.
+static bool onConsole(void) {
+    @autoreleasepool {
+        NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+        return [session[(__bridge id)kCGSessionOnConsoleKey] boolValue] &&
+            [session[(__bridge id)kCGSessionLoginDoneKey] boolValue];
+    }
+}
+
+static bool observeSession(Kbd53Watch *watch) {
+    __weak Kbd53Watch *weakWatch = watch;
+    for (NSNotificationName name in @[NSWorkspaceSessionDidResignActiveNotification,
+                                      NSWorkspaceSessionDidBecomeActiveNotification,
+                                      NSWorkspaceWillSleepNotification,
+                                      NSWorkspaceDidWakeNotification]) {
+        id token = [watch.center addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+            usingBlock:^(NSNotification *note) {
+                Kbd53Watch *current = weakWatch;
+                Kbd53Desktop *desktop = current.desktop;
+                if (!desktop || desktop.session != current) return;
+                // Wake and user activation are independent. Wake must never
+                // re-enable a session that lost the console during sleep.
+                if ([note.name isEqual:NSWorkspaceWillSleepNotification])
+                    desktop.sleeping = YES;
+                else if ([note.name isEqual:NSWorkspaceDidWakeNotification])
+                    desktop.sleeping = NO;
+                else
+                    desktop.active = [note.name isEqual:NSWorkspaceSessionDidBecomeActiveNotification];
+                [current invalidate];
+                // A wake can arrive without a prior sleep notification.
+                // Reattach on the next verified sample even for the same PID.
+                [desktop.activation requestPid:0 force:NO];
+            }];
+        if (!token) return false;
+        [watch.tokens addObject:token];
+    }
+    return true;
+}
+
+static bool observeActivation(Kbd53Activation *watch) {
+    watch.registrations = dispatch_queue_create("kbd53.focus", DISPATCH_QUEUE_SERIAL);
+    __weak Kbd53Activation *weakWatch = watch;
+    id token = [watch.center addObserverForName:NSWorkspaceDidActivateApplicationNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            (void)note;
+            Kbd53Activation *active = weakWatch;
+            if ([active invalidate])
+                [active requestPid:frontExternalPid(active.desktop) force:YES];
+        }];
+    if (!token) return false;
+    [watch.tokens addObject:token];
+    watch.desktop.activation = watch;
+    [watch requestPid:frontExternalPid(watch.desktop) force:YES];
+    return true;
+}
+
+void *kbd53_desktop_watch(void *handle, bool session, const void *context, void (*notify)(const void *)) {
     __block void *result = NULL;
     onMain(^{
         Kbd53Desktop *desktop = (__bridge Kbd53Desktop *)handle;
-        Kbd53Activation *watch = [Kbd53Activation new];
+        Kbd53Watch *watch = session ? [Kbd53Watch new] : [Kbd53Activation new];
+        watch.center = NSWorkspace.sharedWorkspace.notificationCenter;
+        watch.tokens = [NSMutableArray array];
         watch.gate = [NSLock new];
-        watch.registrations = dispatch_queue_create("kbd53.focus", DISPATCH_QUEUE_SERIAL);
         watch.desktop = desktop;
         watch.context = context;
         watch.notify = notify;
-        __weak Kbd53Activation *weakWatch = watch;
-        watch.token = [NSWorkspace.sharedWorkspace.notificationCenter
-            addObserverForName:NSWorkspaceDidActivateApplicationNotification object:nil
-            queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
-                (void)note;
-                Kbd53Activation *active = weakWatch;
-                if ([active invalidate])
-                    [active requestPid:frontExternalPid() force:YES];
-            }];
-        if (watch.token) {
-            desktop.activation = watch;
-            [watch requestPid:frontExternalPid() force:YES];
-            result = (__bridge_retained void *)watch;
+        if (session) {
+            desktop.session = watch;
+            // Only an explicit resignation waits for an activation event.
+            // The console can still be coming up at login. Poll it again
+            // with permissions until the first verified focus is available.
+            desktop.active = YES;
+            desktop.authorized = onConsole();
         }
+        if (!(session ? observeSession(watch) : observeActivation((Kbd53Activation *)watch))) {
+            [watch remove];
+            return;
+        }
+        result = (__bridge_retained void *)watch;
     });
     return result;
 }
 
 void kbd53_desktop_unwatch(void *subscription) {
     @autoreleasepool {
-        Kbd53Activation *watch = CFBridgingRelease(subscription);
+        Kbd53Watch *watch = CFBridgingRelease(subscription);
         [watch.gate lock];
         watch.context = NULL;
         [watch.gate unlock];
         // Keep the refcon alive until its source has been detached on the
         // same run loop that delivers events. Late replies lose their epoch.
-        releaseOnMain(^{
-            watch.stopped = YES;
-            if (watch.desktop.activation == watch)
-                watch.desktop.activation = nil;
-            [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:watch.token];
-            [watch requestPid:0 force:YES];
-        });
+        releaseOnMain(^{ [watch remove]; });
     }
 }
 
 // Keep session indices stable even if TIS reorders its list. A changed set
 // of identifiers or key maps invalidates the decoder and injector together.
 // Only edits and explicit layout queries pay for enumeration.
-static NSDictionary<NSString *, id> *checkedSources(Kbd53Desktop *desktop) {
-    if (desktop.keyboard != LMGetKbdType()) return nil;
-    NSDictionary *sources = enabledSources(nil);
-    if (!sources || sources.count != desktop.identifiers.count) return nil;
+static bool matchingSources(Kbd53Desktop *desktop, NSDictionary *sources) {
+    if (desktop.keyboard != LMGetKbdType() || sources.count != desktop.identifiers.count)
+        return false;
     for (NSString *identifier in desktop.identifiers) {
         id item = sources[identifier];
         if (!item || ![desktop.maps[identifier] isEqualToData:layoutData(item)])
-            return nil;
+            return false;
     }
-    return sources;
+    return true;
 }
 
-bool kbd53_desktop_check_layouts(void *handle) {
-    __block bool valid = false;
-    onMain(^{ valid = checkedSources((__bridge Kbd53Desktop *)handle) != nil; });
-    return valid;
+static NSDictionary<NSString *, id> *checkedSources(Kbd53Desktop *desktop) {
+    NSDictionary *sources = enabledSources(nil);
+    return sources && matchingSources(desktop, sources) ? sources : nil;
+}
+
+// Only an observed mismatch (0) requires rebuilding the snapshot. A
+// delayed main queue or unavailable TIS list (-1) vetoes this edit alone.
+NSInteger kbd53_desktop_check_layouts(void *handle) {
+    __block NSInteger status = -1;
+    onMainForFocus(^{
+        NSDictionary *sources = enabledSources(nil);
+        if (sources) status = matchingSources((__bridge Kbd53Desktop *)handle, sources);
+    });
+    return status;
 }
 
 // options=0 is intentional: forcing "no dead keys" would turn the first
@@ -467,8 +623,8 @@ static NSInteger currentIndex(Kbd53Desktop *desktop) {
 }
 
 NSInteger kbd53_desktop_current(void *handle) {
-    __block NSInteger index;
-    onMain(^{ index = currentIndex((__bridge Kbd53Desktop *)handle); });
+    __block NSInteger index = -2;
+    onMainForFocus(^{ index = currentIndex((__bridge Kbd53Desktop *)handle); });
     return index;
 }
 
@@ -479,11 +635,16 @@ static bool isElement(id value) {
     return value && CFGetTypeID((__bridge CFTypeRef)value) == AXUIElementGetTypeID();
 }
 
-static bool externalFocus(pid_t pid, id *window, id *field) {
-    const float timeout = 0.12f;
+typedef enum { FocusSample, CaretProbe, WriteBatch } FocusPurpose;
+
+static bool externalFocus(pid_t pid, id *window, id *field, FocusPurpose purpose) {
+    const float timeout = purpose == CaretProbe ? 0.005f : purpose == WriteBatch ? 0.04f : 0.12f;
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     if (!app) return false;
-    AXUIElementSetMessagingTimeout(app, timeout);
+    if (AXUIElementSetMessagingTimeout(app, timeout) != kAXErrorSuccess) {
+        CFRelease(app);
+        return false;
+    }
     NSArray *keys = @[(__bridge id)kAXFocusedWindowAttribute, (__bridge id)kAXFocusedUIElementAttribute];
     CFArrayRef objects = NULL;
     AXError error = AXUIElementCopyMultipleAttributeValues(
@@ -497,6 +658,8 @@ static bool externalFocus(pid_t pid, id *window, id *field) {
     // remains mandatory. Try the system-wide attribute for apps that lack it.
     id focused = values[1];
     if (!isElement(focused)) {
+        // A bounded probe must never change the process-wide AX timeout.
+        if (purpose != FocusSample) return false;
         AXUIElementRef global = AXUIElementCreateSystemWide();
         if (!global) return false;
         // This timeout also covers any further system-wide requests by kbd53.
@@ -512,7 +675,7 @@ static bool externalFocus(pid_t pid, id *window, id *field) {
     pid_t owner = 0;
     if (AXUIElementGetPid(element, &owner) != kAXErrorSuccess || owner != pid)
         return false;
-    AXUIElementSetMessagingTimeout(element, timeout);
+    if (AXUIElementSetMessagingTimeout(element, timeout) != kAXErrorSuccess) return false;
     CFTypeRef subrole = NULL;
     error = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute, &subrole);
     bool secure = subrole && CFEqual(subrole, kAXSecureTextFieldSubrole);
@@ -562,22 +725,122 @@ bool kbd53_check_secure_fields(void) {
 
 typedef void (^FocusAction)(Kbd53Desktop *, uint64_t, NSString *);
 
+static bool recordAccess(Kbd53Desktop *desktop, bool allowed, bool secure, bool local) {
+    // Secure Input always vetoes the edit. Only changes observed outside
+    // our own Settings count towards the external session's history.
+    bool externalSecure = local ? desktop.secureInput : secure;
+    if (desktop.authorized != allowed || desktop.secureInput != externalSecure) {
+        desktop.authorized = allowed;
+        desktop.secureInput = externalSecure;
+        [desktop.session invalidate];
+        [desktop.activation requestPid:0 force:NO];
+    }
+    return allowed && !secure;
+}
+
+// Check TCC without requesting access. A missing AX object, a restricted
+// field or opening Settings is not a permission transition.
+bool kbd53_access_granted(void) {
+    return AXIsProcessTrusted() && CGPreflightListenEventAccess() && CGPreflightPostEventAccess();
+}
+
+static bool canEdit(Kbd53Desktop *desktop, pid_t pid) {
+    if (!sessionReady(desktop)) return false;
+    bool allowed = onConsole() && kbd53_access_granted();
+    return recordAccess(desktop, allowed, IsSecureEventInputEnabled(), pid == getpid());
+}
+
+#ifdef KBD53_NATIVE_CHECK
+static void countTransition(const void *context) {
+    ++*(unsigned *)context;
+}
+
+// Use a private notification center. Never post to the workspace or ask
+// for access. Exercise the same registration and teardown as the service.
+bool kbd53_check_session(void) {
+    if (!NSThread.isMainThread) return false;
+    __weak Kbd53Watch *released;
+    @autoreleasepool {
+        unsigned calls = 0;
+        Kbd53Desktop *desktop = [Kbd53Desktop new];
+        Kbd53Watch *watch = [Kbd53Watch new];
+        released = watch;
+        watch.center = [NSNotificationCenter new];
+        watch.tokens = [NSMutableArray array];
+        watch.gate = [NSLock new];
+        watch.desktop = desktop;
+        watch.context = &calls;
+        watch.notify = countTransition;
+        desktop.session = watch;
+        desktop.active = YES;
+        // Login can be incomplete when the observer is registered. A
+        // successful resample must recover without a workspace notification.
+        if (recordAccess(desktop, false, false, false) || calls ||
+            !recordAccess(desktop, true, false, false) || calls != 1) return false;
+        calls = 0;
+        desktop.generation = 0;
+        desktop.observedSource = 2;
+        desktop.field = [NSObject new];
+        if (!observeSession(watch)) return false;
+        NSNotificationCenter *center = watch.center;
+        [center postNotificationName:NSWorkspaceDidActivateApplicationNotification object:nil];
+        if (calls || !desktop.field) return false;
+        [center postNotificationName:NSWorkspaceWillSleepNotification object:nil];
+        if (sessionReady(desktop) || desktop.field || desktop.observedSource >= 0) return false;
+        [center postNotificationName:NSWorkspaceSessionDidResignActiveNotification object:nil];
+        [center postNotificationName:NSWorkspaceDidWakeNotification object:nil];
+        if (sessionReady(desktop)) return false;
+        [center postNotificationName:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
+        if (!sessionReady(desktop) || calls != 4 || desktop.generation != 4) return false;
+        Kbd53Activation *activation = [Kbd53Activation new];
+        activation.desiredPid = 42;
+        activation.epoch = 2;
+        // Failed registrations only affect the current request. A failed
+        // one may retry the same PID when the backoff expires.
+        [activation attach:NULL pid:42 epoch:1];
+        if (activation.retryAfter || ![activation tracksPid:42]) return false;
+        [activation attach:NULL pid:42 epoch:2];
+        if (!activation.retryAfter || ![activation tracksPid:42] ||
+            [activation tracksPid:43]) return false;
+        activation.retryAfter = -1;
+        if ([activation tracksPid:42]) return false;
+        desktop.activation = activation;
+        [center postNotificationName:NSWorkspaceDidWakeNotification object:nil];
+        if (!sessionReady(desktop) || activation.desiredPid || calls != 5) return false;
+        calls = 0;
+        if (recordAccess(desktop, false, false, false) ||
+            recordAccess(desktop, false, false, false) ||
+            !recordAccess(desktop, true, false, false) || calls != 2) return false;
+        if (recordAccess(desktop, true, true, true) ||
+            !recordAccess(desktop, true, false, true) || calls != 2) return false;
+        if (recordAccess(desktop, true, true, false) ||
+            recordAccess(desktop, true, true, false) ||
+            !recordAccess(desktop, true, false, false) || calls != 4) return false;
+        kbd53_desktop_unwatch((__bridge_retained void *)watch);
+        [center postNotificationName:NSWorkspaceSessionDidBecomeActiveNotification object:nil];
+        if (calls != 4 || sessionReady(desktop) || watch.tokens.count) return false;
+    }
+    return released == nil;
+}
+#endif
+
 // Capture the foreground process on the main queue, resolve remote objects
 // outside it, then recheck the foreground process before reading/changing TIS.
 // Zero always means that editing is blocked.
-static void withFocus(void *handle, FocusAction action) {
+static bool withFocus(void *handle, FocusAction action) {
     @autoreleasepool {
         __block pid_t pid = 0;
         __block uint64_t generation;
-        onMain(^{
-            generation = ((__bridge Kbd53Desktop *)handle).generation;
-            if (AXIsProcessTrusted() && !IsSecureEventInputEnabled())
-                pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-        });
+        if (!onMainForFocus(^{
+            Kbd53Desktop *desktop = (__bridge Kbd53Desktop *)handle;
+            pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+            if (canEdit(desktop, active)) pid = active;
+            generation = desktop.generation;
+        })) return false;
         bool local = pid == getpid();
         id remoteWindow = nil, remoteField = nil;
-        bool usable = pid > 0 && (local || externalFocus(pid, &remoteWindow, &remoteField));
-        onMain(^{
+        bool usable = pid > 0 && (local || externalFocus(pid, &remoteWindow, &remoteField, FocusSample));
+        return onMainForFocus(^{
             Kbd53Desktop *desktop = (__bridge Kbd53Desktop *)handle;
             NSRunningApplication *active = NSWorkspace.sharedWorkspace.frontmostApplication;
             id window = remoteWindow, field = remoteField;
@@ -590,17 +853,16 @@ static void withFocus(void *handle, FocusAction action) {
                 if (isSecureResponder(responder))
                     field = nil;
             }
-            bool trusted = AXIsProcessTrusted();
             pid_t activePid = active.processIdentifier;
+            bool allowed = canEdit(desktop, activePid);
             Kbd53Activation *activation = desktop.activation;
             if (!usable || !window || !field || generation != desktop.generation ||
-                !trusted ||
-                IsSecureEventInputEnabled() || activePid != pid) {
+                !allowed || activePid != pid) {
                 desktop.window = nil;
                 desktop.field = nil;
                 if (generation == desktop.generation)
                     desktop.inspectedGeneration = desktop.generation;
-                [activation requestPid:(trusted && activePid > 0 && activePid != getpid() ? activePid : 0)
+                [activation requestPid:(allowed && activePid > 0 && activePid != getpid() ? activePid : 0)
                                  force:NO];
                 action(desktop, 0, nil);
                 return;
@@ -621,6 +883,8 @@ static void withFocus(void *handle, FocusAction action) {
 
 uint64_t kbd53_desktop_focus(void *handle, char *bundle, size_t size, NSInteger *index) {
     __block uint64_t token = 0;
+    *index = -1;
+    if (bundle && size) bundle[0] = 0;
     withFocus(handle, ^(Kbd53Desktop *desktop, uint64_t current, NSString *app) {
         token = current;
         if (bundle && size && ![app getCString:bundle maxLength:size encoding:NSUTF8StringEncoding])
@@ -634,6 +898,127 @@ uint64_t kbd53_desktop_focus(void *handle, char *bundle, size_t size, NSInteger 
 static bool unavailableAttribute(AXError error) {
     return error == kAXErrorAttributeUnsupported || error == kAXErrorNoValue ||
            error == kAXErrorNotImplemented;
+}
+
+// Never fetch AXValue or AXSelectedText for an automatic correction. A
+// missing range (-2) allows the service to rely on an explicit boundary.
+// Failures, selections and multiple cursors (-1) veto that fallback.
+static NSInteger caretOffset(AXError countError, CFIndex count, AXError error, CFTypeRef value) {
+    if (countError == kAXErrorSuccess ? count < 0 || count > 1 : !unavailableAttribute(countError))
+        return -1;
+    if (unavailableAttribute(error)) return -2;
+    CFRange range;
+    if (error != kAXErrorSuccess || !value || CFGetTypeID(value) != AXValueGetTypeID() ||
+        !AXValueGetValue((AXValueRef)value, kAXValueTypeCFRange, &range) ||
+        range.location < 0 || range.length != 0)
+        return -1;
+    return range.location;
+}
+
+#ifdef KBD53_NATIVE_CHECK
+// Use local AX values only. No connection to an application is needed.
+bool kbd53_check_caret_offsets(void) {
+    CFRange range = CFRangeMake(9, 0);
+    AXValueRef caret = AXValueCreate(kAXValueTypeCFRange, &range);
+    range.length = 1;
+    AXValueRef selected = AXValueCreate(kAXValueTypeCFRange, &range);
+    bool valid = caret && selected &&
+        caretOffset(kAXErrorSuccess, 1, kAXErrorSuccess, caret) == 9 &&
+        caretOffset(kAXErrorAttributeUnsupported, 0, kAXErrorSuccess, caret) == 9 &&
+        caretOffset(kAXErrorSuccess, 1, kAXErrorSuccess, selected) == -1 &&
+        caretOffset(kAXErrorSuccess, 2, kAXErrorSuccess, caret) == -1 &&
+        caretOffset(kAXErrorSuccess, 2, kAXErrorNoValue, NULL) == -1 &&
+        caretOffset(kAXErrorCannotComplete, 0, kAXErrorSuccess, caret) == -1 &&
+        caretOffset(kAXErrorSuccess, 1, kAXErrorCannotComplete, NULL) == -1 &&
+        caretOffset(kAXErrorSuccess, 1, kAXErrorSuccess, kCFBooleanFalse) == -1 &&
+        caretOffset(kAXErrorSuccess, 0, kAXErrorNoValue, NULL) == -2;
+    if (caret) CFRelease(caret);
+    if (selected) CFRelease(selected);
+    return valid;
+}
+#endif
+
+// A delayed main-queue block retains only its inputs. It cannot grant an
+// edit, even if it eventually finds the expected field.
+static bool confirmBefore(dispatch_time_t deadline, dispatch_block_t confirm) {
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool { confirm(); }
+        dispatch_semaphore_signal(done);
+    });
+    return dispatch_semaphore_wait(done, deadline) == 0;
+}
+
+static id currentCaretField(pid_t pid, id window, id field, FocusPurpose purpose) {
+    id currentWindow = nil, currentField = nil;
+    if (!externalFocus(pid, &currentWindow, &currentField, purpose) ||
+        !sameObject(window, currentWindow, false) || !sameObject(field, currentField, false))
+        return nil;
+    return currentField;
+}
+
+// A write checks the same field identity as a caret probe, including the
+// secure subrole. It must not depend on offsets changing during delivery.
+static NSInteger inspectField(void *handle, uint64_t expected, FocusPurpose purpose) {
+    @autoreleasepool {
+        bool readOffset = purpose == CaretProbe;
+        if ((readOffset && !expected) || NSThread.isMainThread) return -1;
+        Kbd53Desktop *desktop = (__bridge Kbd53Desktop *)handle;
+        // Keep typing probes at 5 + 30 ms. A partial replacement is costly,
+        // so allow two 60 Hz frames per main-queue check or AX call. A batch
+        // needs two of each, bounded by one 160 ms deadline.
+        dispatch_time_t initial = dispatch_time(DISPATCH_TIME_NOW, (readOffset ? 5 : 40) * NSEC_PER_MSEC);
+        dispatch_time_t deadline = dispatch_time(initial, (readOffset ? 30 : 120) * NSEC_PER_MSEC);
+        __block pid_t pid = 0;
+        __block uint64_t generation = expected;
+        __block id window = nil, field = nil;
+        dispatch_block_t confirm = ^{
+            pid = 0;
+            if (!generation) generation = desktop.inspectedGeneration;
+            pid_t active = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+            if (!canEdit(desktop, active) || !generation ||
+                desktop.generation != generation || desktop.inspectedGeneration != generation ||
+                !desktop.window || !desktop.field ||
+                desktop.pid != active ||
+                desktop.observedSource < 0 || currentIndex(desktop) != desktop.observedSource)
+                return;
+            if (desktop.pid == getpid()) {
+                NSWindow *own = NSApp.keyWindow;
+                if (own != desktop.window || own.firstResponder != desktop.field ||
+                    isSecureResponder(own.firstResponder)) return;
+            } else {
+                window = desktop.window;
+                field = desktop.field;
+            }
+            pid = desktop.pid;
+        };
+        if (!confirmBefore(initial, confirm) || pid <= 0) return -1;
+        if (pid == getpid()) return -2;
+
+        // Use fresh AX wrappers for the short timeouts. Neither a stale
+        // field nor a focus change during the read can authorize an edit.
+        id focused = currentCaretField(pid, window, field, purpose);
+        if (!focused) return -1;
+        if (!readOffset) return confirmBefore(deadline, confirm) && pid > 0 ? -2 : -1;
+        CFIndex count = 0;
+        AXError countError = AXUIElementGetAttributeValueCount(
+            (__bridge AXUIElementRef)focused, kAXSelectedTextRangesAttribute, &count);
+        CFTypeRef value = NULL;
+        AXError error = AXUIElementCopyAttributeValue(
+            (__bridge AXUIElementRef)focused, kAXSelectedTextRangeAttribute, &value);
+        NSInteger offset = caretOffset(countError, count, error, value);
+        if (value) CFRelease(value);
+        if (offset == -1 || !currentCaretField(pid, window, field, purpose)) return -1;
+        return confirmBefore(deadline, confirm) && pid > 0 ? offset : -1;
+    }
+}
+
+NSInteger kbd53_desktop_caret(void *handle, uint64_t expected) {
+    return inspectField(handle, expected, CaretProbe);
+}
+
+bool kbd53_desktop_can_write(void *handle) {
+    return inspectField(handle, 0, WriteBatch) != -1;
 }
 
 // Only an explicit manual correction may reach this path. Check the range
@@ -673,8 +1058,7 @@ NSInteger kbd53_desktop_selection(void *handle, uint64_t expected, UniChar *buff
                     currentIndex(desktop) == desktop.observedSource;
             if (valid && desktop.pid != getpid()) focused = desktop.field;
         };
-        withFocus(handle, confirm);
-        if (!valid) return -1;
+        if (!withFocus(handle, confirm) || !valid) return -1;
         if (!focused) return 0; // No remote AX query against our own UI.
 
         AXUIElementRef field = (__bridge AXUIElementRef)focused;
@@ -691,15 +1075,14 @@ NSInteger kbd53_desktop_selection(void *handle, uint64_t expected, UniChar *buff
                 return -1;
             // Range metadata can take multiple IPC round trips. Check secure
             // input and the focused object again before requesting any text.
-            withFocus(handle, confirm);
-            if (!valid) return -1;
+            if (!withFocus(handle, confirm) || !valid) return -1;
             AXError error = AXUIElementCopyAttributeValue(field, kAXSelectedTextAttribute, &text);
             CFRange after;
             valid = error == kAXErrorSuccess && text && CFGetTypeID(text) == CFStringGetTypeID() &&
                     CFStringGetLength(text) == length &&
                     selectionRange(field, capacity, &after) == length && after.location == range.location;
         }
-        if (valid) withFocus(handle, confirm);
+        if (valid && !withFocus(handle, confirm)) valid = false;
         if (valid && length) {
             *location = (uint64_t)range.location;
             CFStringGetCharacters(text, CFRangeMake(0, length), buffer);
@@ -779,7 +1162,7 @@ static bool rejectsStaleSnapshot(Kbd53Desktop *desktop) {
     if (!desktop) return false;
     NSInteger index = currentIndex(desktop);
     desktop.observedSource = index;
-    return index >= 0 && !kbd53_desktop_check_layouts((__bridge void *)desktop) &&
+    return index >= 0 && kbd53_desktop_check_layouts((__bridge void *)desktop) == 0 &&
         !selectSource(desktop, (size_t)index) && currentIndex(desktop) == index;
 }
 

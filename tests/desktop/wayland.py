@@ -10,7 +10,8 @@ import tomllib
 
 import dbus
 
-from driver import Keyboard, cmd, launch, start_daemon, GHBDTN, HELLO, SPACE
+from driver import Keyboard, cmd, launch, session_control, start_daemon, us_keys, GHBDTN, HELLO, SPACE
+from accessibility import check_accessibility
 
 bus = dbus.SessionBus()
 base = "/org/gnome/Shell/Extensions/Kbd53"
@@ -72,7 +73,11 @@ def wait(condition, timeout=1.5):
         pump(0.03)
         if condition():
             return
-    raise AssertionError((state(), None if ibus_only else menu(), cmd("status")))
+    # A setup or startup-refusal test may have no daemon yet. A failed
+    # status command would hide the actual window and condition that failed.
+    socket = Path(os.environ["XDG_RUNTIME_DIR"]) / "kbd53.sock"
+    status = cmd("status") if socket.is_socket() else "service stopped"
+    raise AssertionError((state(), None if ibus_only else menu(), status))
 
 
 def expect(label, value, layout):
@@ -127,7 +132,95 @@ def click(position):
     pump(0.28)
 
 
-def panel(action):
+# Locations in the 800×640 client at 1×. Mutter reports the
+# decorated frame, including a one-point border and the Wayland title bar.
+SETTINGS = {
+    "correction": (97, 107), "layouts": (97, 152), "rules": (97, 197),
+    "apps": (97, 242), "system": (97, 287), "language": (109, 584),
+    "language-auto": (147, 442), "language-de": (147, 477),
+    "language-en": (147, 512), "language-ru": (147, 547),
+    "power": (714, 40), "restart": (694, 134), "enable-extension": (216, 432),
+    "sample": (497, 201), "clear": (734, 201),
+    "automatic": (734, 309), "automatic-label": (295, 300),
+    "short-words": (734, 361), "short-words-hint": (301, 370),
+    "cycle": (734, 413), "cycle-hint": (301, 422),
+    "word-key": (718, 516), "word-Pause": (640, 367),
+    "word-F12": (640, 403), "word-DoubleShift": (640, 439),
+    "word-F12-in-use": (640, 386),  # The conflict note moves this popup up.
+    "case-key": (718, 602), "case-Pause": (244, 352),
+    "case-F12": (350, 352), "close-case": (562, 429),
+    "autostart": (734, 208), "diagnostics": (712, 381), "stop": (705, 443),
+    "cancel-stop": (385, 364), "confirm-stop": (513, 364),
+    "save": (726, 39), "save-and-leave": (558, 355),
+    "stay": (341, 355), "discard": (448, 355), "pair-en-ru": (406, 303),
+    "rule": (575, 202), "add-rule": (712, 240), "suggest": (734, 101),
+    "rule-with-note": (575, 222), "review": (312, 124), "accept": (317, 147),
+    "remember": (734, 248), "pick-app": (673, 106),
+}
+
+
+def control(name):
+    frame = state()
+    assert frame.get("wm") == "io.github.kbd53.ui", (name, frame)
+    x, y = SETTINGS[name]
+    click((frame["x"] + 1 + x, frame["y"] + 35 + y))
+
+
+def shot(name):
+    pump(0.55)
+    probe.Shot(name)
+    pump(0.15)
+
+
+def pixels(name):
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+    image = GdkPixbuf.Pixbuf.new_from_file("/results/" + name + ".png")
+    data = image.get_pixels()
+
+    def rgb(x, y):
+        offset = y * image.get_rowstride() + x * image.get_n_channels()
+        return data[offset:offset + 3]
+    return rgb
+
+
+def indicator(mode):
+    wait(lambda: menu()["mode"] == mode)
+    name = "indicator-" + mode
+    shot(name)
+    read = pixels(name)
+    x, y = menu()["icon"]
+    mask = tuple(sum(read(x + i, y + j)) > 3 * 140
+                 for i in range(-9, 9) for j in range(-9, 9))
+    assert 20 < sum(mask) < 180, (mode, x, y, sum(mask))
+    return mask
+
+
+def check_panel_shortcuts(hotkey, *, opened=False):
+    keys = {
+        "Pause": ("Pause", "Shift+Pause"),
+        "F12": ("F12", "Shift+F12"),
+        "DoubleShift": ("2× левый Shift", "2× правый Shift"),
+        None: ("", ""),
+    }[hotkey]
+    # The binding signal precedes the asynchronous status refresh.
+    wait(lambda: tuple(row["key"] for row in menu()["shortcuts"]) == keys)
+    rows = menu()["shortcuts"]
+    labels = ("Исправить последнее слово", "Отменить исправление")
+    for row, label, key in zip(rows, labels, keys, strict=True):
+        assert row["label"] == label and row["key"] == key, row
+        assert row["visible"] == bool(key), row
+        assert row["name"] == (f"{label}, {key}" if key else label), row
+        if opened:
+            assert "bounds" in row, row
+            label_end, left, right = row["bounds"]
+            assert label_end < left < right, row
+    if opened:
+        assert abs(rows[0]["bounds"][2] - rows[1]["bounds"][2]) <= 1, rows
+
+
+def panel(action, hotkey=None):
     if not menu()["open"]:
         click(menu()["button"])
     wait(lambda: menu()["open"])
@@ -137,6 +230,7 @@ def panel(action):
         wait(lambda: menu()[action + "On"])
         probe.Shot("menu-" + action)
         pump(0.15)
+        check_panel_shortcuts(hotkey, opened=True)
     click(menu()[action])
     if menu()["open"]:
         click(menu()["button"])
@@ -144,52 +238,108 @@ def panel(action):
 
 
 def check_ui():
-    ui = launch("ui", ["kbd53-ui"])
+    ui = launch("ui", ["kbd53-ui"], LD_PRELOAD="/test-devices.so")
     wait(lambda: state().get("wm") == "io.github.kbd53.ui", 6)
     wait(lambda: menu()["active"] and menu()["bindings"] == 2)
     pump(0.65)
     probe.Shot("ui")
     pump(0.25)
     print("PASS settings and GNOME panel on startup", menu()["title"])
-    # Relative to the 516x632 window at 1x scale in the private session.
-    frame = state()
-    def control(x, y):
-        click((frame["x"] + x, frame["y"] + y))
-
-    control(449, 74)
+    icons = {indicator("auto")}
+    control("power")
     wait(lambda: "paused=true" in cmd("status") and menu()["bindings"] == 0)
-    control(449, 74)
+    check_panel_shortcuts(None)
+    icons.add(indicator("paused"))
+    control("power")
     wait(lambda: "paused=false" in cmd("status") and menu()["bindings"] == 2)
     print("PASS settings pause and resume")
-    control(459, 168)
+    control("automatic-label")
     wait(lambda: not menu()["active"])
-    control(459, 168)
+    icons.add(indicator("manual"))
+    assert len(icons) == 3
+    print("PASS panel indicator renders three distinct visible states")
+    control("sample")
+    type_keys(GHBDTN)
+    wait(lambda: {"auto=false", "can_word=true", "corrections=0"}.issubset(cmd("status").split()))
+    shot("manual-input")
+    control("clear")
+    wait(lambda: "can_word=false" in cmd("status").split())
+    print("PASS manual test field waits for its key and Clear forgets the pending word")
+    config = Path(os.environ["XDG_CONFIG_HOME"]) / "kbd53/config.toml"
+    assert "short_words=false" in cmd("status").split()
+    control("short-words-hint")
+    wait(lambda: {"auto=false", "short_words=true", "cycle_word=false"}.issubset(cmd("status").split()))
+    assert tomllib.loads(config.read_text())["general"]["short_words"] is True
+    control("automatic")
     wait(lambda: menu()["active"])
     print("PASS changing auto mode updates panel")
-    assert "cycle_word=false" in cmd("status")
-    control(459, 318)
+    assert "short_words=true" in cmd("status").split()
+    control("short-words")
+    wait(lambda: {"auto=true", "short_words=false", "cycle_word=false"}.issubset(cmd("status").split()))
+    assert "short_words" not in tomllib.loads(config.read_text())["general"]
+    print("PASS short words default to off and survive toggling auto-correction")
+    control("cycle-hint")
     wait(lambda: "cycle_word=true" in cmd("status"))
     assert "auto=true" in cmd("status")
-    control(459, 318)
+    control("cycle")
     wait(lambda: "cycle_word=false" in cmd("status"))
     print("PASS settings toggle word cycling independently of auto mode")
-    control(459, 496)
+    owner = bus.get_name_owner("org.kbd53.Daemon")
+    control("system")
+    shot("system")
+    assert cmd("autostart", "status") == "OK off"
+    control("diagnostics")
+    shot("diagnostics")
+    # The report blocks the switch behind it. The same point must work
+    # once the modal is dismissed, regardless of the report's height.
+    control("autostart")
+    assert cmd("autostart", "status") == "OK off"
+    tap(1)
+    control("autostart")
     wait(lambda: cmd("autostart", "status") == "OK on")
-    control(459, 496)
+    control("autostart")
     wait(lambda: cmd("autostart", "status") == "OK off")
     print("PASS enable and disable XDG autostart")
-    control(312, 246)
-    wait(lambda: "hotkey=DoubleShift" in cmd("status") and menu()["bindings"] == 0)
-    control(459, 318)
+    control("stop")
+    shot("cancel-stop")
+    control("cancel-stop")
+    assert ui.poll() is None and bus.get_name_owner("org.kbd53.Daemon") == owner
+    assert "paused=false" in cmd("status")
+    print("PASS diagnostics and cancelling Stop keep the same service running")
+    control("correction")
+    assert "hotkey=Pause" in cmd("status")
+    for key, code in (("F12", 88), ("Pause", 119), ("DoubleShift", 0)):
+        control("word-key")
+        if key == "F12":
+            shot("word-menu")
+        control("word-" + key)
+        wait(lambda: f"hotkey={key} " in cmd("status") and ext.Bindings() == (code, 0)
+             and menu()["bindings"] == (2 if code else 0))
+        assert "cycle_word=false" in cmd("status") and menu()["active"]
+        check_panel_shortcuts(key)
+    print("PASS the shortcut menu selects F12, restores Pause and selects double Left Shift")
+    control("cycle")
     wait(lambda: "cycle_word=true" in cmd("status"))
     probe.Shot("cycle")
     pump(0.2)
     print("PASS choose Double Shift and enable cycling in settings")
-    control(200, 394)
+    control("short-words")
+    wait(lambda: "short_words=true" in cmd("status").split())
+    control("sample")
+    wait(lambda: "example=ru" in cmd("status").split())
+    before = keyboard.injected
+    type_keys([48, SPACE])
+    pump(0.25)
+    assert keyboard.injected == before and ext.Context()[0] == "us"
     type_keys(GHBDTN + [SPACE])
     wait(lambda: ext.Context()[0] == "ru+mac" and "corrections=1 " in cmd("status"))
+    wait(lambda: keyboard.injected - before == 9 * 4)
+    shot("short-sample")
+    print("PASS empty settings field waits for the full word and corrects all nine characters")
+    before = keyboard.injected
     type_keys([42, 42])
     wait(lambda: ext.Context()[0] == "us" and "corrections=2 " in cmd("status"))
+    wait(lambda: keyboard.injected - before == 7 * 4)
     type_keys([42, 42])
     wait(lambda: ext.Context()[0] == "ru+mac" and "corrections=3 " in cmd("status"))
     print("PASS settings shortcut cycles the test field after auto correction")
@@ -197,8 +347,8 @@ def check_ui():
     probe.Shot("sample")
     pump(0.2)
     print("PASS settings test field")
-    control(451, 366)  # Clear keeps the test field ready for the next word.
-    wait(lambda: "can_undo=false" in cmd("status"))
+    control("clear")  # Keep the test field ready for the next word.
+    wait(lambda: {"can_undo=false", "example=en"}.issubset(cmd("status").split()))
     probe.Shot("sample-empty")
     pump(0.2)
     type_keys(HELLO + [SPACE])
@@ -213,6 +363,7 @@ def check_ui():
     ui.terminate()
     ui.wait(timeout=4)
     cmd("cycle", "off")
+    cmd("short-words", "off")
     cmd("hotkey", "Pause")
 
 
@@ -244,6 +395,13 @@ def check_gtk():
     wait(lambda: menu()["bindings"] == 2)
     pump(0.25)
     cmd("switch", "0")
+    cmd("short-words", "on")
+    type_keys([48, SPACE] + GHBDTN + [SPACE])
+    expect("GTK confirms the beginning of a field", "и привет ", "ru+mac")
+    shift_tap(119)
+    expect("GTK restores the original phrase", "b ghbdtn ", "us")
+    cmd("short-words", "off")
+    clear_gtk()
     type_keys(GHBDTN + [SPACE])
     expect("GTK entry", "привет ", "ru+mac")
     tap(105)
@@ -282,6 +440,7 @@ def check_gtk():
         assert "word_available=false" in cmd("status")
         wait(lambda: "hint=word-unavailable" in cmd("status") and "недоступна" in menu()["hint"])
         assert ext.Bindings() == (0, 0) and "Pause" not in menu()["correction"]
+        check_panel_shortcuts(None)
         clear_gtk()
         before = keyboard.injected
         type_keys(GHBDTN + [119])
@@ -294,6 +453,7 @@ def check_gtk():
     cmd("hotkey", "Pause")
     assert "word_available=true" in cmd("status")
     wait(lambda: ext.Bindings() == (119, 0) and not menu()["hint"])
+    check_panel_shortcuts("Pause")
     cmd("switch", "0")
     pump(0.1)
     tap(15)  # Tab into Gtk.PasswordEntry
@@ -344,13 +504,29 @@ def select_left(count):
 def expect_selection_denied():
     source, token, _, allowed = ext.Context()
     assert source and allowed and token, "test field must have keyboard focus"
-    try:
-        now = time.monotonic_ns() // 1000
-        ext.Selection(token, dbus.UInt64(now - 20000), dbus.UInt64(now), False)
-    except dbus.DBusException as error:
-        assert error.get_dbus_name() == iface + ".Unavailable", error
-    else:
-        raise AssertionError("selection exposed to another D-Bus client")
+    now = time.monotonic_ns() // 1000
+    for read, args in [
+            (ext.Selection, (token, dbus.UInt64(now - 20000), dbus.UInt64(now), False)),
+            (ext.TypingMatches, (token, dbus.UInt32(9), dbus.UInt32(7), True, dbus.UInt64(now)))]:
+        try:
+            read(*args)
+        except dbus.DBusException as error:
+            assert error.get_dbus_name() == iface + ".Unavailable", error
+        else:
+            raise AssertionError("field information exposed to another D-Bus client")
+
+
+def browser_first_line():
+    # Chrome for Testing can insert a banner above the document. Locate
+    # the textarea's top border in entry.html after the browser has settled.
+    shot("browser-field")
+    read = pixels("browser-field")
+    border = bytes.fromhex("6378bf")
+    for y in range(840):
+        if all(read(x, y) == border for x in (350, 500, 650)):
+            # Border, padding and half of the first line at 32 px.
+            return y + 40
+    raise AssertionError("Missing textarea border in /results/browser-field.png")
 
 
 def check_selection():
@@ -403,12 +579,14 @@ def check_selection():
     clear()
     type_keys(HELLO + [SPACE] + GHBDTN + [SPACE] + HELLO)
     select_left(5)
-    probe.Move(222, 279)
+    first_line = browser_first_line()
+    probe.Move(222, first_line)
     pump(0.08)
     for _ in range(2):
         for down in (True, False):
+            stamp = time.time_ns()
             probe.Click(down)
-            keyboard.event(272, int(down))
+            keyboard.event(272, int(down), at_ns=stamp)
             pump(0.05)
     type_keys([42, 42])
     check("double-click", "hello привет hello", "ru+mac")
@@ -417,12 +595,12 @@ def check_selection():
     clear()
     shift_tap(GHBDTN[0])
     type_keys(GHBDTN[1:])
-    drag([540, 480, 250, 150, 100], 279)
+    drag([540, 480, 250, 150, 100], first_line)
     type_keys([42, 42])
     check("mouse drag with capital letter", "Привет", "ru+mac")
     select_left(6)
     before = keyboard.injected
-    click((540, 331))
+    click((540, 400))
     type_keys([42, 42])
     check("click after selection", "Привет", "ru+mac")
     assert keyboard.injected == before
@@ -454,6 +632,7 @@ def check_typing_speed():
     rhythms += [
         (50, 30, 6, 30), (50, 45, 6, 45), (50, 60, 50, 30),
         (26, 37, 26, 75), (50, 120, 50, 22), (50, 150, 50, 150),
+        (50, 150, 50, 55), (50, 180, 50, 25),
     ]
     for hold, gap, space_hold, space_gap in rhythms:
         clear()
@@ -522,7 +701,95 @@ def check_xwayland_delivery():
     expect("Xwayland keeps the full highlight after declining a long replacement", "v", "us")
     cmd("cycle", "off")
     cmd("auto", "on")
+    cmd("short-words", "on")
+    clear()
+    type_keys([17, 18, 102, 107, 48, SPACE] + GHBDTN + [SPACE])
+    expect("Xwayland preserves web without a caret offset", "web привет ", "ru+mac")
+    clear()
+    type_keys(GHBDTN + [SPACE, 48, SPACE, 47, 48, 35, SPACE])
+    expect("Xwayland joins two confirmed words", "привет и мир ", "ru+mac")
+    cmd("short-words", "off")
     check_typing_speed()
+
+
+def check_short_words():
+    assert "short_words=false" in cmd("status").split()
+    b = [48, SPACE]
+    hello = GHBDTN + [SPACE]
+    world = [47, 48, 35, SPACE]
+    clear()
+    type_keys(b + hello)
+    expect("Leave b alone by default", "b привет ", "ru+mac")
+    clear()
+    type_keys([16, 22, 23, 102, 107, 44, SPACE] + hello)
+    expect("Navigation does not split quiz", "quiz привет ", "ru+mac")
+    assert cmd("short-words", "on") == "OK short_words=true"
+    try:
+        clear()
+        type_keys(b)
+        pump(0.3)
+        expect("A space alone cannot switch the layout", "b ", "us")
+        type_keys(hello)
+        expect("A confirmed following word includes b", "и привет ", "ru+mac")
+        shift_tap(119)
+        expect("Undo restores both words and both spaces", "b ghbdtn ", "us")
+        for typed, result in [
+                ("f rfr ", "а как "), ("d vbht ", "в мире "), ("c nj,jq ", "с тобой "),
+                ("r ljve ", "к дому "), ("j vbht ", "о мире "), ("e vtyz ", "у меня "),
+                ("b z yt [jxe ", "и я не хочу "), ("b d vbh ", "и в мир ")]:
+            clear()
+            type_keys(us_keys(typed))
+            expect("Short word with packaged dictionaries", result, "ru+mac")
+        clear()
+        type_keys(hello + b + world)
+        expect("Fast typing with two confirming words", "привет и мир ", "ru+mac")
+        shift_tap(119)
+        expect("One undo restores all three words", "ghbdtn b vbh ", "us")
+        clear()
+        type_keys(hello + b)
+        pump(0.3)
+        expect("Never predict the following word", "ghbdtn b ", "us")
+        tap(119)
+        expect("Manual shortcut can still correct b", "ghbdtn и ", "ru+mac")
+        clear()
+        type_keys([25, 38, 30, 49, SPACE])  # plan
+        shift_tap(44)
+        type_keys([SPACE] + hello)
+        expect("A letter after an English word can be a label", "plan Z привет ", "ru+mac")
+        for key, prefix in [(65, "job "), (66, "h ")]:
+            clear()
+            type_keys([key] + b)
+            wait(lambda: text() == prefix)
+            type_keys(hello)
+            expect("Preserve a change made by the editor", prefix + "привет ", "ru+mac")
+        clear()
+        type_keys([66] + hello + b + world)
+        expect("A changed connector protects the earlier word", "ghbdtn h мир ", "ru+mac")
+        for trigger, value in [(tap, "ok "), (shift_tap, "b planet ")]:
+            clear()
+            before = keyboard.injected
+            trigger(67)  # Simulate the editor changing the text on the final Space.
+            type_keys(b + hello)
+            pump(0.55)
+            expect("A replaced final word cancels the entire edit", value, "us")
+            assert keyboard.injected == before and "can_undo=false" in cmd("status").split()
+        for before, after in [
+                ([17, 18, 102, 107] + b, "web "),  # we, Home, End, b
+                ([25, 32, 102, 107, 33, SPACE], "pdf "),
+                (b + [SPACE], "b  "),
+                (b + [28], "b \n"),
+                (b + [102, 107], "b ")]:
+            clear()
+            type_keys(before + hello)
+            expect("Respect separators and navigation", after + "привет ", "ru+mac")
+        clear()
+        type_keys(b)
+        cmd("auto", "off")
+        cmd("auto", "on")
+        type_keys(hello)
+        expect("Enabling auto does not reuse an earlier prefix", "b привет ", "ru+mac")
+    finally:
+        assert cmd("short-words", "off") == "OK short_words=false"
 
 
 def check_chromium():
@@ -547,9 +814,9 @@ def check_chromium():
     type_keys(GHBDTN)
     expect("Before manual menu", "ghbdtn", "us")
     probe.DelayNextOpen()
-    panel("word")
+    panel("word", "Pause")
     expect("Panel last word after slow menu open", "привет", "ru+mac")
-    panel("undo")
+    panel("undo", "Pause")
     expect("Panel undo", "ghbdtn", "us")
     clear()
     cmd("hotkey", "DoubleShift")
@@ -586,9 +853,9 @@ def check_chromium():
     assert "can_word=true" in cmd("status")
     type_keys([42, 42])
     expect("Double left Shift wraps and keeps both spaces", "hello ghbdtn  ", "us")
-    panel("word")
+    panel("word", "DoubleShift")
     expect("Panel continues the shortcut cycle", "hello привет  ", "ru+mac")
-    panel("word")
+    panel("word", "DoubleShift")
     expect("Panel cycles the same word again", "hello ghbdtn  ", "us")
     type_keys([54, 54])
     expect("Double right Shift undoes only the last step", "hello привет  ", "ru+mac")
@@ -674,6 +941,7 @@ def check_chromium():
     expect("Short prefix", "я хочу ", "ru+mac")
     shift_tap(119)
     expect("Undo includes the prefix", "z [jxe ", "us")
+    check_short_words()
     clear()
     type_keys(HELLO + [SPACE] + GHBDTN + [SPACE])
     expect("Preserve a valid English prefix", "hello привет ", "ru+mac")
@@ -690,9 +958,78 @@ def check_chromium():
     expect("No correction across lines", "ghbdtn\n", "us")
     clear()
     type_keys(GHBDTN)
-    click((540, 331))
+    click((540, 400))
     tap(119)
     expect("Ordinary click invalidates the previous word", "ghbdtn", "us")
+
+
+def check_login_changes():
+    from driver import check_login_peer, type_with_keyboard_closed, wait_keyboard_access
+
+    login = session_control()
+    profile = Path(os.environ["XDG_CONFIG_HOME"]) / "kbd53/config.toml"
+    previous = profile.read_text()
+    try:
+        reload_config(profile, '[general]\nauto=true\nhotkey="DoubleShift"\n'
+                      '[rules]\nsuggest_exceptions=true\n')
+        wait(lambda: menu()["bindings"] == 0)
+        for count in (1, 2):
+            clear()
+            type_keys(us_keys("vbh "))
+            expect("trigger local rule suggestion", "мир ", "ru+mac")
+            type_keys([54, 54])
+            expect("undo automatic correction", "vbh ", "us")
+            assert ("offer=0 " in cmd("status")) == (count == 1)
+        for prop in ("LockedHint", "Active", "Remote", "PreparingForSleep", "SecondLogin"):
+            clear()
+            type_keys(GHBDTN)
+            keyboard.wait_status("can_word=true")
+            if prop == "SecondLogin":
+                check_login_peer(login, second=False)
+                keyboard.wait_status("can_word=true")
+            login.Pulse(prop)
+            keyboard.wait_status("blocked=false", "can_word=false", "can_undo=false", "offer=0")
+            wait_keyboard_access(daemon, keyboard, True)
+            before = keyboard.injected
+            type_keys([42, 42])
+            expect(f"brief {prop} expires the word in the same editor", "ghbdtn", "us")
+            assert keyboard.injected == before
+
+            clear()
+            type_keys(GHBDTN + [SPACE])
+            expect("fresh input after reactivation", "привет ", "ru+mac")
+            keyboard.wait_status("can_undo=true")
+            login.Pulse(prop)
+            keyboard.wait_status("blocked=false", "can_undo=false")
+            wait_keyboard_access(daemon, keyboard, True)
+            before = keyboard.injected
+            type_keys([54, 54])
+            expect(f"brief {prop} expires undo", "привет ", "ru+mac")
+            assert keyboard.injected == before
+
+            clear()
+            login.Change(prop, prop != "Active")
+            try:
+                keyboard.wait_status("blocked=true", "can_word=false", "can_undo=false")
+                if prop == "SecondLogin":
+                    check_login_peer(login, second=True)
+                before = keyboard.injected
+                type_with_keyboard_closed(daemon, keyboard, GHBDTN + [SPACE, 42, 42])
+                expect(f"{prop} blocks auto and manual edits", "ghbdtn ", "us")
+                assert keyboard.injected == before
+            finally:
+                login.Change(prop, prop == "Active")
+            keyboard.wait_status("blocked=false", "can_word=false", "can_undo=false")
+            wait_keyboard_access(daemon, keyboard, True)
+            type_keys([42, 42])
+            expect(f"no retained input after {prop}", "ghbdtn ", "us")
+            assert keyboard.injected == before
+            print(f"PASS {prop} closes evdev, leaves every key unread and reopens cleanly")
+        clear()
+        type_keys(GHBDTN + [SPACE])
+        expect("fresh input after the second login closes", "привет ", "ru+mac")
+    finally:
+        reload_config(profile, previous)
 
 
 def wait_for_ibus():
@@ -854,6 +1191,20 @@ def check_without_extension():
             shift_tap(15)
             check([42, 42], "привет", "ru+mac")
             assert keyboard.injected == before and "can_word=false" in cmd("status")
+            cmd("short-words", "on")
+            clear()
+            check([17, 18, 102, 107, 48, SPACE] + GHBDTN + [SPACE], "web привет ", "ru+mac")
+            clear()
+            tap(45)  # x
+            keyboard.stroke(29, 1)
+            tap(30)
+            keyboard.stroke(29, 0)
+            tap(14)
+            wait(lambda: text() == "")
+            check([48, SPACE] + GHBDTN + [SPACE], "и привет ", "ru+mac")
+            check([54, 54], "b ghbdtn ", "us")
+            cmd("short-words", "off")
+            print("PASS IBus can start a short phrase after Select All and Backspace")
             clear()
             check(GHBDTN + [SPACE], "привет ", "ru+mac")
             check([58, 58, 42, 42], "ghbdtn ", "us")
@@ -989,14 +1340,8 @@ def check_extension_setup():
     try:
         wait(lambda: state().get("wm") == "io.github.kbd53.ui", 6)
         pump(0.75)
-        frame = state()
-        def control(x, y):
-            click((frame["x"] + x, frame["y"] + y))
-        def shot(name):
-            probe.Shot(name)
-            pump(0.25)
         shot("setup")
-        control(448, 74)
+        control("power")
         shot("extension")
         tap(1)  # Dismiss the explanation without enabling anything.
         pump(0.35)
@@ -1004,8 +1349,8 @@ def check_extension_setup():
         assert "kbd53@kbd53.local" not in subprocess.check_output(
             ["gsettings", "get", "org.gnome.shell", "enabled-extensions"], text=True)
         print("PASS opening the GNOME setup explanation does not change settings")
-        control(448, 74)
-        control(85, 440)
+        control("power")
+        control("enable-extension")
         pump(0.8)
         shot("extension-result")
         enabled = subprocess.check_output(
@@ -1069,23 +1414,24 @@ def restart_in_ui():
     ui = launch("restart", ["kbd53-ui"], LD_PRELOAD="/test-devices.so")
     wait(lambda: state().get("wm") == "io.github.kbd53.ui", 5)
     pump(0.6)
-    frame = state()
-    click((frame["x"] + 449, frame["y"] + 74))
+    control("power")
     wait(lambda: "Вручную" in menu()["title"], 5)
     status = cmd("status")
     assert "hotkey=DoubleShift" in status and "auto=false" in status
     assert "cycle_word=true" in status
     assert "can_word=false" in status and "can_undo=false" in status
     print("PASS GUI restart restores preferences with empty history")
-    click((frame["x"] + 433, frame["y"] + 609))
+    control("system")
+    control("stop")
+    control("confirm-stop")
     wait(lambda: "Остановлен" in menu()["title"], 5)
     probe.Shot("stopped")
-    click((frame["x"] + 449, frame["y"] + 74))
+    control("power")
     wait(lambda: "Вручную" in menu()["title"], 5)
     status = cmd("status")
     assert "hotkey=DoubleShift" in status and "auto=false" in status and "cycle_word=true" in status
     print("PASS immediate stop and restart in a single settings window")
-    check_layout_restart(frame)
+    check_layout_restart()
     ui.terminate()
     ui.wait(timeout=4)
     assert "paused=false" in cmd("status")
@@ -1094,14 +1440,13 @@ def restart_in_ui():
     wait(lambda: "Остановлен" in menu()["title"])
 
 
-def check_layout_restart(frame):
+def check_layout_restart():
     # Keep the daemon's unique bus name to detect an unexpected restart.
     name = "org.kbd53.Daemon"
     owner = bus.get_name_owner(name)
-    power = (frame["x"] + 449, frame["y"] + 74)
-    restart = (frame["x"] + 423, frame["y"] + 139)
+    frame = state()
     assert cmd("layouts") == "OK 0=us,1=ru+mac"
-    click(power)
+    control("power")
     wait(lambda: "paused=true" in cmd("status"))
     # Change the list while Settings is in the background, then refocus it.
     gtk = launch("restart-gtk", ["python3", "/test/gtk_target.py"], GTK_IM_MODULE="wayland")
@@ -1120,16 +1465,16 @@ def check_layout_restart(frame):
         gtk.wait(timeout=4)
     pump(0.6)
     probe.Shot("restart-paused")
-    click(restart)
+    control("restart")
     assert "paused=true" in cmd("status") and bus.get_name_owner(name) == owner
-    click(power)
+    control("power")
     wait(lambda: "paused=false" in cmd("status"))
     wait(lambda: "Перезапустите службу" in menu()["hint"])
     assert "Нужен перезапуск" in menu()["title"]
     pump(0.5)
     probe.Shot("restart-ready")
     assert bus.get_name_owner(name) == owner
-    click(restart)
+    control("restart")
     wait(lambda: bus.name_has_owner(name) and bus.get_name_owner(name) != owner, 5)
     assert cmd("layouts") == "OK 0=us,1=ru+mac,2=de"
     status = cmd("status")
@@ -1159,6 +1504,38 @@ def check_direct_switches(layouts, samples, probe_keys, clear_fn=clear, label=""
             expect(f"{label}direct {start} to {target}", samples[target], layouts[target])
 
 
+def check_layout_only_undo(config_file):
+    previous = config_file.read_text()
+    try:
+        clear(1)
+        before = keyboard.injected
+        type_keys(us_keys("also "))
+        expect("a shared spelling keeps German active", "also ", "de")
+        tap(21)
+        expect("the next physical key still types German Z", "also z", "de")
+        assert keyboard.injected == before
+        for prefs, source, value, target, original, probe_letter in [
+            ('[[rules.entries]]\npattern="also"\ntarget="us"\n', 1, "also ", "us", "de", "z"),
+            ('[detection]\nallow_retype=false\n', 0, "ghbdtn ", "ru+mac", "us", "y"),
+        ]:
+            reload_config(config_file, '[general]\nauto=true\nhotkey="DoubleShift"\n'
+                          'cycle_word=false\n' + prefs)
+            clear(source)
+            before = keyboard.injected
+            type_keys(us_keys(value))
+            expect("intentional layout change without rewriting", value, target)
+            keyboard.wait_status("can_undo=true")
+            type_keys([54, 54])
+            expect("undo restores the layout with cycling off", value, original)
+            keyboard.wait_status("can_undo=false")
+            type_keys([54, 54])
+            tap(21)
+            expect("second undo is inert", value + probe_letter, original)
+            assert keyboard.injected == before
+    finally:
+        reload_config(config_file, previous)
+
+
 def check_three_layouts(layouts, samples, probe_keys):
     config_file = Path(os.environ["XDG_CONFIG_HOME"]) / "kbd53/config.toml"
     cmd("auto", "off")
@@ -1167,10 +1544,19 @@ def check_three_layouts(layouts, samples, probe_keys):
     check_direct_switches(layouts, samples, probe_keys, clear, "Chromium ")
     clear()
     cmd("auto", "on")
+    check_layout_only_undo(config_file)
+    clear()
     type_keys(GHBDTN + [SPACE])
     expect("auto US to third layout", "привет ", "ru+mac")
     type_keys([54, 54])
     expect("undo auto to third layout", "ghbdtn ", "us")
+    cmd("short-words", "on")
+    clear()
+    type_keys([48, SPACE] + GHBDTN + [SPACE])
+    expect("Short word and dictionary match in the third layout", "и привет ", "ru+mac")
+    type_keys([54, 54])
+    expect("Undo the third-layout phrase", "b ghbdtn ", "us")
+    cmd("short-words", "off")
     cmd("auto", "off")
     cmd("cycle", "off")
     clear()
@@ -1307,6 +1693,16 @@ def check_four_layouts(layouts, samples, probe_keys):
             if pair == "ru+mac":
                 type_keys([54, 54])
                 expect("undo auto to fourth variant", "ghbdtn&", "us")
+            cmd("short-words", "on")
+            clear()
+            type_keys([48, SPACE] + GHBDTN + [SPACE])
+            pump(0.35)
+            if pair == "de":
+                expect("Excluded Russian layouts cannot authorize a short word", "b ghbdtn ", "us")
+            else:
+                target = "ru+mac" if pair == "ru+mac" else "ru"
+                expect("Short phrase with automatic pair " + pair, "и привет ", target)
+            cmd("short-words", "off")
         clear()
         type_keys(GHBDTN + [SPACE])
         pump(0.35)
@@ -1338,94 +1734,207 @@ if (xwayland and Path("/etc/xdg/Xwayland-session.d/10-ibus-x11").is_file()
     pump(0.35)
 
 
+def check_appearance(language):
+    """Only called in the private session created by scripts/test-desktop.sh."""
+    portal = "org.freedesktop.portal.Desktop"
+    path = "/org/freedesktop/portal/desktop"
+    interface = "org.freedesktop.portal.Settings"
+    namespace = "org.freedesktop.appearance"
+    key = "color-scheme"
+    desktop = "org.gnome.desktop.interface"
+    # Minimal test images need not include a desktop portal.
+    stub = not bus.name_has_owner(portal)
+    if stub:
+        assert bus.request_name(portal) == dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER
+    else:
+        settings = dbus.Interface(bus.get_object(portal, path), interface)
+        original = subprocess.check_output(["gsettings", "get", desktop, key], text=True).strip()
+
+    try:
+        window = state()
+        for theme, value in (("light", 2), ("dark", 1)):
+            if stub:
+                change = dbus.lowlevel.SignalMessage(path, interface, "SettingChanged")
+                change.append(namespace, key, dbus.UInt32(value), signature="ssv")
+                bus.send_message(change)
+                bus.flush()
+            else:
+                subprocess.run(["gsettings", "set", desktop, key, "prefer-" + theme], check=True)
+                wait(lambda: settings.ReadAll([namespace])[namespace][key] == value, 4)
+            name = theme + "-" + language
+            shot(name)
+            if language == "en":
+                shot("settings-" + theme)
+            assert window["id"] == state()["id"]
+            read = pixels(name)
+            for y in (16, 445):  # Blank parts of the title bar and sidebar.
+                pixel = read(window["x"] + 75, window["y"] + y)
+                assert (sum(pixel) > 3 * 150) == (theme == "light"), (theme, y, pixel)
+    finally:
+        if stub:
+            bus.release_name(portal)
+        else:
+            subprocess.run(["gsettings", "set", desktop, key, original], check=True)
+    print("PASS title bar and settings follow light and dark changes in the same window",
+          "(portal fixture)" if stub else "(desktop portal)")
+
+
 def check_settings():
     wait(lambda: state()["inputReady"], 12)
     config = Path(os.environ["XDG_CONFIG_HOME"]) / "kbd53/config.toml"
     result = subprocess.run(["kbd53-ui", "--check-ui"], capture_output=True, timeout=30, check=True)
-    assert b"PASS kbd53-ui rendered all settings pages" in result.stdout
+    for code in ("ru", "de", "en"):
+        assert f"PASS kbd53-ui rendered all settings pages ({code})".encode() in result.stdout
     print("PASS native settings window check without a controls worker")
     ui = launch("ui", ["kbd53-ui"])
     try:
         wait(lambda: state().get("wm") == "io.github.kbd53.ui", 6)
-        frame = state()
 
-        def control(x, y):
-            click((frame["x"] + x, frame["y"] + y))
+        def wait_language(code):
+            # The panel and the window have independent refresh intervals.
+            title = {"de": "kbd53-Einstellungen", "en": "kbd53 Settings", "ru": "Настройки kbd53"}[code]
+            wait(lambda: state().get("title") == title, 5)
 
-        def shot(name):
-            pump(0.55)
-            probe.Shot(name)
-            pump(0.15)
-
-        # Coordinates relative to the 516x632 settings window at 1x.
         shot("main")
-        control(471, 449)
-        wait(lambda: "language=en lang=en" in cmd("status"))
-        wait(lambda: menu()["settings"] == "Settings" and menu()["autoLabel"] == "Auto-correct", 6)
+        check_appearance("ru")
+        check_accessibility(bus, ui, wait)
+
+        def choose(preference, effective, settings, automatic, help_text):
+            control("language")
+            if preference == "ru":
+                shot("language-open")
+            control("language-" + preference)
+            wait(lambda: f"language={preference} lang={effective}" in cmd("status"), 4)
+            assert "system_lang=ru" in cmd("status")
+            wait(lambda: menu()["settings"] == settings and menu()["autoLabel"] == automatic, 6)
+            wait_language(effective)
+            saved = tomllib.loads(config.read_text()).get("general", {}).get("language")
+            assert saved == (None if preference == "auto" else preference)
+            assert help_text in subprocess.check_output(["kbd53", "--help"], text=True)
+            shot("language-" + preference)
+
+        choose("ru", "ru", "Настройки", "Автоисправление", "Исправить выделение")
+        cmd("pause")
+        choose("de", "de", "Einstellungen", "Autokorrektur", "Markierung oder letztes Wort")
+        assert "paused=true" in cmd("status") and "Pausiert" in menu()["title"]
+        control("power")  # Fortsetzen
+        wait(lambda: "paused=false" in cmd("status") and "Pausiert" not in menu()["title"], 6)
+        shot("active-de")
+        assert "Letztes Wort korrigieren" in menu()["correction"] and "Korrekturen" in menu()["title"]
+        tap(1)
+        check_appearance("de")
+        wait_language("de")
+        choose("en", "en", "Settings", "Auto-correct", "Correct the selection")
         assert "Fix last word" in menu()["correction"] and "Corrections" in menu()["title"]
-        assert tomllib.loads(config.read_text())["general"]["language"] == "en"
-        assert "Correct the selection" in subprocess.check_output(["kbd53", "--help"], text=True)
-        shot("english")
-        control(417, 449)
-        wait(lambda: "language=ru lang=ru" in cmd("status"))
-        wait(lambda: menu()["settings"] == "Настройки", 6)
-        assert "Исправить выделение" in subprocess.check_output(["kbd53", "--help"], text=True)
-        control(343, 449)
-        wait(lambda: "language=auto lang=ru" in cmd("status"))
-        assert "language" not in tomllib.loads(config.read_text()).get("general", {})
+        tap(1)  # Clear focus. Appearance must follow the desktop even with an explicit language.
+        check_appearance("en")
+        wait_language("en")
+        assert "language=en lang=en" in cmd("status")
+        choose("auto", "ru", "Настройки", "Автоисправление", "Исправить выделение")
         print("PASS language selector updates the Shell menu and CLI and follows the desktop again")
-        control(365, 120)
+        print("PASS changing the language while paused keeps corrections paused")
+        before = config.read_bytes()
+        control("layouts")
         pump(0.45)
-        control(210, 298)
+        control("pair-en-ru")
         shot("layouts")
-        control(445, 66)
+        control("rules")
+        shot("save-layouts")
+        assert ui.poll() is None and config.read_bytes() == before
+        control("save-and-leave")
         wait(lambda: config.is_file() and "manual" in config.read_text())
         settings = tomllib.loads(config.read_text())
         assert settings["layouts"] == {"manual": ["us", "ru+mac"], "pairs": [["=us", "=ru+mac"]]}
         print("PASS pick one pair without changing the three system keyboards")
-        control(458, 120)
+        # Saving from the confirmation should finish the requested navigation.
         pump(0.55)
-        control(246, 230)
         wait(lambda: "mode=off" in cmd("status"))
+        control("rule")
         start = keyboard.injected
         type_keys(GHBDTN + [SPACE])
         pump(0.4)
         assert keyboard.injected == start and ext.Context()[0] == "us"
         assert "can_word=false" in cmd("status")
-        tap(14)  # Remove only the test separator.
+        select_left(2)  # Select "n " in the unsaved rule.
         print("PASS typed rule survives an automatic word boundary verbatim")
+        assert cmd("language", "de") == "OK language=de"
+        wait(lambda: menu()["settings"] == "Einstellungen", 6)
+        wait_language("de")
+        shot("draft-de")
+        # Replacing the selection with "n" must produce exactly "ghbdtn".
+        # The saved rule below checks the caret and selection survived.
+        tap(GHBDTN[-1])
+        assert cmd("language", "auto") == "OK language=auto"
+        wait(lambda: menu()["settings"] == "Настройки", 6)
+        wait_language("ru")
         before = config.read_bytes()
         keyboard.stroke(56, 1)  # Alt+F4 with a draft still in the rule field.
         tap(62)
         keyboard.stroke(56, 0)
         shot("confirm-alt")
         assert ui.poll() is None and config.read_bytes() == before
-        control(380, 99)  # Stay
-        control(261, 261)
-        control(44, 148)
+        assert cmd("language", "de") == "OK language=de"
+        wait(lambda: menu()["settings"] == "Einstellungen", 6)
+        wait_language("de")
+        shot("confirm-alt-de")
+        assert cmd("language", "auto") == "OK language=auto"
+        wait(lambda: menu()["settings"] == "Настройки", 6)
+        wait_language("ru")
+        assert ui.poll() is None and config.read_bytes() == before
+        control("stay")
+        control("correction")
+        shot("leave-rules")
+        assert "mode=off" in cmd("status") and config.read_bytes() == before
+        control("stay")
+        control("add-rule")
+        control("suggest")
         shot("rules")
-        control(445, 66)
+        control("save")
         wait(lambda: "suggest_exceptions" in config.read_text())
         rules = tomllib.loads(config.read_text())["rules"]
         wait(lambda: "mode=global" in cmd("status"))
         assert rules["suggest_exceptions"] and rules["entries"] == [{"pattern": "ghbdtn"}], rules
+        print("PASS language changes preserve an editor selection and the discard confirmation")
         print("PASS Alt+F4, Stay and Save preserve the rule and suggestions setting")
-        control(440, 216)
+        before = config.read_bytes()
+        control("case-key")
         shot("case")
-        control(212, 350)
+        control("case-Pause")  # Reserved by the word action.
+        assert {"hotkey=Pause", "case_key=off"}.issubset(cmd("status").split())
+        assert ext.Bindings() == (119, 0) and config.read_bytes() == before
+        control("case-F12")
         wait(lambda: "case_key=F12" in cmd("status") and menu()["caseKey"] == "F12")
         assert ext.Bindings() == (119, 88) and menu()["bindings"] == 3
         print("PASS pick a separate key for selection case")
-        control(104, 434)  # Dismiss the case shortcut dialog.
+        control("close-case")
         before = config.read_bytes()
-        control(458, 120)  # Open Rules again, then discard a different draft.
+        control("word-key")
+        shot("word-conflict")
+        control("word-F12-in-use")
+        tap(1)
+        assert {"hotkey=Pause", "case_key=F12"}.issubset(cmd("status").split())
+        assert ext.Bindings() == (119, 88) and config.read_bytes() == before
+        print("PASS each shortcut picker protects the other action's key")
+        control("rules")
         wait(lambda: "mode=off" in cmd("status"))
-        control(246, 264)  # The suggestions note adds two lines here.
+        control("rule-with-note")
         type_keys(HELLO)
-        control(498, 17)  # Window close button
+        control("system")
+        shot("discard-navigation")
+        assert "mode=off" in cmd("status") and config.read_bytes() == before
+        control("discard")
+        wait(lambda: "mode=global" in cmd("status"))
+        assert ui.poll() is None and config.read_bytes() == before
+        print("PASS switching pages can save, keep or discard a draft")
+        control("rules")
+        wait(lambda: "mode=off" in cmd("status"))
+        control("rule-with-note")
+        type_keys(HELLO)
+        frame = state()
+        click((frame["x"] + 782, frame["y"] + 17))  # Close in the title bar.
         shot("confirm-discard")
         assert ui.poll() is None and config.read_bytes() == before
-        control(312, 99)  # Discard
+        control("discard")
         assert ui.wait(timeout=5) == 0
         assert config.read_bytes() == before
         print("PASS closing a draft requires confirmation and leaves saved rules intact")
@@ -1441,14 +1950,20 @@ def check_settings():
         type_keys(GHBDTN + [SPACE])
         pump(0.4)
         expect("settings applied without restart", "ghbdtn ", "us")
+        assert cmd("language", "de") == "OK language=de"
+        assert "can_word=true" in cmd("status") and ext.Context()[0] == "us"
         type_keys([42, 42])
         expect("manual correction skips German and overrides Keep", "привет ", "ru+mac")
+        assert cmd("language", "en") == "OK language=en"
+        assert "can_undo=true" in cmd("status") and ext.Context()[0] == "ru+mac"
         wait(lambda: menu()["caseKey"] == "F12" and ext.Bindings()[1] == 88)
         select_left(7)
         tap(88)
         expect("case preserves the keyboard", "ПРИВЕТ ", "ru+mac")
+        assert cmd("language", "auto") == "OK language=auto"
         type_keys([54, 54])
         expect("case undo", "привет ", "ru+mac")
+        print("PASS UI language changes preserve the last word, keyboard and undo")
         tap(88)
         pump(0.3)
         expect("no case command without a fresh selection", "привет ", "ru+mac")
@@ -1468,14 +1983,21 @@ def check_settings():
         review = launch("review", ["kbd53-ui"])
         try:
             wait(lambda: state().get("wm") == "io.github.kbd53.ui", 6)
-            frame = state()
             pump(0.7)
-            control(451, 120)
+            control("rules")
             shot("offer")
-            control(126, 132)
+            control("review")
             shot("review")
+            assert cmd("language", "de") == "OK language=de"
+            wait(lambda: "Vorschlag" in menu()["settings"], 6)
+            wait_language("de")
+            shot("review-de")
+            assert "offer=0 " not in cmd("status")
+            assert cmd("language", "auto") == "OK language=auto"
+            wait(lambda: "Настройки" in menu()["settings"], 6)
+            wait_language("ru")
             assert config.read_text() == before
-            control(116, 155)
+            control("accept")
             wait(lambda: "offer=0 " in cmd("status") and "vbh" in config.read_text())
             entries = tomllib.loads(config.read_text())["rules"]["entries"]
             assert entries == [{"pattern": "ghbdtn"}, {"pattern": "vbh"}], entries
@@ -1498,36 +2020,42 @@ def check_settings():
                           GTK_IM_MODULE="wayland", GTK_A11Y="atspi")
         try:
             wait(lambda: state().get("wm") == "io.github.kbd53.ui", 6)
-            frame = state()
             pump(0.7)
-            control(302, 120)
+            control("apps")
             shot("apps")
             # The system owns layout changes at first. Enabling the option
             # becomes possible only after GNOME gives up per-window mode.
             assert "memory=system" in cmd("status")
-            control(44, 297)
-            control(445, 66)
+            control("remember")
+            control("save")
             assert config.read_text() == before
             probe.PerWindow(False)
             wait(lambda: "memory=off" in cmd("status"))
             pump(2.2)  # Allow the next settings poll to reflect system ownership.
-            control(44, 297)
+            control("remember")
             shot("remember")
-            control(445, 66)
+            control("pick-app")
+            control("correction")
+            shot("leave-picker")
+            control("save-and-leave")
             wait(lambda: "memory=on" in cmd("status") and "mode=global" in cmd("status"))
+            print("PASS saving a draft while leaving Apps cancels the active picker immediately")
             assert tomllib.loads(config.read_text())["apps"]["remember_layout"] is True
             probe.PerWindow(True)
             wait(lambda: "memory=system" in cmd("status"))
-            control(302, 120)
+            control("apps")
             wait(lambda: "mode=off" in cmd("status"))
-            control(44, 297)
-            control(445, 66)
+            control("remember")
+            keyboard.stroke(29, 1)
+            tap(31)  # Ctrl+S
+            keyboard.stroke(29, 0)
             wait(lambda: "remember_layout" not in config.read_text() and "mode=global" in cmd("status"))
+            print("PASS Ctrl+S saves a draft in the settings window")
             before = config.read_text()
             print("PASS app layout setting can yield to GNOME and be turned off")
-            control(302, 120)
+            control("apps")
             wait(lambda: "mode=off" in cmd("status"))
-            control(106, 127)
+            control("pick-app")
             target = editor("pick")
             try:
                 wait(lambda: text() == "", 5)
@@ -1538,7 +2066,7 @@ def check_settings():
                 target.wait(timeout=4)
             wait(lambda: state().get("wm") == "io.github.kbd53.ui")
             shot("picked")
-            control(445, 66)
+            control("save")
             wait(lambda: "manual_only" in config.read_text())
             expected = tomllib.loads(before)
             expected["apps"] = {"manual_only": ["org.kbd53.TestInput"]}
@@ -1688,6 +2216,16 @@ if os.getenv("KBD_TEST_SETTINGS") == "1" or os.getenv("KBD_TEST_MEMORY") == "1":
     daemon = start_daemon()
     try:
         (check_memory if os.getenv("KBD_TEST_MEMORY") else check_settings)()
+        if os.getenv("KBD_TEST_SETTINGS"):
+            assert cmd("language", "de") == "OK language=de"
+            cmd("quit")
+            assert daemon.wait(timeout=4) == 0
+            daemon = start_daemon()
+            assert "language=de lang=de" in cmd("status")
+            wait(lambda: menu()["settings"] == "Einstellungen", 6)
+            assert cmd("language", "auto") == "OK language=auto"
+            assert "language=auto lang=ru" in cmd("status")
+            print("PASS saved German survives restart and System restores the session language")
     finally:
         if daemon.poll() is None:
             cmd("quit")
@@ -1782,6 +2320,7 @@ try:
     chrome = browser()
     wait(lambda: menu()["bindings"] == 2)
     check_chromium()
+    check_login_changes()
     cmd("auto", "off")
     cmd("hotkey", "DoubleShift")
     cmd("cycle", "on")

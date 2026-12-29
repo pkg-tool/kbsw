@@ -15,12 +15,15 @@ const TTL: Duration = Duration::from_secs(5 * 60);
 
 impl OrchState {
     pub(super) fn offer_action(&mut self, action: OfferAction, id: u64) -> Result<String, String> {
+        if !self.session_changes.is_empty() {
+            return Err(kbd53_i18n::text::offer_expired().into());
+        }
         let now = Instant::now();
         let (_, word) = self
             .suggestions
             .pending(now)
             .filter(|(current, _)| *current == id)
-            .ok_or("Предложение уже недоступно.")?;
+            .ok_or_else(kbd53_i18n::text::offer_expired)?;
         match action {
             OfferAction::Review => Ok(word.to_owned()),
             OfferAction::Dismiss => {
@@ -45,6 +48,7 @@ impl OrchState {
                 self.detector
                     .set_rules(crate::sources::word_rules(&rules, &self.layouts));
                 self.cfg.rules = rules;
+                self.examples.clear();
                 self.clear_history();
                 self.suggestions.clear();
                 self.publish_controls();

@@ -2,6 +2,7 @@
 //! the last selection after deselection and does not offer TIMESTAMP.
 //! Watch ownership metadata only. Request text solely on a manual shortcut.
 
+use kbd53_i18n::text;
 use kbd53_platform::window::{Selection, SelectionGesture};
 use kbd53_platform::PlatformError;
 use x11rb::connection::Connection as _;
@@ -32,7 +33,7 @@ impl Primary {
         let display = local_display()?;
         let (monitor, root) = local_connection(&display)?;
         if !reply(monitor.query_extension(b"XWAYLAND"))?.present {
-            return Err(unavailable("no local Xwayland selection bridge"));
+            return Err(unavailable(text::selection_xwayland_missing()));
         }
         reply(monitor.xfixes_query_version(5, 0))?;
         // Xwayland has one screen. Its window manager and X server
@@ -110,7 +111,7 @@ impl Primary {
         let owner = reply(conn.get_selection_owner(AtomEnum::PRIMARY.into()))?.owner;
         let now = self
             .drain()?
-            .ok_or_else(|| unavailable("missing Xwayland server time"))?;
+            .ok_or_else(|| unavailable(text::selection_xwayland_time()))?;
         Ok(self.latest.filter(|&(id, timestamp)| {
             id != x11rb::NONE && id == owner && recent(timestamp, now, gesture)
         }))
@@ -141,7 +142,7 @@ impl Primary {
                 _ => {}
             }
         }
-        Err(unavailable("too many Xwayland selection events"))
+        Err(unavailable(text::selection_xwayland_busy()))
     }
 
     pub(super) fn selection(
@@ -161,7 +162,7 @@ impl Primary {
             return Ok(None);
         };
         if self.snapshot(gesture)? != Some((owner, timestamp)) {
-            return Err(unavailable("selection changed during transfer"));
+            return Err(unavailable(text::selection_transfer_changed()));
         }
         let selection = crate::layout::atspi::verify(
             Selection {
@@ -171,7 +172,7 @@ impl Primary {
             true,
         )?;
         if self.snapshot(gesture)? != Some((owner, timestamp)) {
-            return Err(unavailable("selection changed during GTK lookup"));
+            return Err(unavailable(text::selection_gtk_changed()));
         }
         Ok(selection)
     }

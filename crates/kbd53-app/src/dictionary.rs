@@ -95,10 +95,10 @@ impl Sources {
         })
     }
 
-    fn summary(&self) -> String {
+    fn summary(&self, builtin_label: &str) -> String {
         let mut parts = Vec::new();
         if self.builtin.is_some() {
-            parts.push(String::from("built-in"));
+            parts.push(builtin_label.to_owned());
         }
         if let Some(path) = &self.text {
             parts.push(path.display().to_string());
@@ -158,7 +158,7 @@ fn is_hunspell_pair(dic: &Path) -> bool {
 /// Describe the same data sources used by the detector.
 #[must_use]
 pub fn source_summary(lang: &str, dirs: &[PathBuf]) -> Option<String> {
-    Sources::find(lang, dirs).map(|sources| sources.summary())
+    Sources::find(lang, dirs).map(|sources| sources.summary(kbd53_i18n::text::dictionary_builtin()))
 }
 
 fn parse(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -279,7 +279,7 @@ pub fn build(requested: &[String], layouts: &[Layout], dirs: &[PathBuf]) -> Dict
             continue;
         };
         let words = Arc::new(Dictionary::load(&sources));
-        info!(lang, sources = %sources.summary(), "loaded dictionary");
+        info!(lang, sources = %sources.summary("built-in"), "loaded dictionary");
         for layout in matches {
             out.insert_shared(layout.id, words.clone());
         }

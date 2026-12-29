@@ -10,6 +10,106 @@ fn auto_pair(h: &mut TestHarness, target: &str) {
     state.buffer = build_buffer(&state.cfg, &state.layouts, state.current_layout);
 }
 
+#[test]
+fn input_examples_match_actual_edits_and_leave_a_partial_word_alone() {
+    for (from, to, id) in [
+        (US, RU, "ru"),
+        (RU, US, "en"),
+        (RU, GERMAN, "de"),
+        (US, GERMAN, "de_y"),
+        (GERMAN, US, "en_z"),
+    ] {
+        for auto in [true, false] {
+            let mut h = typing_with_german();
+            *h.active.lock().unwrap() = from;
+            let s = &mut h.state;
+            s.cfg.general.auto = auto;
+            let pair =
+                [from, to].map(|id| find_layout(&s.layouts, id).unwrap().display_name.clone());
+            s.cfg.layouts.manual = pair.to_vec();
+            s.cfg.layouts.pairs = vec![pair];
+            s.detector = build_detector(&s.cfg, &s.layouts, &[]);
+            s.buffer = build_buffer(&s.cfg, &s.layouts, from);
+            let (input, output) = crate::sources::preview::example(id).unwrap();
+            let source = find_layout(&s.layouts, from).unwrap();
+            let mut keys: Vec<_> = input
+                .chars()
+                .map(|ch| source.map.encode(ch).unwrap().0)
+                .collect();
+            keys.push(if auto { 57 } else { PAUSE });
+            h.type_keys(&keys[..2]);
+            assert_eq!(h.state.input_example(Some(from), true), id);
+            h.type_keys(&keys[2..]);
+            let expected = if auto {
+                format!("{output} ")
+            } else {
+                output.to_owned()
+            };
+            let erased = u32::try_from(input.chars().count()).unwrap() + u32::from(auto);
+            assert_eq!(
+                *h.calls.lock().unwrap(),
+                [Backspace(erased), Text(expected)]
+            );
+            assert_eq!(h.state.current_layout, to);
+        }
+    }
+}
+
+#[test]
+fn input_examples_follow_the_active_layout_pairs_and_manual_order() {
+    let mut h = typing_with_german();
+    auto_pair(&mut h, "de");
+    let s = &mut h.state;
+    s.detector = build_detector(&s.cfg, &s.layouts, &[]);
+    assert_eq!(s.input_example(Some(US), false), "de_y");
+    assert_eq!(s.input_example(Some(GERMAN), true), "en_z");
+    assert_eq!(s.input_example(Some(RU), true), "none");
+
+    // Order is US, DE, RU. Cycling goes to DE even with a Russian dictionary hit.
+    s.cfg.general.auto = false;
+    assert_eq!(s.input_example(Some(US), true), "de_y");
+    assert_eq!(s.input_example(Some(RU), true), "en");
+    s.cfg.general.cycle_word = false;
+    assert_eq!(s.input_example(Some(US), true), "ru");
+    assert!(h.calls.lock().unwrap().is_empty());
+    assert!(h.switches.lock().unwrap().is_empty());
+}
+
+#[test]
+fn input_examples_do_not_guess_on_ambiguous_pairs_or_unavailable_shortcuts() {
+    let mut h = typing_with_german();
+    let s = &mut h.state;
+    s.set_dictionary(GERMAN, ["ghbdtn".into()].into());
+    s.cfg.layouts.manual = vec!["de".into(), "ru+mac".into()];
+    assert_eq!(s.input_example(Some(US), true), "none");
+    assert_eq!(s.input_example(Some(RU), true), "en");
+    s.cfg.apps.manual_only.push("editor".into());
+    assert_eq!(s.input_example(Some(US), true), "none");
+    assert_eq!(s.input_example(Some(RU), true), "de");
+    assert_eq!(s.input_example(Some(RU), false), "none");
+    s.cfg.general.hotkey = Hotkey::Off;
+    assert_eq!(s.input_example(Some(RU), true), "none");
+}
+
+#[test]
+fn input_examples_require_a_known_active_layout_and_enabled_corrections() {
+    let mut s = typing().state;
+    assert_eq!(s.input_example(None, true), "none");
+    assert_eq!(s.input_example(Some(LayoutId(99)), true), "none");
+    s.cfg.detection.allow_retype = false;
+    assert_eq!(s.input_example(Some(US), true), "none");
+    s.cfg.general.auto = false;
+    assert_eq!(s.input_example(Some(US), true), "ru");
+    s.focus.restricted = true;
+    assert_eq!(s.input_example(Some(US), true), "none");
+    s.focus.restricted = false;
+    s.paused = true;
+    assert_eq!(s.input_example(Some(US), true), "none");
+    s.paused = false;
+    s.layouts_changed = true;
+    assert_eq!(s.input_example(Some(US), true), "none");
+}
+
 fn russian_variants() -> TestHarness {
     let mut h = typing();
     h.state.layouts.insert(
@@ -22,8 +122,7 @@ fn russian_variants() -> TestHarness {
             map: kbd53_linux::keymap::build_for_code("ru").unwrap(),
         },
     );
-    h.state.dicts.insert(STANDARD, ["привет".into()].into());
-    h.state.detector = Detector::new(h.state.dicts.clone(), 3);
+    h.state.set_dictionary(STANDARD, ["привет".into()].into());
     h.state.buffer = build_buffer(&h.state.cfg, &h.state.layouts, US);
     h
 }
@@ -88,12 +187,15 @@ fn switching_from_an_excluded_layout_refreshes_boundaries_only_once() {
     auto_pair(&mut h, "de");
     // On the Russian keyboard the comma key is a letter. With US active
     // the allowed destinations are all Latin and the comma ends a word.
-    h.type_keys(&[35, 30]);
+    h.type_keys(&[21, 22]); // yu
     assert_eq!(h.state.current_layout, US);
     sync_layout_context(&mut h.state, US);
-    h.type_keys(&[22, 31, 51]);
+    h.type_keys(&[19, 51]); // yur, → zur,
     assert_eq!(*h.switches.lock().unwrap(), [GERMAN]);
-    assert!(h.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(4), Text("zur,".into())]
+    );
 }
 
 #[test]
@@ -101,9 +203,12 @@ fn excluded_russian_letter_does_not_hide_the_comma_boundary_in_a_us_german_pair(
     let mut h = typing_with_german();
     auto_pair(&mut h, "de");
     h.state.cfg.layouts.manual = vec!["us".into(), "ru+mac".into()];
-    h.type_keys(&[35, 30, 22, 31, 51]); // haus, (the same comma key types б in Russian)
+    h.type_keys(&[21, 22, 19, 51]); // yur, → zur, (the same comma key types б in Russian)
     assert_eq!(*h.switches.lock().unwrap(), [GERMAN]);
-    assert!(h.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *h.calls.lock().unwrap(),
+        [Backspace(4), Text("zur,".into())]
+    );
 }
 
 #[test]

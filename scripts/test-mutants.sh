@@ -47,7 +47,7 @@ if [[ "$has_output" -eq 0 ]]; then
 fi
 
 if [[ "$#" -eq 0 ]]; then
-    cargo mutants "${output_args[@]}" -p kbd53-core
+    cargo mutants "${output_args[@]}" -p kbd53-core -p kbd53-i18n
 else
     cargo mutants "${output_args[@]}" "$@"
 fi

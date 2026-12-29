@@ -1,33 +1,92 @@
-use std::ffi::{c_char, c_void, CString};
+use std::ffi::c_void;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicU32, mpsc::Sender, Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use kbd53_app::{ipc, singleton, Dependencies};
 use kbd53_config::{Config, Hotkey};
-use kbd53_i18n::{is_english, tr, tr_format};
-use kbd53_macos::{
-    desktop,
-    input::{MacInjector, MacInput},
-};
+use kbd53_i18n::{text, LANGUAGES};
+use kbd53_macos::{desktop, input::MacInput};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::control::{Action, State};
+use crate::quit as menu_quit;
+
+// UTF-8 views live only for the duration of a call into menu.m. Passing the
+// length avoids allocating C strings and keeps a translated NUL harmless.
+#[repr(C)]
+struct Label<'a> {
+    bytes: *const u8,
+    len: usize,
+    borrow: PhantomData<&'a str>,
+}
+
+impl<'a> From<&'a str> for Label<'a> {
+    fn from(value: &'a str) -> Self {
+        Self {
+            bytes: value.as_ptr(),
+            len: value.len(),
+            borrow: PhantomData,
+        }
+    }
+}
+
+#[repr(C)]
+struct MenuLabels<'a> {
+    shortcut: Label<'a>,
+    hint: Label<'a>,
+    automatic: Label<'a>,
+    power: Label<'a>,
+    restart: Label<'a>,
+    settings: Label<'a>,
+    quit: Label<'a>,
+    tooltip: Label<'a>,
+}
+
+impl<'a> MenuLabels<'a> {
+    fn new(shortcut: &'a str, hint: &'a str, power: &'a str, offer: bool) -> Self {
+        let (settings, tooltip) = if offer {
+            (text::mac_menu_offer(), text::mac_menu_tooltip())
+        } else {
+            (text::mac_menu_settings(), "kbd53")
+        };
+        Self {
+            shortcut: shortcut.into(),
+            hint: hint.into(),
+            automatic: text::mac_menu_auto().into(),
+            power: power.into(),
+            restart: text::mac_menu_restart().into(),
+            settings: settings.into(),
+            quit: text::mac_menu_quit().into(),
+            tooltip: tooltip.into(),
+        }
+    }
+}
 
 unsafe extern "C" {
     fn kbd53_running(reveal: bool) -> bool;
-    fn kbd53_menu_install(view: *mut c_void, dispatch: extern "C" fn(i32), english: bool);
-    fn kbd53_check_menu(changed: bool, paused: bool, can_restart: bool, english: bool) -> bool;
+    fn kbd53_menu_install(
+        view: *mut c_void,
+        dispatch: extern "C" fn(i32) -> bool,
+        labels: &MenuLabels<'_>,
+    );
+    fn kbd53_check_menu(
+        labels: &MenuLabels<'_>,
+        running: bool,
+        can_power: bool,
+        automatic: bool,
+        changed: bool,
+        can_restart: bool,
+    ) -> bool;
     fn kbd53_menu_update(
+        labels: &MenuLabels<'_>,
         running: bool,
         paused: bool,
         auto: bool,
         ready: bool,
         layouts_changed: bool,
-        hint: *const c_char,
-        notice: *const c_char,
         has_offer: bool,
-        english: bool,
         reveal: bool,
     );
     fn kbd53_hide();
@@ -43,84 +102,131 @@ pub fn running(reveal: bool) -> bool {
     unsafe { kbd53_running(reveal) }
 }
 
-extern "C" fn dispatch(number: i32) {
+// AppKit opens Settings only for a guarded quit. No service call or egui
+// context lock is allowed inside a native menu callback.
+extern "C" fn dispatch(number: i32) -> bool {
     let action = match number {
         1 => Action::Power,
         2 => Action::Auto,
+        3 if menu_quit::request() => return true,
         3 => Action::Quit,
         4 => Action::Refresh,
         5 => Action::Restart,
-        _ => return,
+        _ => return false,
     };
     if let Some(tx) = ACTIONS.get() {
         let _ = tx.send(action);
     }
+    false
 }
 
 pub fn install(cc: &eframe::CreationContext<'_>, actions: Sender<Action>) -> Result<(), String> {
     let RawWindowHandle::AppKit(handle) = cc.window_handle().map_err(|e| e.to_string())?.as_raw()
     else {
-        return Err(tr(
-            "Не удалось открыть окно AppKit",
-            "Could not open AppKit window",
-        )
-        .into());
+        return Err(text::appkit_window().into());
     };
-    ACTIONS
-        .set(actions)
-        .map_err(|_| tr("Меню уже создано", "Menu is already created"))?;
+    ACTIONS.set(actions).map_err(|_| text::menu_exists())?;
+    let labels = MenuLabels::new(text::mac_menu_word(), "", text::mac_menu_start(), false);
     // SAFETY: eframe owns this live view on the main thread. The menu takes
-    // a weak reference to its NSWindow. The callback has static lifetime.
-    unsafe { kbd53_menu_install(handle.ns_view.as_ptr(), dispatch, is_english()) };
+    // a weak reference to its NSWindow and copies the titles synchronously.
+    // The callback has static lifetime.
+    unsafe { kbd53_menu_install(handle.ns_view.as_ptr(), dispatch, &labels) };
     Ok(())
 }
 
 /// --check-ui owns a separate channel. No controls worker or service ever
 /// receives these actions, and the permission flags below are synthetic.
 pub fn check_menu(cc: &eframe::CreationContext<'_>) -> Result<(), String> {
-    use kbd53_i18n::Language;
-
     let (actions, requests) = std::sync::mpsc::channel();
     install(cc, actions)?;
-    let mut state = State {
-        status: crate::control::Status::parse(
+    for &language in LANGUAGES {
+        language.apply();
+        let active = crate::control::Status::parse(
             "OK paused=false layout=None app=None events=0 auto=true corrections=0 \
              hotkey=DoubleShift case_key=DoubleRightOption",
-        ),
-        ..State::default()
-    };
-    for language in [Language::Russian, Language::English] {
-        language.apply();
-        for (changed, paused, ready, restart) in [
-            (true, false, false, false),
-            (true, true, true, false),
-            (true, false, true, true),
-            (false, false, true, false),
+        )
+        .expect("menu fixture");
+        let mut suggested = active.clone();
+        suggested.offer = Some(1);
+        let mut changed = active.clone();
+        changed.layouts_changed = true;
+        let mut paused = changed.clone();
+        paused.paused = true;
+        paused.auto = false;
+        let mut restart_with_offer = changed.clone();
+        restart_with_offer.offer = Some(1);
+        let start = text::mac_menu_start();
+        let pause = text::mac_menu_pause();
+        let resume = text::mac_menu_resume();
+        // Verify startup before and after permissions, a suggestion, changes
+        // in keyboard availability, pause and recovery in the same NSMenu.
+        for (status, ready, restart, power) in [
+            (None, false, false, start),
+            (None, true, false, start),
+            (Some(suggested), true, false, pause),
+            (Some(changed), false, false, pause),
+            (Some(paused), true, false, resume),
+            (Some(restart_with_offer), true, true, pause),
+            (Some(active), true, false, pause),
         ] {
-            let status = state.status.as_mut().expect("menu fixture");
-            status.layouts_changed = changed;
-            status.paused = paused;
-            state.desktop = Desktop {
-                listen: ready,
-                accessibility: ready,
-                post: ready,
+            let running = status.is_some();
+            let paused = status.as_ref().is_some_and(|s| s.paused);
+            let changed = status.as_ref().is_some_and(|s| s.layouts_changed);
+            let offer = status.as_ref().is_some_and(|s| s.offer.is_some());
+            let state = State {
+                status,
+                desktop: Desktop {
+                    listen: ready,
+                    accessibility: ready,
+                    post: ready,
+                },
+                ..State::default()
             };
             update_menu(&state, false);
+            let (title, hint) = menu_text(&state);
+            if changed {
+                assert_eq!(title, changed_layouts_title());
+                assert_eq!(!hint.is_empty(), paused);
+            } else if running {
+                assert!(title.contains(crate::view::key_name(Hotkey::DoubleRightOption)));
+            }
+            let expected = MenuLabels::new(&title, hint, power, offer);
             // SAFETY: the installed menu and this synchronous probe are on
             // AppKit's main thread. The receiver is local to this function.
-            if !unsafe { kbd53_check_menu(changed, paused, restart, is_english()) } {
+            if !unsafe {
+                kbd53_check_menu(
+                    &expected,
+                    running,
+                    running || ready,
+                    running && !paused,
+                    changed,
+                    restart,
+                )
+            } {
                 return Err(format!(
-                    "AppKit menu mismatch ({language:?}, changed={changed}, paused={paused}, ready={ready})"
+                    "AppKit menu mismatch ({language:?}, running={running}, changed={changed}, paused={paused}, ready={ready}, offer={offer})"
                 ));
             }
+            // The real selector must reach the worker without an egui
+            // frame, just as when the clean window is ordered out at login.
+            assert!(matches!(requests.try_recv(), Ok(Action::Quit)));
             if restart {
                 assert!(matches!(requests.try_recv(), Ok(Action::Refresh)));
                 assert!(matches!(requests.try_recv(), Ok(Action::Restart)));
             }
+            // Check the callback's reveal decision without activating the
+            // test window or letting the guarded quit reach the worker.
+            assert!(!menu_quit::after_frame(false, false, true));
+            assert!(dispatch(3));
+            assert!(menu_quit::after_frame(false, false, true));
+            assert!(!menu_quit::after_frame(false, false, false));
             assert!(requests.try_recv().is_err(), "unexpected menu action");
         }
+        println!(
+            "PASS AppKit menu refresh, pause and restart ({})",
+            language.code()
+        );
     }
-    println!("PASS AppKit menu refresh, pause and restart in Russian and English");
     Ok(())
 }
 
@@ -134,35 +240,31 @@ pub fn quit() {
     unsafe { kbd53_quit() }
 }
 
+fn changed_layouts_title() -> &'static str {
+    text::layouts_changed()
+}
+
 fn menu_text(state: &State) -> (String, &'static str) {
     let active = state.status.as_ref();
     if let Some(s) = active.filter(|s| s.layouts_changed) {
         return (
-            tr("Раскладки изменились", "Keyboard layouts changed").to_owned(),
+            changed_layouts_title().to_owned(),
             if s.paused {
-                tr("Сначала снимите паузу.", "Resume before restarting.")
+                text::resume_before_restart()
             } else {
                 ""
             },
         );
     }
     let hint = match active {
-        None => tr("Служба остановлена", "Service stopped"),
+        None => text::service_stopped(),
         Some(s) if !s.allows_fixes() => s.mode_title(),
-        Some(s) if !s.word_available => tr(
-            "Клавиша исправления недоступна",
-            "Word shortcut unavailable",
-        ),
+        Some(s) if !s.word_available => text::shortcut_unavailable(),
         Some(s) => match s.hotkey {
-            Hotkey::DoubleShift => tr(
-                "2× левый Shift · отмена 2× правый",
-                "2× Left Shift · undo 2× Right",
-            ),
-            Hotkey::F12 => tr("F12 · отмена Shift+F12", "F12 · undo Shift+F12"),
-            Hotkey::Pause => tr("F15 · отмена Shift+F15", "F15 · undo Shift+F15"),
-            Hotkey::Off | Hotkey::DoubleRightOption => {
-                tr("Клавиша исправления отключена", "Word shortcut disabled")
-            }
+            Hotkey::DoubleShift => text::mac_shortcut_shift(),
+            Hotkey::F12 => text::mac_shortcut_f12(),
+            Hotkey::Pause => text::mac_shortcut_f15(),
+            Hotkey::Off | Hotkey::DoubleRightOption => text::shortcut_disabled(),
         },
     };
     let hint = match active
@@ -171,31 +273,33 @@ fn menu_text(state: &State) -> (String, &'static str) {
     {
         Some(key @ (Hotkey::Pause | Hotkey::F12 | Hotkey::DoubleRightOption)) => {
             let name = crate::view::key_name(key);
-            tr_format!("{hint} · регистр {name}", "{hint} · case {name}")
+            text::shortcut_with_case(hint, name)
         }
         _ => hint.to_owned(),
     };
-    (hint, active.and_then(|s| s.hint).unwrap_or_default())
+    (hint, active.and_then(|s| s.hint()).unwrap_or_default())
 }
 
 pub fn update_menu(state: &State, reveal: bool) {
     let active = state.status.as_ref();
     let (title, notice) = menu_text(state);
-    let title = CString::new(title).expect("constant menu strings");
     let has_offer = active.is_some_and(|s| s.offer.is_some_and(|id| id > 0));
-    let notice = CString::new(notice).unwrap_or_default();
-    // SAFETY: The bridge copies both strings before asynchronously updating AppKit.
+    let power = match active {
+        None => text::mac_menu_start(),
+        Some(s) if s.paused => text::mac_menu_resume(),
+        Some(_) => text::mac_menu_pause(),
+    };
+    let labels = MenuLabels::new(&title, notice, power, has_offer);
+    // SAFETY: The bridge copies all strings before asynchronously updating AppKit.
     unsafe {
         kbd53_menu_update(
+            &labels,
             active.is_some(),
             active.is_some_and(|s| s.paused),
             active.is_some_and(|s| s.auto),
             !state.starting && state.desktop.ready(),
             active.is_some_and(|s| s.layouts_changed),
-            title.as_ptr(),
-            notice.as_ptr(),
             has_offer,
-            is_english(),
             reveal,
         );
     }
@@ -236,12 +340,7 @@ impl Desktop {
     }
 
     pub fn warning(&self, _: &State) -> Option<&'static str> {
-        (!self.ready()).then(|| {
-            tr(
-                "Разрешите kbd53 видеть нажатия и исправлять текст. Если доступ уже включён, выберите «Завершить kbd53» в меню и откройте приложение снова.",
-                "Allow kbd53 to read keystrokes and correct text. If permissions are already on, choose Quit kbd53 in the menu bar and reopen the app.",
-            )
-        })
+        (!self.ready()).then(text::mac_permissions_grant)
     }
 }
 
@@ -260,7 +359,7 @@ impl Service {
 
     pub fn start(&mut self, config: Option<PathBuf>, cfg: Config) -> Result<(), String> {
         if self.running() {
-            return Err(tr("Служба уже запущена", "Service is already running").into());
+            return Err(text::service_already_running().into());
         }
         let _ = tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
@@ -287,7 +386,7 @@ impl Service {
             self.0
                 .take()?
                 .join()
-                .unwrap_or_else(|_| Err(tr("Ошибка службы", "Service error").into())),
+                .unwrap_or_else(|_| Err(text::service_error().into())),
         )
     }
 }
@@ -295,14 +394,14 @@ impl Service {
 fn run(config_path: Option<PathBuf>, cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let _instance = singleton::acquire(&singleton::default_lock_path())?;
     let shortcut = Arc::new(AtomicU32::new(0));
-    let (layout, window) = desktop::connect(Arc::clone(&shortcut))?;
+    let (layout, window, injector) = desktop::connect(Arc::clone(&shortcut))?;
     let deps = Dependencies {
         dictionary_dirs: kbd53_app::dictionary::default_dirs(),
         layout,
         window,
         config_path,
         input: Box::new(MacInput::open(shortcut)?),
-        injector: Box::new(MacInjector::open()?),
+        injector,
         socket_path: ipc::socket_path(&cfg),
         version: env!("CARGO_PKG_VERSION"),
         layout_toggle_keys: Vec::new(),
@@ -317,29 +416,29 @@ pub fn doctor(config: Option<&Path>) -> Result<String, String> {
     access.refresh();
     let label = |ok| {
         if ok {
-            tr("разрешено", "allowed")
+            text::access_allowed()
         } else {
-            tr("нет доступа", "not granted")
+            text::access_denied()
         }
     };
     let registry = crate::editor::Registry::read();
     let sources = kbd53_app::sources::describe(&registry.layouts, registry.current, &cfg);
     let mut layouts = kbd53_app::sources::summary(&sources, &cfg);
-    if let Some(note) = registry.note {
+    if let Some(note) = registry.note() {
         layouts.push_str(&format!("\n{note}"));
     }
     match ipc::send(&ipc::socket_path(&cfg), "LAYOUTS") {
-        Err(_) => layouts.push_str(tr("\nСлужба остановлена.", "\nService is stopped.")),
-        Ok(line) if line.starts_with("ERR ") => layouts.push_str(&format!("\n{line}")),
+        Err(_) => layouts.push_str(text::mac_doctor_stopped()),
+        Ok(line) if line.starts_with("ERR ") => {
+            layouts.push('\n');
+            layouts.push_str(&line[4..]);
+        }
         _ => {}
     }
     let listen = label(access.listen);
     let accessibility = label(access.accessibility);
     let post = label(access.post);
-    Ok(tr_format!(
-        "Мониторинг ввода — {listen}\nУниверсальный доступ — {accessibility}\nОтправка исправлений — {post}\n\nИсточники ввода\n{layouts}\n\nЕсли после обновления права не действуют, удалите старую запись в системных настройках, заново добавьте kbd53.app и перезапустите приложение через «Завершить kbd53».\nПереключением раскладки для каждого документа управляет macOS. Исправления приостанавливаются в известных защищённых полях, при Caps Lock и в режиме композиции.",
-        "Input Monitoring — {listen}\nAccessibility — {accessibility}\nSending corrections — {post}\n\nInput sources\n{layouts}\n\nIf access stops working after an update, remove the old entry in System Settings and add kbd53.app again. Choose Quit kbd53, then reopen the app.\nmacOS manages per-document layout switching. Corrections pause in detected secure fields, during Caps Lock and while composing text."
-    ))
+    Ok(text::mac_doctor(accessibility, layouts, listen, post))
 }
 
 #[cfg(test)]
@@ -362,19 +461,10 @@ mod tests {
 
         state.status.as_mut().unwrap().layouts_changed = true;
         let (title, notice) = menu_text(&state);
-        assert_eq!(
-            title,
-            tr("Раскладки изменились", "Keyboard layouts changed")
-        );
+        assert_eq!(title, text::layouts_changed());
         assert!(notice.is_empty());
         state.status.as_mut().unwrap().paused = true;
-        assert_eq!(
-            menu_text(&state),
-            (
-                title,
-                tr("Сначала снимите паузу.", "Resume before restarting.")
-            )
-        );
+        assert_eq!(menu_text(&state), (title, text::resume_before_restart()));
         state.status.as_mut().unwrap().paused = false;
         state.status.as_mut().unwrap().layouts_changed = false;
         assert_eq!(menu_text(&state), (shortcuts, advice));

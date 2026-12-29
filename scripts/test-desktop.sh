@@ -4,15 +4,19 @@ set -euo pipefail
 repo=$(cd -- "$(dirname "$0")/.." && pwd)
 source_dir="$repo/tests/desktop"
 session=${1:-wayland}
-# The full Wayland suite includes 14 paced Chromium phrases, GTK and
-# repeated service restarts. Individual actions keep their own deadlines.
+# The two full suites also wait for device closure and recovery on every
+# login transition. Individual actions keep their own deadlines.
 suite_timeout=110s
-if [[ "$session" == wayland || "$session" == wayland-ibus ]]; then
+if [[ "$session" == wayland ]]; then
+    suite_timeout=260s
+elif [[ "$session" == x11 ]]; then
+    suite_timeout=150s
+elif [[ "$session" == wayland-ibus ]]; then
     suite_timeout=180s
 fi
 package=${KBD_TEST_PACKAGE:-}
 if [[ -z "$package" ]]; then
-    version=$(awk -F '"' '/^version *=/ {print $2; exit}' "$repo/Cargo.toml")
+    version=$(python3 "$repo/scripts/workspace_version.py")
     package="$repo/dist/kbd53_${version}_amd64.deb"
     if [[ ! -f "$package" ]]; then
         echo "Run make package or set KBD_TEST_PACKAGE to a single release package" >&2
@@ -100,6 +104,10 @@ mkfifo "$work/input/event0" "$work/virtual-output"
 # st_rdev 0:0, so provide matching udev and sysfs data only inside bwrap.
 printf 'E:ID_INPUT_KEYBOARD=1\nE:ID_INPUT_MOUSE=1\n' > "$work/udev-test"
 gcc -Wall -O2 -shared -fPIC "$source_dir/devices.c" -o "$work/devices.so"
+if [[ "${1:-}" == wayland-x11 || "${1:-}" == wayland-ibus ]]; then
+    gcc -Wall -O2 -shared -fPIC "$source_dir/unmanaged.c" -o "$work/unmanaged.so"
+    desktop+=(--ro-bind "$work/unmanaged.so" /test-unmanaged.so)
+fi
 rc=0
 timeout -k 5s "$suite_timeout" bwrap --unshare-all --die-with-parent --new-session --clearenv \
     "${install_tree[@]}" --ro-bind /etc /etc --symlink usr/lib /lib --symlink usr/lib64 /lib64 \

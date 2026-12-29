@@ -28,6 +28,17 @@ function center(actor) {
     return [Math.round(x + w / 2), Math.round(y + h / 2)];
 }
 
+function shortcutInfo(item) {
+    const key = item.shortcut;
+    const info = {label: item.label.text, key: key.text, visible: key.visible, name: item.accessible_name};
+    // Measure both children in row coordinates, independent of popup animation.
+    if (key.mapped) {
+        const {x1, x2} = key.get_allocation_box();
+        info.bounds = [item.label.get_allocation_box().x2, x1, x2];
+    }
+    return info;
+}
+
 export default class Fixture extends Extension {
     enable() {
         if (GLib.getenv('KBD53_ISOLATED') !== '1' || GLib.getenv('HOME') !== '/tmp/kbd53-test')
@@ -142,11 +153,12 @@ export default class Fixture extends Extension {
         if (!b)
             return 'null';
         const bindings = [...e._bindings.values()].reduce((n, item) => n + item.actions.length, 0);
-        return JSON.stringify({open: b.menu.isOpen, bindings,
+        return JSON.stringify({open: b.menu.isOpen, bindings, icon: center(e._icon), mode: e._icon.mode,
             key: e._bindings.get('word')?.key ?? '', caseKey: e._bindings.get('case')?.key ?? '',
             button: center(b), word: center(e._word), undo: center(e._undo), auto: center(e._auto),
             pause: center(e._pause), title: e._title.label.text, hint: e._hint.label.text,
             settings: e._settings.label.text, correction: e._word.label.text, autoLabel: e._auto.label.text,
+            shortcuts: [shortcutInfo(e._word), shortcutInfo(e._undo)],
             wordOn: e._word.sensitive, undoOn: e._undo.sensitive, active: e._auto.state});
     }
 
@@ -156,7 +168,12 @@ export default class Fixture extends Extension {
         const stream = Gio.File.new_for_path('/results/' + name + '.png')
             .replace(null, false, Gio.FileCreateFlags.NONE, null);
         const shot = new Shell.Screenshot();
-        shot.screenshot(false, stream).then(() => stream.close(null))
+        // The README uses the settings window without the surrounding desktop.
+        const frame = global.display.focus_window?.get_frame_rect();
+        const capture = frame && (name === 'settings-dark' || name === 'settings-light')
+            ? shot.screenshot_area(frame.x, frame.y, frame.width, frame.height, stream)
+            : shot.screenshot(false, stream);
+        capture.then(() => stream.close(null))
             .catch(e => console.log('Screenshot error', e.message));
     }
 }

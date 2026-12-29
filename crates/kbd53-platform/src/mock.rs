@@ -76,6 +76,7 @@ impl InputInjector for MockInjector {
         count: u32,
         text: &str,
         check_input: &dyn Fn() -> Result<(), PlatformError>,
+        _check_field: &mut dyn FnMut() -> Result<(), PlatformError>,
     ) -> Result<(), PlatformError> {
         check_input()?;
         let mut log = self.log.lock().expect("mock log poisoned");

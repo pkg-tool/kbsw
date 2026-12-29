@@ -127,6 +127,19 @@ pub fn short_prefix_with_rules(
             (typed.as_str(), converted.as_str()),
             ("z", "я") | ("Z", "Я")
         );
+        // A single letter following a real source word may be a label
+        // ("plan Z"). Another confirmed short word provides more context.
+        if pronoun && start == units.len() {
+            let previous = units[..first]
+                .rsplit(|u| u.original == ' ')
+                .find(|w| !w.is_empty());
+            if let Some(word) = previous.filter(|w| w.len() > 1) {
+                let literal: String = word.iter().map(|u| u.original).collect();
+                if dicts.contains(source.id, &literal) {
+                    break;
+                }
+            }
+        }
         if !allowed.contains(&converted.to_lowercase().as_str())
             || !dicts.contains(target.id, &converted)
             || (!pronoun && dicts.contains(source.id, &typed))
@@ -140,6 +153,85 @@ pub fn short_prefix_with_rules(
         target: target.id,
         text: replacement_text(&units[start..], &target.map),
         backspaces: units.len() - start,
+    })
+}
+
+/// An opt-in exception for a complete leading phrase or the gap between
+/// two confirmed words. Never use it to predict a word after the caret.
+/// The caller checks the position, time and dictionary evidence for the
+/// following word. Here we verify every key in the proposed extension.
+#[must_use]
+pub fn russian_short_prefix(
+    units: &[ReplacementUnit],
+    source: &Layout,
+    target: &Layout,
+    dicts: &Dictionaries,
+    rules: &WordRules,
+) -> Option<ReplacementPlan> {
+    let [first, space, rest @ ..] = units else {
+        return None;
+    };
+    if source.language != "en"
+        || target.language != "ru"
+        || source.id == target.id
+        || !dicts.has_layout(source.id)
+        || space.original != ' '
+        || units.len() > 8
+        || units.iter().any(|u| {
+            source.map.decode(u.raw_code, u.shift) != Some(u.original)
+                || (u.original == ' '
+                    && (u.shift || target.map.decode(u.raw_code, false) != Some(' ')))
+        })
+    {
+        return None;
+    }
+
+    // Both glyphs matter. A phonetic layout can map the real English
+    // words "a" or "I" to the very same Russian conjunctions.
+    let letter = |u: &ReplacementUnit| {
+        let ch = target.map.decode(u.raw_code, u.shift)?;
+        let expected = match u.original.to_ascii_lowercase() {
+            'b' => 'и',
+            'f' => 'а',
+            'd' => 'в',
+            'c' => 'с',
+            'r' => 'к',
+            'j' => 'о',
+            'e' => 'у',
+            _ => return None,
+        };
+        (ch.to_lowercase().eq([expected])
+            && ch.is_uppercase() == u.original.is_uppercase()
+            && rules.resolve(&u.original.to_string()).is_none()
+            && dicts.contains(target.id, &ch.to_string()))
+        .then_some(expected)
+    };
+    let lead = letter(first)?;
+    if !rest.is_empty() {
+        // A conjunction may introduce a preposition ("и в") or the
+        // existing, stricter chain of short words ("а я не").
+        if !matches!(lead, 'и' | 'а')
+            || rest[0].original == ' '
+            || rest.iter().any(|u| u.original.is_uppercase())
+            || rest
+                .windows(2)
+                .any(|p| p[0].original == ' ' && p[1].original == ' ')
+        {
+            return None;
+        }
+        let preposition = matches!(rest, [u, gap] if gap.original == ' '
+            && matches!(letter(u), Some('в' | 'с' | 'к' | 'о' | 'у')));
+        if !preposition
+            && short_prefix_with_rules(rest, source, target, dicts, rules)
+                .is_none_or(|p| p.backspaces != rest.len())
+        {
+            return None;
+        }
+    }
+    Some(ReplacementPlan {
+        target: target.id,
+        text: replacement_text(units, &target.map),
+        backspaces: units.len(),
     })
 }
 

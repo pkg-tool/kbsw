@@ -51,6 +51,31 @@ fn three_layouts() -> Vec<Layout> {
     vec![abc(), layout(2, "German", "de-DE", "ghbdtnzy"), russian(5)]
 }
 
+fn phrase_layouts() -> Vec<Layout> {
+    // Quartz positions in keyboard row order, including the key for [ and х.
+    let codes = [
+        0x0c, 0x0d, 0x0e, 0x0f, 0x11, 0x10, 0x20, 0x22, 0x1f, 0x23, 0x21, 0x00, 0x01, 0x02, 0x03,
+        0x05, 0x04, 0x26, 0x28, 0x25, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x2d, 0x2e,
+    ];
+    let source = |id, name, language, text: &str| {
+        test_layout(id, name, language, codes.into_iter().zip(text.chars()))
+    };
+    vec![
+        source(
+            0,
+            "com.apple.keylayout.ABC",
+            "en-US",
+            "qwertyuiop[asdfghjklzxcvbnm",
+        ),
+        source(
+            1,
+            "com.apple.keylayout.Russian",
+            "ru",
+            "йцукенгшщзхфывапролдячсмить",
+        ),
+    ]
+}
+
 // Unlike the press-only mock, this source reports releases and accepts the
 // next gesture after the service has committed the previous one.
 struct Input(mpsc::Receiver<RawKeyEvent>);
@@ -69,9 +94,11 @@ impl InputSource for Input {
 struct Foreground {
     focus: Focus,
     system: SystemShortcuts,
+    caret: Option<isize>,
     selection: Option<&'static str>,
     activate_on_switch: Option<AppId>,
     notify: Option<Box<dyn Fn() + Send + Sync>>,
+    session: Option<Box<dyn Fn() + Send + Sync>>,
     observed: Option<mpsc::Sender<()>>,
 }
 
@@ -95,6 +122,11 @@ impl ActiveAppObserver for Desktop {
 
     fn watch_focus(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
         self.foreground.lock().unwrap().notify = Some(notify);
+        true
+    }
+
+    fn watch_session(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
+        self.foreground.lock().unwrap().session = Some(notify);
         true
     }
 
@@ -124,6 +156,21 @@ impl ActiveAppObserver for Desktop {
 
     fn active_shortcuts(&self, _: Shortcuts) -> Shortcuts {
         load_shortcuts(&self.shortcut)
+    }
+
+    fn typing_matches(
+        &mut self,
+        focus: &Focus,
+        length: usize,
+        minimum: usize,
+        from_start: bool,
+        _: Instant,
+    ) -> Result<Option<bool>, PlatformError> {
+        crate::desktop::check_caret(focus, length, minimum, from_start, |token| {
+            let mut foreground = self.foreground.lock().unwrap();
+            assert_eq!(token, foreground.focus.token);
+            foreground.caret.take().unwrap_or(-2)
+        })
     }
 
     fn selection(
@@ -231,6 +278,13 @@ impl Session {
         Self::start_with(layouts, composing, tempfile::tempdir().unwrap(), cfg)
     }
 
+    fn phrases() -> Self {
+        // The extra connectors need both the English and Russian dictionaries.
+        let mut cfg = Config::default();
+        cfg.general.hotkey = Hotkey::DoubleShift;
+        Self::start_with(phrase_layouts(), false, tempfile::tempdir().unwrap(), cfg)
+    }
+
     fn option_case() -> Self {
         let mut cfg = Config::default();
         cfg.general.hotkey = Hotkey::DoubleShift;
@@ -323,6 +377,45 @@ impl Session {
         self.type_keys(keys, 0x20002);
     }
 
+    fn clear_document(&mut self) {
+        let left_command = (1 << 20) | 0x08;
+        self.send(0x37, None, left_command, false);
+        self.send(0x00, Some(EventKind::Press), left_command, false);
+        self.send(0x00, Some(EventKind::Release), left_command, false);
+        self.send(0x37, None, 0, false);
+        self.tap(&[0x33]); // Delete after Command+A
+    }
+
+    fn type_abc(&mut self, text: &str) {
+        let layouts = self.desktop.list().unwrap();
+        assert_eq!(self.desktop.current().unwrap(), layouts[0].id);
+        let keys: Vec<_> = text
+            .chars()
+            .map(|ch| {
+                let (code, shift) = crate::keys::typing_key(&layouts[0].map, ch).unwrap();
+                assert!(!shift);
+                code
+            })
+            .collect();
+        // Keep the entire phrase in one burst, with no STATUS wait at spaces.
+        self.tap(&keys);
+    }
+
+    fn check_suffix_and_undo(&mut self, original: &str, corrected: &str) {
+        let replacement =
+            |from: &str, to: &str| [Backspace(from.chars().count() as u32), Text(to.into())];
+        assert_eq!(
+            self.edits(),
+            replacement(original, corrected),
+            "{original:?}"
+        );
+        assert_eq!(self.desktop.current().unwrap(), LayoutId(1));
+        self.tap(&[0x3c, 0x3c]); // Double right Shift
+        assert_eq!(self.edits(), replacement(corrected, original));
+        assert_eq!(self.desktop.current().unwrap(), LayoutId(0));
+        assert_eq!(self.command("UNDO"), "OK nothing to undo");
+    }
+
     fn select(&mut self, text: Option<&'static str>) {
         self.desktop.foreground.lock().unwrap().selection = text;
         if let Some(text) = text {
@@ -332,6 +425,23 @@ impl Session {
 
     fn shortcuts(&self) -> Shortcuts {
         load_shortcuts(&self.desktop.shortcut)
+    }
+
+    // Keep the same editor and token even across a fast round trip. The
+    // service cannot sample focus until all queued transitions have fired.
+    fn session_edges(&self, restricted: &[bool]) -> String {
+        let (tx, rx) = mpsc::channel();
+        {
+            let mut foreground = self.desktop.foreground.lock().unwrap();
+            foreground.observed = Some(tx);
+            for &blocked in restricted {
+                self.desktop.restricted.store(blocked, SeqCst);
+                foreground.session.as_ref().expect("session listener")();
+            }
+        }
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("session change not observed");
+        self.command("STATUS")
     }
 
     fn activate(&self, app: Option<&str>, mode: &str) -> String {
@@ -519,6 +629,51 @@ impl Session {
 }
 
 #[test]
+fn language_keeps_the_quartz_word_shortcut_keyboard_and_undo() {
+    // Language changes affect all threads. Give this session its own process.
+    const CHILD: &str = "KBD53_TEST_QUARTZ_LANGUAGE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scenario::language_keeps_the_quartz_word_shortcut_keyboard_and_undo",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        return;
+    }
+    kbd53_i18n::use_system_languages("ru-RU");
+    let mut s = Session::start(vec![abc(), russian(1)], false);
+    s.tap(WORD);
+    let keys = s.shortcuts();
+    assert_eq!(s.command("LANGUAGE de"), "OK language=de");
+    let status = s.command("STATUS");
+    assert!(status.contains("language=de lang=de") && status.contains("system_lang=ru"));
+    assert!(status.contains("can_word=true"));
+    assert_eq!(s.shortcuts(), keys);
+    assert_eq!(s.desktop.current().unwrap(), LayoutId(0));
+    s.tap(&[0x38, 0x38]);
+    assert_eq!(s.edits(), [Backspace(6), Text("привет".into())]);
+    assert_eq!(s.command("LANGUAGE en"), "OK language=en");
+    assert_eq!(s.desktop.current().unwrap(), LayoutId(1));
+    assert!(s.command("STATUS").contains("can_undo=true"));
+    assert_eq!(s.command("UNDO"), "OK undone");
+    assert_eq!(s.edits(), [Backspace(6), Text("ghbdtn".into())]);
+    assert_eq!(s.command("LANGUAGE auto"), "OK language=auto");
+    assert!(s.command("STATUS").contains("language=auto lang=ru"));
+    assert!(!std::fs::read_to_string(s.config_path())
+        .unwrap()
+        .contains("language"));
+    s.stop();
+}
+
+#[test]
 fn control_a_then_delete_may_join_lines_and_must_not_rewrite_a_suffix() {
     let mut s = Session::app_profiles();
     s.activate(Some("com.example.writer"), "global");
@@ -541,15 +696,112 @@ fn command_a_then_delete_allows_the_first_retyped_word_and_its_undo() {
     let mut s = Session::app_profiles();
     s.activate(Some("com.example.writer"), "global");
     s.tap(WORD);
-    let left_command = (1 << 20) | 0x08;
-    s.send(0x37, None, left_command, false);
-    s.send(0x00, Some(EventKind::Press), left_command, false);
-    s.send(0x00, Some(EventKind::Release), left_command, false);
-    s.send(0x37, None, 0, false);
-    s.tap(&[0x33]);
+    s.clear_document();
     assert!(s.edits().is_empty());
     assert_eq!(s.command("UNDO"), "OK nothing to undo");
     s.undo_automatic_word();
+    s.stop();
+}
+
+#[test]
+fn quartz_short_words_require_opt_in_and_undo_the_whole_phrase_once() {
+    let mut s = Session::phrases();
+    assert!(s.command("STATUS").contains("short_words=false"));
+    s.clear_document();
+    s.type_abc("b ghbdtn ");
+    s.check_suffix_and_undo("ghbdtn ", "привет ");
+
+    assert_eq!(s.command("SHORT-WORDS ON"), "OK short_words=true");
+    assert!(s.command("STATUS").contains("short_words=true"));
+    // Keep the Mac shortcut after reloading the saved profile on Linux too.
+    assert_eq!(s.command("HOTKEY DoubleShift"), "OK hotkey=DoubleShift");
+    let mut s = s.restart();
+    assert!(s.command("STATUS").contains("short_words=true"));
+    for (before, after) in [
+        ("b ghbdtn ", "и привет "),
+        ("f rfr ", "а как "),
+        ("b z [jxe ", "и я хочу "),
+        ("ghbdtn b vbh ", "привет и мир "),
+    ] {
+        s.clear_document();
+        s.type_abc(before);
+        s.check_suffix_and_undo(before, after);
+    }
+    s.clear_document();
+    s.type_abc("plan b ghbdtn ");
+    s.check_suffix_and_undo("ghbdtn ", "привет ");
+
+    assert_eq!(s.command("SHORT-WORDS OFF"), "OK short_words=false");
+    assert!(s.command("STATUS").contains("short_words=false"));
+    s.clear_document();
+    s.type_abc("b ghbdtn ");
+    s.check_suffix_and_undo("ghbdtn ", "привет ");
+    s.stop();
+}
+
+#[test]
+fn quartz_isolated_short_word_waits_for_a_manual_request() {
+    let mut s = Session::phrases();
+    assert_eq!(s.command("SHORT-WORDS ON"), "OK short_words=true");
+    s.clear_document();
+    s.type_abc("b ");
+    assert!(s.edits().is_empty());
+    assert_eq!(s.desktop.current().unwrap(), LayoutId(0));
+    s.tap(&[0x38, 0x38]); // Double left Shift
+    s.check_suffix_and_undo("b ", "и ");
+    s.stop();
+}
+
+#[test]
+fn quartz_home_and_end_cannot_turn_a_word_ending_into_a_short_prefix() {
+    let mut s = Session::phrases();
+    let check = |s: &mut Session, start: &str, tail: &str| {
+        s.clear_document();
+        s.type_abc(start);
+        s.tap(&[0x73, 0x77]); // Home, End
+        s.type_abc(tail);
+        // Deleting exactly seven characters leaves "quiz " or "web " intact.
+        s.check_suffix_and_undo("ghbdtn ", "привет ");
+    };
+    check(&mut s, "qui", "z ghbdtn ");
+    assert_eq!(s.command("SHORT-WORDS ON"), "OK short_words=true");
+    check(&mut s, "we", "b ghbdtn ");
+    s.stop();
+}
+
+#[test]
+fn quartz_caret_can_confirm_a_fresh_field_or_veto_an_apparent_start() {
+    let mut s = Session::phrases();
+    assert_eq!(s.command("SHORT-WORDS ON"), "OK short_words=true");
+    s.tap(&[0x73, 0x77]); // Navigation invalidated the start of this field.
+    s.desktop.foreground.lock().unwrap().caret = Some(9);
+    s.type_abc("b ghbdtn ");
+    s.check_suffix_and_undo("b ghbdtn ", "и привет ");
+
+    for offset in [8, 11] {
+        s.clear_document();
+        s.desktop.foreground.lock().unwrap().caret = Some(offset);
+        s.type_abc("b ghbdtn ");
+        s.check_suffix_and_undo("ghbdtn ", "привет ");
+    }
+
+    for offset in [13, 30] {
+        s.clear_document();
+        s.desktop.foreground.lock().unwrap().caret = Some(offset);
+        s.type_abc("ghbdtn b vbh ");
+        s.check_suffix_and_undo("ghbdtn b vbh ", "привет и мир ");
+    }
+
+    // An unsafe AX result, such as a selection or multiple cursors, must
+    // veto even a final-word replacement despite the apparent fresh field.
+    for offset in [-1, 3] {
+        s.clear_document();
+        s.desktop.foreground.lock().unwrap().caret = Some(offset);
+        s.type_abc("b ghbdtn ");
+        assert!(s.edits().is_empty());
+        assert_eq!(s.desktop.current().unwrap(), LayoutId(0));
+        assert_eq!(s.command("UNDO"), "OK nothing to undo");
+    }
     s.stop();
 }
 
@@ -651,6 +903,35 @@ fn focus_cancels_pending_quartz_shortcuts_and_unknown_ids_use_the_strictest_mode
     kbd53_config::set_apps(Some(&path), &manual, &Default::default()).unwrap();
     assert_eq!(s.command("RELOAD"), "OK reloaded");
     assert!(s.activate(None, "global").contains("can_undo=false"));
+    s.stop();
+}
+
+#[test]
+fn session_changes_disarm_shortcuts_and_never_revive_a_word_or_undo() {
+    let mut s = Session::app_profiles();
+    s.activate(Some("com.example.Editor"), "manual");
+    s.tap(WORD);
+    s.tap(&[F12]);
+    assert_eq!(s.edits(), [Backspace(6), Text("привет".into())]);
+    assert!(s.command("STATUS").contains("can_undo=true"));
+
+    let status = s.session_edges(&[true, false]);
+    assert!(status.contains("can_undo=false"), "{status}");
+    assert!(status.contains("can_word=false"), "{status}");
+    s.shifted(&[F12]);
+    assert!(s.edits().is_empty());
+
+    s.tap(WORD);
+    assert!(s.session_edges(&[true]).contains("blocked=true"));
+    assert_eq!(s.shortcuts(), Shortcuts::default());
+    s.tap(WORD);
+    assert!(s.session_edges(&[false]).contains("blocked=false"));
+    assert_eq!(s.shortcuts().word, Some(88));
+    s.tap(&[F12]);
+    assert!(s.edits().is_empty());
+    s.tap(WORD);
+    s.tap(&[F12]);
+    assert_eq!(s.edits(), [Backspace(6), Text("ghbdtn".into())]);
     s.stop();
 }
 
@@ -795,6 +1076,36 @@ fn rapid_quartz_shortcuts_undo_to_the_intermediate_layout() {
         assert_eq!(s.desktop.current().unwrap(), LayoutId(2));
         s.stop();
     }
+}
+
+#[test]
+fn quartz_undo_restores_the_keyboard_once_without_retyping_or_cycling() {
+    let mut s = Session::start(three_layouts(), false);
+    for (settings, target) in [
+        (
+            "[[rules.entries]]\npattern = 'ghbdtn'\ntarget = 'com.apple.keylayout.German'",
+            LayoutId(2),
+        ),
+        ("[detection]\nallow_retype = false", LayoutId(5)),
+    ] {
+        s.reload(settings);
+        assert_eq!(s.command("CYCLE OFF"), "OK cycle_word=false");
+        s.tap(WORD);
+        s.tap(&[0x31]); // Space
+        assert_eq!(s.desktop.current().unwrap(), target);
+        assert!(s.command("STATUS").contains("can_undo=true"));
+        for _ in 0..2 {
+            s.shifted(&[F12]);
+            assert_eq!(s.desktop.current().unwrap(), LayoutId(0));
+            assert!(s.command("STATUS").contains("can_undo=false"));
+            assert!(s.edits().is_empty());
+        }
+    }
+    assert_eq!(
+        *s.desktop.controller.switch_log.lock().unwrap(),
+        [2, 0, 5, 0].map(LayoutId)
+    );
+    s.stop();
 }
 
 #[test]

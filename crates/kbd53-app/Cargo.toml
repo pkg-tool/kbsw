@@ -17,6 +17,7 @@ all = "warn"
 style = "warn"
 
 [dependencies]
+clap = { workspace = true }
 kbd53-i18n.workspace = true
 kbd53-core = { workspace = true }
 kbd53-platform = { workspace = true }

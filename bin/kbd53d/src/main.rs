@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 #[cfg(target_os = "linux")]
 use kbd53_app::{ipc, pipeline::run_daemon, singleton, Dependencies};
-use kbd53_i18n::tr;
+use kbd53_i18n::text;
 #[cfg(target_os = "linux")]
 use kbd53_linux::{layout, EvdevReader, UinputInjector};
 #[cfg(target_os = "linux")]
@@ -15,24 +15,20 @@ use kbd53_platform::PlatformError;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
-#[command(version, about = tr("Исправление слов, набранных в другой раскладке", "Correct words typed in the wrong keyboard layout"))]
+#[command(version, about = text::daemon_about())]
 struct Args {
-    #[arg(long, help = tr("Файл настроек (по умолчанию ~/.config/kbd53/config.toml).", "Configuration file (default ~/.config/kbd53/config.toml)."))]
+    #[arg(long, help = text::daemon_config(), value_name = text::cli_file_arg())]
     config: Option<PathBuf>,
-    #[arg(long, help = tr("При входе в сеанс дождаться готовности рабочего стола.", "Wait for the desktop at login."))]
+    #[arg(long, help = text::daemon_wait())]
     autostart: bool,
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    kbd53_i18n::use_system_languages(&kbd53_macos::desktop::preferred_languages());
     kbd53_config::init_language();
-    if let Err(error) = start(Args::parse()) {
-        eprintln!(
-            "kbd53d: {error}\n{}",
-            tr(
-                "Диагностика — kbd53 doctor",
-                "Run kbd53 doctor for diagnostics."
-            )
-        );
+    if let Err(error) = start(kbd53_app::cli::parse()) {
+        eprintln!("kbd53d: {error}\n{}", text::daemon_doctor());
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
@@ -53,10 +49,11 @@ fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .init();
     let desktop = connect_desktop(args.autostart)?;
     tracing::info!(method = desktop.method, "desktop integration");
+    let session = desktop.session;
     let deps = Dependencies {
         dictionary_dirs: kbd53_app::dictionary::default_dirs(),
-        input: Box::new(EvdevReader::open_all()?),
-        injector: Box::new(UinputInjector::open()?),
+        input: Box::new(EvdevReader::open_for_session(session.clone())?),
+        injector: Box::new(UinputInjector::open_for_session(session.clone())?),
         layout: desktop.layout,
         window: desktop.window,
         config_path: args.config,
@@ -64,7 +61,9 @@ fn start(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         version: env!("CARGO_PKG_VERSION"),
         layout_toggle_keys: desktop.toggle_keys,
     };
-    run_daemon(deps, cfg)?;
+    run_daemon(deps, cfg, move |socket| {
+        ipc::local_client_pid(socket).is_some_and(|pid| session.accepts_peer(pid))
+    })?;
     Ok(())
 }
 

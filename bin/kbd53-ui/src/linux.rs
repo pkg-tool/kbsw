@@ -2,7 +2,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use kbd53_i18n::tr;
+use kbd53_i18n::{io_error, text};
 use kbd53_linux::layout::gnome;
 
 use crate::control::State;
@@ -13,7 +13,7 @@ pub struct Service(Option<Child>);
 fn sibling(name: &str) -> Result<PathBuf, String> {
     env::current_exe()
         .map(|p| p.with_file_name(name))
-        .map_err(|e| e.to_string())
+        .map_err(|e| text::program_location(io_error(&e)))
 }
 
 fn program(name: &str, config: Option<&Path>) -> Result<Command, String> {
@@ -36,12 +36,12 @@ impl Service {
         _: kbd53_config::Config,
     ) -> Result<(), String> {
         if self.running() {
-            return Err(tr("Служба уже запущена", "Service is already running").into());
+            return Err(text::service_already_running().into());
         }
         self.0 = Some(
             program("kbd53d", config.as_deref())?
                 .spawn()
-                .map_err(|e| e.to_string())?,
+                .map_err(|e| text::program_start(io_error(&e), "kbd53d"))?,
         );
         Ok(())
     }
@@ -60,7 +60,7 @@ impl Service {
             }
             Err(error) => {
                 self.0 = None;
-                Some(Err(error.to_string()))
+                Some(Err(io_error(&error)))
             }
         }
     }
@@ -70,7 +70,7 @@ pub fn command(args: &[&str], config: Option<&Path>) -> Result<String, String> {
     let output = program("kbd53", config)?
         .args(args)
         .output()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| text::program_start(io_error(&e), "kbd53"))?;
     let text = [output.stdout, output.stderr].concat();
     let message = String::from_utf8_lossy(&text).trim().to_owned();
     if output.status.success() {
@@ -84,31 +84,42 @@ pub fn doctor(config: Option<&Path>) -> Result<String, String> {
     command(&["doctor"], config)
 }
 
-pub fn configure() -> Result<(), String> {
-    let path = sibling("kbd53")?;
+fn configure_command(
+    terminal: &str,
+    option: &str,
+    config: Option<&Path>,
+) -> Result<Command, String> {
+    // A terminal can open in a different working directory. Keep the profile
+    // as one OS argument, including spaces and non-UTF-8 path components.
+    let path = config
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(|e| io_error(&e))?;
+    let cli = program("kbd53", path.as_deref())?;
+    let mut command = Command::new(terminal);
+    command
+        .arg(option)
+        .arg(cli.get_program())
+        .args(cli.get_args())
+        .args(["configure", "--wait"]);
+    Ok(command)
+}
+
+pub fn configure(config: Option<&Path>) -> Result<(), String> {
     for (terminal, option) in [
         ("x-terminal-emulator", "-e"),
         ("gnome-terminal", "--"),
         ("konsole", "-e"),
         ("xterm", "-e"),
     ] {
-        if let Ok(mut child) = Command::new(terminal)
-            .arg(option)
-            .arg(&path)
-            .args(["configure", "--wait"])
-            .spawn()
-        {
+        if let Ok(mut child) = configure_command(terminal, option, config)?.spawn() {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
             return Ok(());
         }
     }
-    Err(tr(
-        "Откройте терминал и выполните kbd53 configure",
-        "Open a terminal and run kbd53 configure",
-    )
-    .into())
+    Err(text::setup_terminal().into())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,28 +139,16 @@ impl ExtensionReason {
 
     pub fn message(self) -> &'static str {
         match self {
-            Self::CheckLayout => tr(
-                "В этой версии GNOME для проверки текущей раскладки нужно расширение.",
-                "This version of GNOME needs the extension to check the active layout.",
-            ),
-            Self::MultipleSources => tr(
-                "Если в системе три источника ввода или больше, нужно расширение GNOME.",
-                "The GNOME extension is required when three or more input sources are configured.",
-            ),
+            Self::CheckLayout => text::extension_required_version(),
+            Self::MultipleSources => text::extension_required_count(),
         }
     }
 
     pub fn instructions(self, running: bool) -> String {
         let next = if running {
-            tr(
-                "Включите его перед перезапуском службы.",
-                "Enable it before restarting the service.",
-            )
+            text::extension_before_restart()
         } else {
-            tr(
-                "Включите его перед запуском службы.",
-                "Enable it before starting the service.",
-            )
+            text::extension_before_start()
         };
         format!("{} {next}", self.message())
     }
@@ -190,34 +189,21 @@ impl Desktop {
 
     pub fn warning(&self, state: &State) -> Option<&'static str> {
         if self.missing_layouts {
-            Some(tr(
-                "Добавьте две раскладки XKB в «Параметрах» GNOME → «Клавиатура». Затем вернитесь сюда.",
-                "Add at least two XKB layouts in GNOME Settings → Keyboard, then return here.",
-            ))
+            Some(text::extension_add_layouts())
         } else if let Some(reason) = self.extension_reason {
             Some(reason.message())
         } else if self.x11 {
-            Some(tr(
-                "В X11 тип поля неизвестен. Перед вводом пароля включите паузу.",
-                "On X11, the field type is unknown. Pause before entering passwords.",
-            ))
+            Some(text::password_x11())
         } else if self.gnome && self.extension {
-            state.status.as_ref().filter(|s| !s.panel).map(|_| {
-                tr(
-                    "Перезапустите службу для подключения GNOME. Перед вводом пароля включите паузу.",
-                    "Restart the service to connect GNOME. Pause before entering passwords.",
-                )
-            })
+            state
+                .status
+                .as_ref()
+                .filter(|s| !s.panel)
+                .map(|_| text::password_restart())
         } else if self.gnome {
-            Some(tr(
-                "Без расширения GNOME смена окна может остаться незамеченной. Перед вводом пароля включите паузу.",
-                "Without the GNOME extension, window switches may be missed. Pause before entering passwords.",
-            ))
+            Some(text::password_no_extension())
         } else {
-            Some(tr(
-                "Тип поля неизвестен. Перед вводом пароля или PIN-кода включите паузу.",
-                "Field type is unknown. Pause before entering passwords or PIN codes.",
-            ))
+            Some(text::password_unknown())
         }
     }
 }
@@ -247,7 +233,75 @@ pub fn register() -> Result<Option<Connection>, dbus::Error> {
     Ok(None)
 }
 
+// Wayland can expose a desktop preference to the title bar without passing
+// it to winit. Use the existing session thread. A missing portal is harmless.
+fn watch_appearance(bus: &Connection, ctx: egui::Context) {
+    use dbus::arg::{prop_cast, PropMap, Variant};
+    use std::collections::HashMap;
+    const PORTAL: &str = "org.freedesktop.portal.Desktop";
+    const PATH: &str = "/org/freedesktop/portal/desktop";
+    const SETTINGS: &str = "org.freedesktop.portal.Settings";
+    const APPEARANCE: &str = "org.freedesktop.appearance";
+    const SCHEME: &str = "color-scheme";
+
+    let rule = MatchRule::new_signal(SETTINGS, "SettingChanged")
+        .with_path(PATH)
+        .with_sender(PORTAL);
+    let listener = ctx.clone();
+    let _ = bus.add_match(
+        rule,
+        move |(namespace, name, value): (String, String, Variant<u32>), _, _| {
+            if namespace == APPEARANCE && name == SCHEME {
+                update_theme(&listener, value.0);
+            }
+            true
+        },
+    );
+    let portal = bus.with_proxy(PORTAL, PATH, Duration::from_millis(300));
+    // ReadAll works with both versions of the Settings portal.
+    if let Ok((settings,)) = portal.method_call::<(HashMap<String, PropMap>,), _, _, _>(
+        SETTINGS,
+        "ReadAll",
+        (vec![APPEARANCE],),
+    ) {
+        if let Some(value) = settings
+            .get(APPEARANCE)
+            .and_then(|p| prop_cast::<u32>(p, SCHEME))
+        {
+            update_theme(&ctx, *value);
+        }
+    }
+}
+
+fn update_theme(ctx: &egui::Context, scheme: u32) {
+    ctx.set_theme(match scheme {
+        1 => egui::ThemePreference::Dark,
+        2 => egui::ThemePreference::Light,
+        _ => egui::ThemePreference::System,
+    });
+    ctx.request_repaint();
+}
+
+pub fn match_title_bar(ctx: &egui::Context) {
+    let theme = ctx.theme();
+    let key = egui::Id::new("title-bar-theme");
+    let changed = ctx.data_mut(|d| {
+        if d.get_temp(key) == Some(theme) {
+            return false;
+        }
+        d.insert_temp(key, theme);
+        true
+    });
+    if changed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(match theme {
+            egui::Theme::Light => egui::SystemTheme::Light,
+            egui::Theme::Dark => egui::SystemTheme::Dark,
+        }));
+    }
+}
+
 pub fn listen(bus: Connection, ctx: egui::Context) -> std::io::Result<()> {
+    let appearance = ctx.clone();
     let rule = MatchRule::new_method_call()
         .with_path(APP_PATH)
         .with_interface(APP_ID)
@@ -264,10 +318,40 @@ pub fn listen(bus: Connection, ctx: egui::Context) -> std::io::Result<()> {
     );
     std::thread::Builder::new()
         .name("kbd53-present".into())
-        .spawn(
-            move || {
-                while bus.process(Duration::from_secs(3600)).is_ok() {}
-            },
-        )?;
+        .spawn(move || {
+            watch_appearance(&bus, appearance);
+            while bus.process(Duration::from_secs(3600)).is_ok() {}
+        })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn terminal_keeps_the_selected_config_in_one_argument() {
+        let profile = Path::new(OsStr::from_bytes(b"test profiles/a b \xff.toml"));
+        let path = std::env::current_dir().unwrap().join(profile);
+        let cli = sibling("kbd53").unwrap();
+        let command = configure_command("gnome-terminal", "--", Some(profile)).unwrap();
+        assert_eq!(command.get_program(), "gnome-terminal");
+        assert!(command.get_args().eq([
+            OsStr::new("--"),
+            cli.as_os_str(),
+            OsStr::new("--config"),
+            path.as_os_str(),
+            OsStr::new("configure"),
+            OsStr::new("--wait"),
+        ]));
+        let default = configure_command("xterm", "-e", None).unwrap();
+        assert!(default.get_args().eq([
+            OsStr::new("-e"),
+            cli.as_os_str(),
+            OsStr::new("configure"),
+            OsStr::new("--wait"),
+        ]));
+    }
 }

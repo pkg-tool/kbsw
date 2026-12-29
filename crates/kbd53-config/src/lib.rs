@@ -18,12 +18,13 @@ use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use kbd53_i18n::{io_error, text};
 use thiserror::Error;
 use tracing::{debug, info};
 
 pub use save::{
     set_apps, set_auto, set_case_hotkey, set_cycle_word, set_hotkey, set_language, set_layouts,
-    set_rules,
+    set_rules, set_short_words,
 };
 pub use schema::{
     AppMode, AppsConfig, Config, DetectionConfig, GeneralConfig, Hotkey, IpcConfig, LayoutsConfig,
@@ -32,7 +33,7 @@ pub use schema::{
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
-    #[error("failed to read config at {path}: {source}")]
+    #[error("{}", text::config_read(read_error(.source), .path.display()))]
     Io {
         path: PathBuf,
         #[source]
@@ -41,11 +42,18 @@ pub enum ConfigError {
 
     // Both TOML parsers keep the input in their error, including private
     // patterns. Retain only the location, even in Debug and Error::source.
-    #[error("failed to parse config at {path}{location}")]
+    #[error("{}", text::config_parse(.location, .path.display()))]
     Parse { path: PathBuf, location: String },
 
-    #[error("config validation failed: {0}")]
+    #[error("{}", text::config_validation(.0))]
     Validation(String),
+}
+
+fn read_error(error: &std::io::Error) -> String {
+    if error.kind() == ErrorKind::InvalidData {
+        return text::config_encoding().into();
+    }
+    io_error(error)
 }
 
 /// Default location of the config file.
@@ -79,10 +87,23 @@ fn command_path(args: impl IntoIterator<Item = OsString>) -> Option<PathBuf> {
 /// Pick a language for help and the initial frame. Don't open special
 /// files or block recovery commands on an invalid profile.
 pub fn init_language() {
+    // Keep diagnostics readable in the user's language even if an unrelated
+    // field (e.g. a shortcut conflict) will fail validation in load().
+    #[derive(serde::Deserialize)]
+    struct Profile {
+        general: Preferences,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Preferences {
+        language: kbd53_i18n::Language,
+    }
+
     command_path(std::env::args_os().skip(1))
         .or_else(default_path)
         .filter(|path| path.is_file())
-        .and_then(|path| load(Some(&path)).ok())
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|data| toml::from_str::<Profile>(&data).ok())
         .map(|config| config.general.language)
         .unwrap_or_default()
         .apply();
@@ -127,49 +148,54 @@ fn parse(path: &Path, text: &str) -> Result<Config, ConfigError> {
     Ok(cfg)
 }
 
+// Even a key can contain user text. Only names from the serialized schema
+// may appear in diagnostics. Legacy tables accept arbitrary keys.
+const DIAGNOSTIC_FIELDS: &[&str] = &[
+    "allow_retype",
+    "auto",
+    "blocklist",
+    "case_hotkey",
+    "cycle_word",
+    "dictionaries",
+    "enabled",
+    "entries",
+    "hotkey",
+    "idle_reset_ms",
+    "language",
+    "log_level",
+    "manual",
+    "manual_only",
+    "max_word_len",
+    "min_word_len",
+    "pairs",
+    "pattern",
+    "paused",
+    "prefix",
+    "remember_layout",
+    "return_layout_after_retype",
+    "short_words",
+    "socket",
+    "suggest_exceptions",
+    "switch_settle_ms",
+    "target",
+];
+
 fn parse_error(path: &Path, text: &str, span: Option<std::ops::Range<usize>>) -> ConfigError {
     let mut location = String::new();
     if let Some(before) = span.and_then(|s| text.get(..s.start)) {
         let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
         let start = before.rsplit('\n').next().unwrap_or_default();
         let column = start.chars().count() + 1;
-        location = format!(" at line {line}, column {column}");
-        // Even a key may carry user text. Only report known setting names.
+        location = text::config_location(column, line);
         let key = start
             .rsplit_once('=')
             .and_then(|(lhs, _)| lhs.rsplit(['.', '{', ',']).next().map(str::trim));
-        if let Some(field) = key.filter(|k| {
-            matches!(
-                *k,
-                "pattern"
-                    | "target"
-                    | "enabled"
-                    | "prefix"
-                    | "entries"
-                    | "suggest_exceptions"
-                    | "dictionaries"
-                    | "pairs"
-                    | "manual"
-                    | "auto"
-                    | "hotkey"
-                    | "case_hotkey"
-                    | "language"
-                    | "paused"
-                    | "log_level"
-                    | "cycle_word"
-                    | "min_word_len"
-                    | "max_word_len"
-                    | "idle_reset_ms"
-                    | "allow_retype"
-                    | "return_layout_after_retype"
-                    | "switch_settle_ms"
-                    | "blocklist"
-                    | "manual_only"
-                    | "remember_layout"
-                    | "socket"
-            )
-        }) {
+        if let Some(field) = key.filter(|key| DIAGNOSTIC_FIELDS.contains(key)) {
             location.push_str(&format!(" ({field})"));
+            if field == "language" {
+                location.push_str(". ");
+                location.push_str(&text::config_language(kbd53_i18n::CODES.join(", ")));
+            }
         }
     }
     ConfigError::Parse {
@@ -204,6 +230,38 @@ mod tests {
         Config::default()
             .validate()
             .expect("defaults must validate");
+    }
+
+    #[test]
+    fn diagnostic_fields_match_the_serialized_settings_and_rule_keys() {
+        // Populate fields whose defaults are omitted by serde.
+        let mut cfg = Config::default();
+        cfg.general.language = kbd53_i18n::Language::English;
+        cfg.general.short_words = true;
+        cfg.general.case_hotkey = Hotkey::F12;
+        cfg.layouts.pairs.push(["us".into(), "ru".into()]);
+        cfg.layouts.manual = cfg.layouts.pairs[0].to_vec();
+        cfg.rules.entries.push(Rule {
+            pattern: "test".into(),
+            prefix: true,
+            target: Some("us".into()),
+            enabled: false,
+        });
+        cfg.rules.suggest_exceptions = true;
+        cfg.apps.blocklist.push("terminal".into());
+        cfg.apps.manual_only.push("editor".into());
+        cfg.apps.remember_layout = true;
+        cfg.validate().unwrap();
+
+        let profile = toml::Value::try_from(cfg).unwrap();
+        let sections = profile.as_table().unwrap().values();
+        let entries = profile["rules"]["entries"].as_array().unwrap();
+        let mut fields: Vec<_> = sections
+            .chain(entries)
+            .flat_map(|table| table.as_table().unwrap().keys().map(String::as_str))
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(fields, DIAGNOSTIC_FIELDS);
     }
 
     #[test]

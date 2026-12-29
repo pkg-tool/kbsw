@@ -21,6 +21,8 @@ enum Case {
     Silent,
     NewOwner,
     LostFocus,
+    ReselectedDuringTransfer,
+    ReselectedDuringLookup,
     BadTimestamp,
     Truncated,
     Incremental,
@@ -30,6 +32,7 @@ fn serve(socket: UnixStream, case: Case) {
     let mut socket = std::fs::File::from(std::os::fd::OwnedFd::from(socket));
     let (mut owner, mut focus) = (OWNER, EDITOR);
     let (mut requestor, mut target) = (0, 0);
+    let mut timestamps = 0;
     for sequence in 1..=64 {
         let mut header = [0; 4];
         socket.read_exact(&mut header).unwrap();
@@ -123,10 +126,17 @@ fn serve(socket: UnixStream, case: Case) {
                 let (kind, format, value) = if target == STAMP {
                     assert_eq!((word(2), word(4)), (AtomEnum::INTEGER.into(), 1));
                     let format = if case == Case::BadTimestamp { 8 } else { 32 };
+                    timestamps += 1;
+                    let stamp = match (case, timestamps) {
+                        (Case::ReselectedDuringTransfer, 2) | (Case::ReselectedDuringLookup, 3) => {
+                            120u32
+                        }
+                        _ => 110,
+                    };
                     (
                         AtomEnum::INTEGER.into(),
                         format,
-                        110u32.to_ne_bytes().to_vec(),
+                        stamp.to_ne_bytes().to_vec(),
                     )
                 } else {
                     assert_eq!((word(2), word(4)), (UTF8, MAX_SELECTION_CHARS as u32));
@@ -170,7 +180,7 @@ fn transfer(case: Case) -> Result<Option<String>, PlatformError> {
     let request = Request::new(&conn, ROOT, OWNER, Some(EDITOR)).unwrap();
     let text = request.timestamp().and_then(|stamp| {
         assert_eq!(stamp, Some((110, 123)));
-        request.text()
+        request.verified_text(110, |text| Ok(Some(text)))
     });
     drop(request);
     drop(conn);
@@ -191,6 +201,19 @@ fn primary_timestamp_and_utf8_require_a_complete_reply() {
 fn ownership_or_focus_change_blocks_the_property_read() {
     for case in [Case::NewOwner, Case::LostFocus] {
         assert!(transfer(case).is_err(), "{case:?}");
+    }
+}
+
+#[test]
+fn same_owner_reselection_blocks_the_edit_even_during_accessibility_lookup() {
+    for (case, reason) in [
+        (
+            Case::ReselectedDuringTransfer,
+            text::selection_conversion_changed(),
+        ),
+        (Case::ReselectedDuringLookup, text::selection_gtk_changed()),
+    ] {
+        assert!(transfer(case).unwrap_err().to_string().contains(reason));
     }
 }
 

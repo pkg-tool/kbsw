@@ -22,6 +22,7 @@ fn uncommented_examples_use_matching_pairs_and_rule_targets() {
         let cfg = load(Some(file.path())).unwrap();
         assert_eq!(cfg.general.hotkey, Hotkey::DoubleShift);
         assert_eq!(cfg.general.case_hotkey, Hotkey::F12);
+        assert!(cfg.general.short_words);
         assert_eq!(cfg.layouts.manual, [from, to]);
         assert_eq!(cfg.layouts.pairs, [[format!("={from}"), format!("={to}")]]);
         assert!(cfg.rules.suggest_exceptions);

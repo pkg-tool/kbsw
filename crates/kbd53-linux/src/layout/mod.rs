@@ -3,9 +3,10 @@
 mod atspi;
 pub mod gnome;
 pub(super) mod primary;
-mod watch;
+pub(crate) mod watch;
 mod x11;
 
+use kbd53_i18n::text;
 use kbd53_platform::{ActiveAppObserver, LayoutController, PlatformError};
 
 // On X11 and on older GNOME Wayland sessions an IBus commit can
@@ -13,6 +14,7 @@ use kbd53_platform::{ActiveAppObserver, LayoutController, PlatformError};
 const COMMIT_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub struct Desktop {
+    pub session: crate::SessionAccess,
     pub layout: Box<dyn LayoutController>,
     pub window: Box<dyn ActiveAppObserver>,
     pub toggle_keys: Vec<u32>,
@@ -38,8 +40,8 @@ pub fn create() -> Result<Desktop, PlatformError> {
     if gnome {
         return gnome::connect();
     }
-    Err(PlatformError::Unsupported(format!(
-        "no keyboard layout backend for desktop {name:?}; use GNOME on Wayland or an X11 session"
+    Err(PlatformError::Unsupported(text::platform_desktop(
+        format_args!("{name:?}"),
     )))
 }
 

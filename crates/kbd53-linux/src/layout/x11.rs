@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kbd53_core::{Layout, LayoutId};
+use kbd53_i18n::text;
 use kbd53_platform::window::{Focus, Selection, SelectionGesture, Shortcuts};
 use kbd53_platform::{ActiveAppObserver, AppId, InputInjector, LayoutController, PlatformError};
 use x11rb::connection::Connection as _;
@@ -92,7 +93,7 @@ pub(super) fn local_display() -> Result<String, PlatformError> {
     if !display.starts_with(':') && !display.starts_with("unix:") && !display.starts_with("unix/:")
     {
         return Err(PlatformError::Unsupported(
-            "a local X11 display is required".into(),
+            text::platform_x11_local().into(),
         ));
     }
     Ok(display)
@@ -101,13 +102,15 @@ pub(super) fn local_display() -> Result<String, PlatformError> {
 pub(super) fn local_connection(display: &str) -> Result<(RustConnection, Window), PlatformError> {
     let (conn, screen) = RustConnection::connect(Some(display)).map_err(unavailable)?;
     if !reply(conn.xkb_use_extension(1, 0))?.supported {
-        return Err(PlatformError::Unsupported("XKB 1.0 is required".into()));
+        return Err(PlatformError::Unsupported(
+            text::platform_x11_version().into(),
+        ));
     }
     let root = conn
         .setup()
         .roots
         .get(screen)
-        .ok_or_else(|| unavailable("unknown screen"))?
+        .ok_or_else(|| unavailable(text::platform_x11_screen()))?
         .root;
     Ok((conn, root))
 }
@@ -134,13 +137,11 @@ pub(super) fn focused_selection(
 pub(super) fn connect() -> Result<Desktop, PlatformError> {
     let (conn, root) = local_connection(&local_display()?)?;
     if reply(conn.query_extension(b"XWAYLAND"))?.present {
-        return Err(PlatformError::Unsupported(
-            "Xwayland cannot switch native input sources".into(),
-        ));
+        return Err(PlatformError::Unsupported(text::platform_xwayland().into()));
     }
     let rules_atom = reply(conn.intern_atom(true, b"_XKB_RULES_NAMES"))?.atom;
     if rules_atom == x11rb::NONE {
-        return Err(unavailable("the server does not publish _XKB_RULES_NAMES"));
+        return Err(unavailable(text::platform_x11_rules()));
     }
     let display = Arc::new(Display {
         conn,
@@ -152,13 +153,11 @@ pub(super) fn connect() -> Result<Desktop, PlatformError> {
     let (layouts, toggle_keys) = parse_rules(&rules)?;
     let controls = reply(display.conn.xkb_get_controls(ID::USE_CORE_KBD.into()))?;
     if layouts.len() < 2 || layouts.len() != usize::from(controls.num_groups) {
-        return Err(unavailable(
-            "configure two to four XKB groups matching _XKB_RULES_NAMES",
-        ));
+        return Err(unavailable(text::platform_x11_groups()));
     }
-    let session = Session::open()
-        .ok_or_else(|| unavailable("cannot verify the active session with logind"))?;
+    let session = Session::open()?.ok_or_else(|| unavailable(text::platform_x11_logind()))?;
     Ok(Desktop {
+        session: session.access(),
         layout: Box::new(Controller {
             display: Arc::clone(&display),
             rules,
@@ -251,14 +250,14 @@ impl Display {
         }
         if value.format != 8 || value.bytes_after != 0 || value.type_ != u32::from(AtomEnum::STRING)
         {
-            return Err(unavailable("malformed or truncated X11 property"));
+            return Err(unavailable(text::platform_x11_property()));
         }
         Ok(Some(value.value))
     }
 
     fn rules(&self) -> Result<Vec<u8>, PlatformError> {
         self.string_property(self.root, self.rules_atom)?
-            .ok_or_else(|| unavailable("missing _XKB_RULES_NAMES"))
+            .ok_or_else(|| unavailable(text::platform_x11_rules_missing()))
     }
 
     fn focused_window(&self) -> Result<Option<Window>, PlatformError> {
@@ -301,6 +300,10 @@ impl ActiveAppObserver for Observer {
         self.focus_watch.is_some()
     }
 
+    fn watch_session(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
+        self.session.watch(notify)
+    }
+
     fn selection(
         &mut self,
         focus: &Focus,
@@ -310,7 +313,7 @@ impl ActiveAppObserver for Observer {
             return Ok(None);
         }
         if self.focus()? != *focus {
-            return Err(unavailable("keyboard focus changed"));
+            return Err(unavailable(text::input_focus_changed()));
         }
         let selected = selection::primary(
             &self.display.conn,
@@ -319,7 +322,7 @@ impl ActiveAppObserver for Observer {
             gesture,
         )?;
         if self.focus()? != *focus {
-            return Err(unavailable("keyboard focus changed"));
+            return Err(unavailable(text::input_focus_changed()));
         }
         Ok(selected)
     }
@@ -381,7 +384,7 @@ impl LayoutController for Controller {
         // never authorize a replacement with an unrelated keyboard map.
         if self.display.rules()? != self.rules {
             return Err(PlatformError::LayoutsChanged(
-                "keyboard configuration changed, restart kbd53d".into(),
+                text::platform_x11_changed().into(),
             ));
         }
         Ok(())
@@ -393,7 +396,7 @@ impl LayoutController for Controller {
         self.layouts
             .get(usize::from(u8::from(state.group)))
             .map(|layout| layout.id)
-            .ok_or_else(|| unavailable("unknown active XKB group"))
+            .ok_or_else(|| unavailable(text::platform_x11_active_group()))
     }
 
     fn switch_to(
@@ -403,10 +406,7 @@ impl LayoutController for Controller {
         _keyboard: &mut dyn InputInjector,
     ) -> Result<(), PlatformError> {
         if id.0 as usize >= self.layouts.len() {
-            return Err(PlatformError::Malformed(format!(
-                "unknown XKB group {}",
-                id.0
-            )));
+            return Err(PlatformError::Malformed(text::input_xkb_group(id.0)));
         }
         let current = self.current()?;
         if self
@@ -415,7 +415,7 @@ impl LayoutController for Controller {
             .map(|id| self.display.focus_token(id))
             != Some(window)
         {
-            return Err(unavailable("keyboard focus changed"));
+            return Err(unavailable(text::input_focus_changed()));
         }
         if current == id {
             return Ok(());
@@ -449,7 +449,7 @@ fn wm_class(raw: &[u8]) -> Option<AppId> {
 /// RMLVO is five NUL-separated strings. Empty variants are significant:
 /// the second field of ",mac" modifies the second layout.
 fn parse_rules(raw: &[u8]) -> Result<(Vec<Layout>, Vec<u32>), PlatformError> {
-    let malformed = || PlatformError::Malformed("invalid _XKB_RULES_NAMES".into());
+    let malformed = || PlatformError::Malformed(text::platform_x11_rules_invalid().into());
     let raw = std::str::from_utf8(raw).map_err(|_| malformed())?;
     let mut fields = raw.split('\0');
     let rules = fields.next().ok_or_else(malformed)?;

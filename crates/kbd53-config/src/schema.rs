@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 
-use kbd53_i18n::Language;
+use kbd53_i18n::{text, Language};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -27,22 +27,22 @@ impl Config {
     /// Semantic validation. Syntax is checked by serde.
     pub fn validate(&self) -> Result<(), String> {
         if self.detection.min_word_len == 0 || self.detection.max_word_len > 256 {
-            return Err("word lengths must be within 1..=256".into());
+            return Err(text::config_word_length().into());
         }
         if self.detection.switch_settle_ms > 2000 {
-            return Err("detection.switch_settle_ms must be <= 2000".into());
+            return Err(text::config_switch_settle().into());
         }
         if self.detection.min_word_len > self.detection.max_word_len {
-            return Err("detection.min_word_len must not exceed detection.max_word_len".into());
+            return Err(text::config_word_order().into());
         }
         if self.detection.idle_reset_ms == 0 {
-            return Err("detection.idle_reset_ms must be > 0".into());
+            return Err(text::config_idle_reset().into());
         }
         if !matches!(
             self.general.log_level.as_str(),
             "trace" | "debug" | "info" | "warn" | "error"
         ) {
-            return Err("general.log_level must be one of trace|debug|info|warn|error".into());
+            return Err(text::config_log_level().into());
         }
         self.general.validate_keys()?;
         self.layouts.validate()?;
@@ -101,6 +101,9 @@ pub struct GeneralConfig {
     pub log_level: String,
     pub paused: bool,
     pub auto: bool,
+    /// Include Russian conjunctions and prepositions with a confirmed EN → RU word.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub short_words: bool,
     pub hotkey: Hotkey,
     /// An independent selection-only command.
     #[serde(skip_serializing_if = "Hotkey::is_off")]
@@ -112,18 +115,16 @@ pub struct GeneralConfig {
 impl GeneralConfig {
     pub fn validate_keys(&self) -> Result<(), String> {
         if self.hotkey == Hotkey::DoubleRightOption {
-            return Err(
-                "DoubleRightOption is available only for general.case_hotkey on Mac".into(),
-            );
+            return Err(text::config_case_only().into());
         }
         if self.case_hotkey == Hotkey::DoubleShift {
-            return Err("DoubleShift is reserved for general.hotkey".into());
+            return Err(text::config_word_only().into());
         }
         if !cfg!(target_os = "macos") && self.case_hotkey == Hotkey::DoubleRightOption {
-            return Err("DoubleRightOption requires macOS".into());
+            return Err(text::config_mac_only().into());
         }
         if self.case_hotkey != Hotkey::Off && self.hotkey == self.case_hotkey {
-            return Err("general.hotkey and general.case_hotkey must use different keys".into());
+            return Err(text::config_hotkey_conflict().into());
         }
         Ok(())
     }
@@ -136,6 +137,7 @@ impl Default for GeneralConfig {
             log_level: "info".into(),
             paused: false,
             auto: true,
+            short_words: false,
             hotkey: if cfg!(target_os = "macos") {
                 Hotkey::DoubleShift
             } else {
@@ -211,19 +213,17 @@ impl LayoutsConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         if self.manual.len() == 1 {
-            return Err("layouts.manual must be empty or contain at least two layouts".into());
+            return Err(text::config_manual_count().into());
         }
         for selector in self.pairs.iter().flatten() {
             if !valid_id(selector.strip_prefix('=').unwrap_or(selector)) {
-                return Err(
-                    "layouts.pairs requires a layout code or an exact ID prefixed by '='".into(),
-                );
+                return Err(text::config_pair().into());
             }
         }
         let mut seen = HashSet::new();
         for id in &self.manual {
             if !valid_id(id) || !seen.insert(id) {
-                return Err("layouts.manual requires distinct full layout IDs".into());
+                return Err(text::config_manual_ids().into());
             }
         }
         Ok(())
@@ -315,19 +315,13 @@ impl RulesConfig {
                     .chars()
                     .any(|c| c.is_whitespace() || c.is_control())
             {
-                return Err(format!(
-                    "rules.entries[{index}].pattern requires {min}..=256 characters without whitespace or controls"
-                ));
+                return Err(text::config_rule_pattern(index, min));
             }
             if !seen.insert(rule.key()) {
-                return Err(format!(
-                    "rules.entries[{index}].pattern duplicates another rule"
-                ));
+                return Err(text::config_rule_duplicate(index));
             }
             if rule.target.as_deref().is_some_and(|id| !valid_id(id)) {
-                return Err(format!(
-                    "rules.entries[{index}].target requires a full layout ID"
-                ));
+                return Err(text::config_rule_target(index));
             }
         }
         Ok(())
@@ -388,7 +382,7 @@ impl AppsConfig {
         // Old blocklists were unrestricted. Keep them intact, even if they
         // contain duplicates or overlap a new manual-only entry.
         if self.manual_only.iter().any(|id| !Self::usable_id(id)) {
-            return Err("apps.manual_only requires valid application IDs".into());
+            return Err(text::config_app_ids().into());
         }
         Ok(())
     }

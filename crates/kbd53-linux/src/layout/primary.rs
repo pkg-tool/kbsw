@@ -4,7 +4,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use kbd53_platform::window::{SelectionGesture, MAX_SELECTION_CHARS};
+use kbd53_i18n::text;
+use kbd53_platform::window::{Selection, SelectionGesture, MAX_SELECTION_CHARS};
 use kbd53_platform::PlatformError;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
@@ -39,20 +40,21 @@ fn from_gesture(acquired: u32, server_now: u32, start_age: Duration, end_age: Du
 }
 
 fn decode(bytes: Vec<u8>) -> Result<String, PlatformError> {
-    let text = String::from_utf8(bytes).map_err(|_| unavailable("invalid selection encoding"))?;
+    let text = String::from_utf8(bytes).map_err(|_| unavailable(text::selection_encoding()))?;
     // A successful empty reply is distinct from a refused or invalid
     // transfer. Some GTK 4 versions send one for a backwards selection.
     if !text.is_empty() && !valid_text(&text) {
-        return Err(unavailable("invalid or oversized selection"));
+        return Err(unavailable(text::selection_oversized()));
     }
     Ok(text)
 }
 
 pub(super) fn valid_text(text: &str) -> bool {
-    text.chars().count() <= MAX_SELECTION_CHARS
-        && !text.chars().any(char::is_control)
-        // A hidden GTK entry can offer a string of masking glyphs.
-        && !text.chars().all(|c| matches!(c, '•' | '●' | '◦' | '·' | '*'))
+    // A hidden GTK entry can offer a string of masking glyphs.
+    Selection::valid_text(text)
+        && !text
+            .chars()
+            .all(|c| matches!(c, '•' | '●' | '◦' | '·' | '*'))
 }
 
 /// Use a separate connection for other event subscriptions. This drains
@@ -110,14 +112,14 @@ impl<'a> Request<'a> {
         })
     }
 
-    pub(super) fn check(&self) -> Result<(), PlatformError> {
+    fn check(&self) -> Result<(), PlatformError> {
         if let Some(window) = self.focus {
             if reply(self.conn.get_input_focus())?.focus != window {
-                return Err(unavailable("keyboard focus changed"));
+                return Err(unavailable(text::input_focus_changed()));
             }
         }
         if reply(self.conn.get_selection_owner(PRIMARY.into()))?.owner != self.owner {
-            return Err(unavailable("selection owner changed"));
+            return Err(unavailable(text::selection_owner_changed()));
         }
         Ok(())
     }
@@ -134,11 +136,34 @@ impl<'a> Request<'a> {
         let acquired = property
             .value32()
             .and_then(|mut values| values.next())
-            .ok_or_else(|| unavailable("invalid selection timestamp"))?;
+            .ok_or_else(|| unavailable(text::selection_time()))?;
         Ok(Some((acquired, now)))
     }
 
-    pub(super) fn text(&self) -> Result<Option<String>, PlatformError> {
+    /// X11 clients can replace PRIMARY while keeping the same owner and
+    /// focus. Check the original acquisition time on both sides of AT-SPI
+    /// without extending this request's transfer deadline.
+    pub(super) fn verified_text<T>(
+        &self,
+        acquired: u32,
+        verify: impl FnOnce(String) -> Result<Option<T>, PlatformError>,
+    ) -> Result<Option<T>, PlatformError> {
+        let Some(text) = self.text()?.filter(|text| !text.is_empty()) else {
+            return Ok(None);
+        };
+        let check = |reason| {
+            if self.timestamp()?.map(|(stamp, _)| stamp) != Some(acquired) {
+                return Err(unavailable(reason));
+            }
+            Ok(())
+        };
+        check(text::selection_conversion_changed())?;
+        let selection = verify(text)?;
+        check(text::selection_gtk_changed())?;
+        Ok(selection)
+    }
+
+    fn text(&self) -> Result<Option<String>, PlatformError> {
         let utf8 = reply(self.conn.intern_atom(false, b"UTF8_STRING"))?.atom;
         // GetProperty counts four-byte units. Never follow INCR or ask for
         // subsequent chunks. A scalar needs at most four UTF-8 bytes.
@@ -146,7 +171,7 @@ impl<'a> Request<'a> {
             return Ok(None);
         };
         if property.format != 8 {
-            return Err(unavailable("invalid selection format"));
+            return Err(unavailable(text::selection_format()));
         }
         decode(property.value).map(Some)
     }
@@ -199,7 +224,7 @@ impl<'a> Request<'a> {
                     let property =
                         reply(conn.get_property(true, self.requestor, target, kind, 0, limit))?;
                     if property.type_ != kind || property.bytes_after != 0 {
-                        return Err(unavailable("invalid or incomplete selection"));
+                        return Err(unavailable(text::selection_incomplete()));
                     }
                     return Ok(Some((now, property)));
                 }
@@ -207,7 +232,7 @@ impl<'a> Request<'a> {
                 None => std::thread::sleep(Duration::from_millis(1)),
             }
         }
-        Err(unavailable("selection owner did not respond in time"))
+        Err(unavailable(text::selection_timeout()))
     }
 }
 
@@ -275,6 +300,8 @@ mod tests {
         assert!(decode(vec![0xff]).is_err());
         assert!(decode(b"first\nsecond".to_vec()).is_err());
         assert!(decode("●●●●●●".as_bytes().to_vec()).is_err());
+        assert!(!valid_text("•●◦·*"));
+        assert!(valid_text("a*"));
         assert_eq!(decode(vec![]).unwrap(), "");
         assert!(!valid_text(""));
     }

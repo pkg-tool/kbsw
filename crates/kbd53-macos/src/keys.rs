@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use kbd53_core::{EventKind, LayoutMap, ModState, RawKeyEvent};
+use kbd53_platform::input::is_typing_code;
 use kbd53_platform::window::Shortcuts;
 
 // HIToolbox/Events.h kVK_* -> Linux input-event-codes.h KEY_*.
@@ -35,11 +36,6 @@ pub fn physical_code(mac_code: u16) -> Option<u32> {
         .get(usize::from(mac_code))
         .copied()
         .filter(|&k| k != 0)
-}
-
-/// Restrict both layout decoding and injection to the main typing block.
-pub(crate) fn is_typing_code(code: u32) -> bool {
-    matches!(code, 2..=13 | 16..=27 | 30..=41 | 43..=53 | 57 | 86 | 89 | 124)
 }
 
 /// Supply matching physical keys as well as Unicode, for clients that

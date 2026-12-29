@@ -7,9 +7,43 @@ use std::collections::HashMap;
 use kbd53_config::{Config, RulesConfig};
 use kbd53_core::detector::{RuleAction, TargetError, WordRules};
 use kbd53_core::{Layout, LayoutId};
-use kbd53_i18n::{tr, tr_format};
+use kbd53_i18n::text;
 
 use crate::dictionary;
+
+/// Localized keyboard name for Settings. Config and diagnostics use the original ID.
+#[must_use]
+pub fn layout_name(id: &str) -> &str {
+    match id {
+        "us" | "com.apple.keylayout.ABC" | "com.apple.keylayout.US" => text::layout_english(),
+        "gb" => text::layout_english_uk(),
+        "ru" | "com.apple.keylayout.Russian" | "com.apple.keylayout.RussianWin" => {
+            text::layout_russian()
+        }
+        "de" | "com.apple.keylayout.German" => text::layout_german(),
+        "ru+mac" => text::layout_russian_mac(),
+        "" => text::layout_unknown(),
+        other => other.strip_prefix("com.apple.keylayout.").unwrap_or(other),
+    }
+}
+
+/// Disambiguate translated names using the same desktop snapshot as the picker.
+pub fn layout_title<'a>(id: &str, ids: impl Iterator<Item = &'a str>) -> String {
+    let name = layout_name(id);
+    let variant = id.strip_prefix("com.apple.keylayout.").unwrap_or(id);
+    let mut duplicate = false;
+    for other in ids.filter(|&other| other != id && layout_name(other) == name) {
+        if other.strip_prefix("com.apple.keylayout.").unwrap_or(other) == variant {
+            return id.to_owned();
+        }
+        duplicate = true;
+    }
+    if duplicate && variant != name {
+        format!("{name} ({variant})")
+    } else {
+        name.to_owned()
+    }
+}
 
 /// Resolve persistent IDs only against the current desktop snapshot. A
 /// missing or duplicate target vetoes automatic fallback to another layout.
@@ -27,7 +61,11 @@ pub fn word_rules(config: &RulesConfig, layouts: &[Layout]) -> WordRules {
     rules
 }
 
-fn target_layout<'a>(layouts: &'a [Layout], id: &str) -> Result<&'a Layout, TargetError> {
+/// A desktop name identifies a keyboard only if exactly one layout owns it.
+pub(crate) fn target_layout<'a>(
+    layouts: &'a [Layout],
+    id: &str,
+) -> Result<&'a Layout, TargetError> {
     let mut matches = layouts.iter().filter(|layout| layout.display_name == id);
     let first = matches.next().ok_or(TargetError::Missing)?;
     if matches.next().is_some() {
@@ -96,38 +134,18 @@ fn push_unique<'a>(out: &mut Vec<&'a str>, value: &'a str) {
 pub fn summary(sources: &[Source], cfg: &Config) -> String {
     let mut lines = Vec::new();
     if sources.is_empty() {
-        lines.push(
-            tr(
-                "Пригодные раскладки не найдены.",
-                "No usable layouts found.",
-            )
-            .into(),
-        );
+        lines.push(text::report_no_layouts().into());
     } else {
         match sources.iter().find(|s| s.current) {
-            Some(active) => lines.push(tr_format!(
-                "Текущая раскладка: {}.",
-                "Current layout: {}.",
-                active.id
-            )),
-            None => lines.push(
-                tr(
-                    "Текущая раскладка не определена.",
-                    "Current layout unknown.",
-                )
-                .into(),
-            ),
+            Some(active) => lines.push(text::report_active(&active.id)),
+            None => lines.push(text::report_unknown().into()),
         }
         let ordered = sources
             .iter()
             .map(|s| s.id.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        lines.push(tr_format!(
-            "Порядок ({}): {ordered}.",
-            "Layout order ({}): {ordered}.",
-            sources.len()
-        ));
+        lines.push(text::report_order(sources.len(), &ordered));
 
         let without_dict = sources
             .iter()
@@ -135,11 +153,7 @@ pub fn summary(sources: &[Source], cfg: &Config) -> String {
             .map(|s| s.id.as_str())
             .collect::<Vec<_>>();
         if !without_dict.is_empty() {
-            lines.push(tr_format!(
-                "Нет словаря для: {} (проверьте rules.dictionaries).",
-                "Missing dictionaries: {} (check rules.dictionaries).",
-                without_dict.join(", ")
-            ));
+            lines.push(text::report_dictionaries(without_dict.join(", ")));
         }
 
         let mut variant_groups: Vec<(&str, Vec<&str>)> = Vec::new();
@@ -159,22 +173,12 @@ pub fn summary(sources: &[Source], cfg: &Config) -> String {
             .map(|(lang, group)| format!("{lang} ({})", group.join(", ")))
             .collect::<Vec<_>>();
         if !conflicts.is_empty() {
-            lines.push(tr_format!(
-                "Несколько вариантов одного языка: {}. Если буквы или знаки различаются, автоисправление пропускает слово. Укажите точный вариант (=id) в layouts.pairs.",
-                "Layout variants: {}. Auto-correction skips words when letters or punctuation differ. Choose an exact variant (=id) in layouts.pairs.",
-                conflicts.join(", ")
-            ));
+            lines.push(text::report_conflicts(conflicts.join(", ")));
         }
     }
 
     if cfg.layouts.manual.is_empty() {
-        lines.push(
-            tr(
-                "Ручное исправление: все раскладки.",
-                "Manual correction: all layouts.",
-            )
-            .into(),
-        );
+        lines.push(text::report_manual_all().into());
     } else {
         let active_manual = sources
             .iter()
@@ -182,20 +186,14 @@ pub fn summary(sources: &[Source], cfg: &Config) -> String {
             .map(|s| s.id.as_str())
             .collect::<Vec<_>>();
         let shown = if active_manual.is_empty() {
-            tr("нет доступных", "none available").to_owned()
+            text::layouts_none().to_owned()
         } else {
             active_manual.join(", ")
         };
         if active_manual.len() < 2 {
-            lines.push(tr_format!(
-                "Ручное исправление: {shown} (нужно минимум две доступные раскладки).",
-                "Manual correction: {shown} (requires at least two available layouts)."
-            ));
+            lines.push(text::report_manual_few(&shown));
         } else {
-            lines.push(tr_format!(
-                "Ручное исправление: {shown}.",
-                "Manual correction: {shown}."
-            ));
+            lines.push(text::report_manual(&shown));
         }
         let mut missing_manual = Vec::new();
         for id in &cfg.layouts.manual {
@@ -204,16 +202,12 @@ pub fn summary(sources: &[Source], cfg: &Config) -> String {
             }
         }
         if !missing_manual.is_empty() {
-            lines.push(tr_format!(
-                "Отсутствуют в layouts.manual: {}.",
-                "Unavailable layouts in layouts.manual: {}.",
-                missing_manual.join(", ")
-            ));
+            lines.push(text::report_manual_missing(missing_manual.join(", ")));
         }
     }
 
     if cfg.layouts.pairs.is_empty() {
-        lines.push(tr("Автоисправление: все пары.", "Auto-correction: all pairs.").into());
+        lines.push(text::report_auto_all().into());
     } else {
         let mut effective_pairs = Vec::new();
         for (i, from) in sources.iter().enumerate() {
@@ -227,19 +221,9 @@ pub fn summary(sources: &[Source], cfg: &Config) -> String {
             }
         }
         if effective_pairs.is_empty() {
-            lines.push(
-                tr(
-                    "Автоисправление (пары): нет доступных пар.",
-                    "Auto-correction pairs: none available.",
-                )
-                .into(),
-            );
+            lines.push(text::report_auto_none().into());
         } else {
-            lines.push(tr_format!(
-                "Автоисправление (пары): {}.",
-                "Auto-correction pairs: {}.",
-                effective_pairs.join(", ")
-            ));
+            lines.push(text::report_auto_pairs(effective_pairs.join(", ")));
         }
         let mut missing_pairs = Vec::new();
         for [a, b] in &cfg.layouts.pairs {
@@ -252,11 +236,7 @@ pub fn summary(sources: &[Source], cfg: &Config) -> String {
             }
         }
         if !missing_pairs.is_empty() {
-            lines.push(tr_format!(
-                "Отсутствуют в layouts.pairs: {}.",
-                "Unavailable layouts in layouts.pairs: {}.",
-                missing_pairs.join(", ")
-            ));
+            lines.push(text::report_auto_missing(missing_pairs.join(", ")));
         }
     }
 
@@ -280,6 +260,22 @@ mod tests {
     }
 
     #[test]
+    fn picker_titles_keep_variants_and_unknown_ids_distinct() {
+        let ids = [
+            "com.apple.keylayout.ABC",
+            "com.apple.keylayout.US",
+            "uk+custom",
+        ];
+        assert_eq!(layout_title(ids[0], ids.into_iter()), "English (ABC)");
+        assert_eq!(layout_title(ids[1], ids.into_iter()), "English (US)");
+        assert_eq!(layout_title(ids[2], ids.into_iter()), "uk+custom");
+        assert_eq!(layout_title(ids[0], [ids[0]].into_iter()), "English");
+        let ids = ["custom", "com.apple.keylayout.custom"];
+        assert_eq!(layout_title(ids[0], ids.into_iter()), ids[0]);
+        assert_eq!(layout_title(ids[1], ids.into_iter()), ids[1]);
+    }
+
+    #[test]
     fn declared_dictionaries_control_coverage_even_when_both_ship_with_the_app() {
         let layouts = [layout(0, "us", "en", "us"), layout(1, "ru", "ru", "ru+mac")];
         let mut cfg = Config::default();
@@ -296,7 +292,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.layouts.pairs = vec![["ru".into(), "ru".into()]];
         let status = describe_with(&layouts, None, |_| true);
-        assert!(summary(&status, &cfg).ends_with("Автоисправление (пары): ru ↔ ru+mac."));
+        assert!(summary(&status, &cfg).ends_with("Auto-correction pairs: ru ↔ ru+mac."));
     }
 
     #[test]
@@ -360,10 +356,10 @@ mod tests {
         ];
         assert_eq!(
             summary(&sources, &Config::default()),
-            "Текущая раскладка: us.\n\
-             Порядок (2): us, ru.\n\
-             Ручное исправление: все раскладки.\n\
-             Автоисправление: все пары."
+            "Current layout: us.\n\
+             Layout order (2): us, ru.\n\
+             Manual correction: all layouts.\n\
+             Auto-correction: all pairs."
         );
     }
 
@@ -405,13 +401,13 @@ mod tests {
         cfg.rules.entries.push(Rule::keep("supersecretword".into()));
 
         let text = summary(&sources, &cfg);
-        assert!(text.contains("Порядок (4): us, de, ru, ru+mac."));
-        assert!(text.contains("Нет словаря для: de"));
-        assert!(text.contains("Несколько вариантов одного языка: ru (ru, ru+mac)"));
-        assert!(text.contains("Ручное исправление: us, ru+mac."));
-        assert!(text.contains("Отсутствуют в layouts.manual: fr."));
-        assert!(text.contains("Автоисправление (пары): us ↔ ru+mac."));
-        assert!(text.contains("Отсутствуют в layouts.pairs: fr."));
+        assert!(text.contains("Layout order (4): us, de, ru, ru+mac."));
+        assert!(text.contains("Missing dictionaries: de"));
+        assert!(text.contains("Layout variants: ru (ru, ru+mac)"));
+        assert!(text.contains("Manual correction: us, ru+mac."));
+        assert!(text.contains("Unavailable layouts in layouts.manual: fr."));
+        assert!(text.contains("Auto-correction pairs: us ↔ ru+mac."));
+        assert!(text.contains("Unavailable layouts in layouts.pairs: fr."));
         assert!(!text.contains("supersecretword"));
     }
 
@@ -443,15 +439,15 @@ mod tests {
         let mut cfg = Config::default();
         cfg.layouts.pairs = vec![["us".into(), "ru".into()]];
         let expanded = summary(&sources, &cfg);
-        assert!(expanded.contains("Текущая раскладка не определена."));
-        assert!(expanded.contains("Автоисправление (пары): us ↔ ru, us ↔ ru+mac."));
+        assert!(expanded.contains("Current layout unknown."));
+        assert!(expanded.contains("Auto-correction pairs: us ↔ ru, us ↔ ru+mac."));
 
         cfg.layouts.manual = vec!["us".into(), "fr".into()];
         cfg.layouts.pairs = vec![["us".into(), "=de".into()]];
         let broken = summary(&sources, &cfg);
-        assert!(broken.contains("нужно минимум две доступные раскладки"));
-        assert!(broken.contains("Автоисправление (пары): нет доступных пар."));
-        assert!(broken.contains("Отсутствуют в layouts.pairs: =de."));
-        assert!(summary(&[], &cfg).contains("Пригодные раскладки не найдены."));
+        assert!(broken.contains("requires at least two available layouts"));
+        assert!(broken.contains("Auto-correction pairs: none available."));
+        assert!(broken.contains("Unavailable layouts in layouts.pairs: =de."));
+        assert!(summary(&[], &cfg).contains("No usable layouts found."));
     }
 }

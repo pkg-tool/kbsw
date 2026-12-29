@@ -55,6 +55,8 @@ diff -u <(printf '%s\n' udevadm udevadm) requests
 grep -q '^After signing back in, open /kbd53-ui and click Start\.$' out
 LANGUAGE=ru configure >out
 grep -q '^После повторного входа откройте /kbd53-ui и нажмите «Запустить»\.$' out
+LANGUAGE=de_CH.UTF-8 configure >out
+grep -q '^Öffnen Sie nach der erneuten Anmeldung /kbd53-ui und klicken Sie auf „Starten“\.$' out
 echo "PASS pending group change is not requested twice"
 
 : > requests
@@ -73,6 +75,8 @@ if LANGUAGE=ru configure 2>error; then exit 1; fi
 grep -q 'другое правило' error
 if LANGUAGE=en configure 2>error; then exit 1; fi
 grep -q 'A different rule already exists' error
+if LANGUAGE=de configure 2>error; then exit 1; fi
+grep -q 'bereits eine andere Regel' error
 test "$(cat "$rule")" = custom
 test ! -s requests
 echo "PASS configure leaves a different udev rule intact"

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use kbd53_config::Hotkey;
 use kbd53_core::layout::LayoutId;
-use kbd53_i18n::Language;
+use kbd53_i18n::{io_error, text, Language};
 use thiserror::Error;
 
 const MAX_REQUEST: usize = 256;
@@ -23,9 +23,9 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum IpcError {
-    #[error("i/o error: {0}")]
+    #[error("{}", text::ipc_io(io_error(.0)))]
     Io(#[from] io::Error),
-    #[error("malformed IPC message: {0}")]
+    #[error("{}", text::ipc_malformed(.0))]
     Malformed(String),
 }
 
@@ -34,6 +34,7 @@ pub(crate) enum IpcKind {
     Status,
     ActiveApp,
     Editing(bool),
+    SampleEmpty,
     Pause,
     Resume,
     Reload,
@@ -46,7 +47,15 @@ pub(crate) enum IpcKind {
     Case,
     Undo,
     Offer(OfferAction, u64),
+    Set(Setting),
+}
+
+/// Persistent controls share one save-before-apply path. Pause and resume
+/// remain session commands and never change the startup preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Setting {
     Auto(bool),
+    ShortWords(bool),
     Cycle(bool),
     Hotkey(Hotkey),
     CaseKey(Hotkey),
@@ -66,9 +75,19 @@ pub(crate) enum IpcResponse {
     Err(String),
 }
 
+impl From<Result<String, String>> for IpcResponse {
+    fn from(result: Result<String, String>) -> Self {
+        match result {
+            Ok(message) => Self::Ok(message),
+            Err(error) => Self::Err(error),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct IpcRequest {
     pub(crate) kind: IpcKind,
+    pub(crate) received: Instant,
     client: UnixStream,
 }
 
@@ -88,7 +107,7 @@ fn write_reply(mut client: UnixStream, response: IpcResponse) -> io::Result<()> 
         IpcResponse::Err(text) => ("ERR", text),
     };
     if payload.len() > MAX_RESPONSE - status.len() - 1 {
-        return client.write_all(b"ERR reply too large\n");
+        return writeln!(client, "ERR {}", text::ipc_too_large());
     }
     let payload = payload.replace(['\n', '\r'], " ");
     client.write_all(format!("{status} {payload}\n").as_bytes())
@@ -107,6 +126,37 @@ pub fn socket_path(cfg: &kbd53_config::Config) -> PathBuf {
 fn uid() -> u32 {
     // SAFETY: geteuid has no arguments or preconditions.
     unsafe { libc::geteuid() }
+}
+
+/// Return the kernel's identity for a local client. The daemon also checks
+/// the login session because concurrent desktops can share the same UID.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn local_client_pid(socket: &UnixStream) -> Option<u32> {
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: socket owns the fd, peer is writable for exactly len bytes,
+    // and both buffers remain live for the duration of getsockopt.
+    let result = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut peer).cast(),
+            &mut len,
+        )
+    };
+    verified_pid(result, len, peer)
+}
+
+#[cfg(target_os = "linux")]
+fn verified_pid(result: libc::c_int, len: libc::socklen_t, peer: libc::ucred) -> Option<u32> {
+    let expected = size_of::<libc::ucred>() as libc::socklen_t;
+    (result == 0 && len == expected && peer.uid == uid() && peer.pid > 0).then_some(peer.pid as u32)
 }
 
 pub(crate) fn fallback_dir() -> PathBuf {
@@ -139,7 +189,7 @@ pub(crate) fn prepare_directory(path: &Path) -> io::Result<()> {
     if !meta.is_dir() || meta.uid() != uid() || meta.mode() & 0o077 != 0 {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
-            "unsafe IPC runtime directory",
+            text::ipc_runtime(),
         ));
     }
     Ok(())
@@ -154,7 +204,7 @@ impl SocketId {
         if !meta.file_type().is_socket() || meta.uid() != uid() {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
-                "expected a Unix socket owned by this user",
+                text::ipc_owner(),
             ));
         }
         Ok(Self(meta.dev(), meta.ino()))
@@ -162,7 +212,7 @@ impl SocketId {
 
     fn remove(&self, path: &Path) -> io::Result<()> {
         if Self::at(path)? != *self {
-            return Err(io::Error::new(ErrorKind::AddrInUse, "socket was replaced"));
+            return Err(io::Error::new(ErrorKind::AddrInUse, text::ipc_replaced()));
         }
         fs::remove_file(path)
     }
@@ -203,11 +253,13 @@ impl IpcListener {
         Ok(bound)
     }
 
-    pub(crate) fn spawn(&self, sink: Sender<IpcRequest>) -> Result<(), IpcError> {
+    pub(crate) fn spawn(
+        &self,
+        sink: Sender<IpcRequest>,
+        accepts: impl Fn(&UnixStream) -> bool + Send + 'static,
+    ) -> Result<(), IpcError> {
         if self.worker.get().is_some() {
-            return Err(
-                io::Error::new(ErrorKind::AlreadyExists, "IPC listener already started").into(),
-            );
+            return Err(io::Error::new(ErrorKind::AlreadyExists, text::ipc_started()).into());
         }
         let listener = self.listener.try_clone()?;
         listener.set_nonblocking(true)?;
@@ -228,6 +280,7 @@ impl IpcListener {
                         }
                         Err(_) => break,
                     };
+                    let received = Instant::now();
                     // BSD accept can inherit O_NONBLOCK from the listener.
                     if client.set_nonblocking(false).is_err() {
                         continue;
@@ -235,11 +288,21 @@ impl IpcListener {
                     match read_line(&mut client, MAX_REQUEST, IO_TIMEOUT)
                         .and_then(|line| parse(&line))
                     {
+                        // Check after reading the full line. A client may have
+                        // started writing before a login or seat change.
+                        Ok(_) if !accepts(&client) => {
+                            let _ =
+                                write_reply(client, IpcResponse::Err(text::ipc_session().into()));
+                        }
                         Ok(kind) => {
-                            if let Err(error) = sink.try_send(IpcRequest { kind, client }) {
+                            if let Err(error) = sink.try_send(IpcRequest {
+                                kind,
+                                received,
+                                client,
+                            }) {
                                 error
                                     .into_inner()
-                                    .respond(IpcResponse::Err("daemon busy".into()));
+                                    .respond(IpcResponse::Err(text::ipc_busy().into()));
                             }
                         }
                         Err(error) => {
@@ -301,12 +364,12 @@ fn read_line(stream: &mut UnixStream, limit: usize, timeout: Duration) -> Result
         let data = &chunk[..count];
         let end = data.iter().position(|&b| b == b'\n').unwrap_or(count);
         if line.len() + end > limit {
-            return Err(IpcError::Malformed("line too long".into()));
+            return Err(IpcError::Malformed(text::ipc_line().into()));
         }
         line.extend_from_slice(&data[..end]);
         if end < count {
             return String::from_utf8(line)
-                .map_err(|_| IpcError::Malformed("invalid UTF-8".into()));
+                .map_err(|_| IpcError::Malformed(text::ipc_utf8().into()));
         }
     }
 }
@@ -316,13 +379,14 @@ fn parse(s: &str) -> Result<IpcKind, IpcError> {
     let mut words = normalized.split_ascii_whitespace();
     let (command, arg) = (words.next().unwrap_or_default(), words.next());
     if words.next().is_some() {
-        return Err(IpcError::Malformed("too many arguments".into()));
+        return Err(IpcError::Malformed(text::ipc_arguments().into()));
     }
     match (command, arg) {
         ("STATUS", None) => Ok(IpcKind::Status),
         ("ACTIVEAPP", None) => Ok(IpcKind::ActiveApp),
         ("EDITING", Some("ON")) => Ok(IpcKind::Editing(true)),
         ("EDITING", Some("OFF")) => Ok(IpcKind::Editing(false)),
+        ("SAMPLE", Some("EMPTY")) => Ok(IpcKind::SampleEmpty),
         ("PAUSE", None) => Ok(IpcKind::Pause),
         ("RESUME", None) => Ok(IpcKind::Resume),
         ("RELOAD", None) => Ok(IpcKind::Reload),
@@ -331,7 +395,7 @@ fn parse(s: &str) -> Result<IpcKind, IpcError> {
         ("SWITCH", Some(arg)) => arg
             .parse::<u32>()
             .map(|id| IpcKind::Switch(LayoutId(id)))
-            .map_err(|_| IpcError::Malformed("SWITCH needs a numeric id".into())),
+            .map_err(|_| IpcError::Malformed(text::ipc_switch().into())),
         ("QUIT", None) => Ok(IpcKind::Quit),
         ("CONVERT", None) => Ok(IpcKind::Convert),
         ("WORD", None) => Ok(IpcKind::Word),
@@ -342,7 +406,7 @@ fn parse(s: &str) -> Result<IpcKind, IpcError> {
                 .parse::<u64>()
                 .ok()
                 .filter(|id| *id != 0)
-                .ok_or_else(|| IpcError::Malformed("invalid offer ID".into()))?;
+                .ok_or_else(|| IpcError::Malformed(text::ipc_offer().into()))?;
             let action = match command {
                 "REVIEW" => OfferAction::Review,
                 "ACCEPT" => OfferAction::Accept,
@@ -362,24 +426,25 @@ fn parse(s: &str) -> Result<IpcKind, IpcError> {
                     Hotkey::DoubleRightOption
                 }
                 "OFF" => Hotkey::Off,
-                _ => return Err(IpcError::Malformed("invalid shortcut".into())),
+                _ => return Err(IpcError::Malformed(text::ipc_shortcut().into())),
             };
-            Ok(if command == "CASEKEY" {
-                IpcKind::CaseKey(key)
+            Ok(IpcKind::Set(if command == "CASEKEY" {
+                Setting::CaseKey(key)
             } else {
-                IpcKind::Hotkey(key)
-            })
+                Setting::Hotkey(key)
+            }))
         }
-        ("AUTO", Some("ON")) => Ok(IpcKind::Auto(true)),
-        ("AUTO", Some("OFF")) => Ok(IpcKind::Auto(false)),
-        ("CYCLE", Some("ON")) => Ok(IpcKind::Cycle(true)),
-        ("CYCLE", Some("OFF")) => Ok(IpcKind::Cycle(false)),
-        ("LANGUAGE", Some(code)) => Language::from_code(&code.to_ascii_lowercase())
-            .map(IpcKind::Language)
-            .ok_or_else(|| IpcError::Malformed("LANGUAGE requires auto, en or ru".into())),
-        _ => Err(IpcError::Malformed(
-            "unknown command or invalid arguments".into(),
-        )),
+        ("AUTO", Some("ON")) => Ok(IpcKind::Set(Setting::Auto(true))),
+        ("AUTO", Some("OFF")) => Ok(IpcKind::Set(Setting::Auto(false))),
+        ("SHORT-WORDS", Some("ON")) => Ok(IpcKind::Set(Setting::ShortWords(true))),
+        ("SHORT-WORDS", Some("OFF")) => Ok(IpcKind::Set(Setting::ShortWords(false))),
+        ("CYCLE", Some("ON")) => Ok(IpcKind::Set(Setting::Cycle(true))),
+        ("CYCLE", Some("OFF")) => Ok(IpcKind::Set(Setting::Cycle(false))),
+        ("LANGUAGE", Some(code)) => Language::from_code(code)
+            .map(Setting::Language)
+            .map(IpcKind::Set)
+            .ok_or_else(|| IpcError::Malformed(text::ipc_language(kbd53_i18n::CODES.join(", ")))),
+        _ => Err(IpcError::Malformed(text::ipc_unknown().into())),
     }
 }
 
@@ -388,7 +453,7 @@ pub fn send(socket: &Path, line: &str) -> Result<String, IpcError> {
     let line = line.strip_suffix('\n').unwrap_or(line);
     let line = line.strip_suffix('\r').unwrap_or(line);
     if line.len() > MAX_REQUEST || line.contains(['\n', '\r']) {
-        return Err(IpcError::Malformed("expected one short command".into()));
+        return Err(IpcError::Malformed(text::ipc_command().into()));
     }
     SocketId::at(socket)?;
     let mut client = UnixStream::connect(socket)?;
@@ -397,7 +462,14 @@ pub fn send(socket: &Path, line: &str) -> Result<String, IpcError> {
     let reply = read_line(&mut client, MAX_RESPONSE, RESPONSE_TIMEOUT)?;
     let reply = reply.trim();
     if !matches!(reply.split_ascii_whitespace().next(), Some("OK" | "ERR")) {
-        return Err(IpcError::Malformed("invalid reply".into()));
+        return Err(IpcError::Malformed(text::ipc_reply().into()));
+    }
+    // 9.4.0 reports both language fields, but only accepts auto, en and
+    // ru. Recognize its fixed wire reply without masking real save errors.
+    if reply == "ERR malformed IPC message: LANGUAGE requires auto, en or ru"
+        && matches!(parse(line), Ok(IpcKind::Set(Setting::Language(_))))
+    {
+        return Ok(format!("ERR {}", text::language_upgrade()));
     }
     Ok(reply.to_owned())
 }
@@ -407,22 +479,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn older_service_explains_how_to_enable_a_new_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let server = UnixListener::bind(&socket).unwrap();
+        let worker = thread::spawn(move || {
+            for reply in [
+                "ERR malformed IPC message: LANGUAGE requires auto, en or ru",
+                "ERR failed to save configuration",
+            ] {
+                let (mut client, _) = server.accept().unwrap();
+                assert_eq!(
+                    read_line(&mut client, MAX_REQUEST, IO_TIMEOUT).unwrap(),
+                    "LANGUAGE de"
+                );
+                writeln!(client, "{reply}").unwrap();
+            }
+        });
+        assert_eq!(
+            send(&socket, "LANGUAGE de").unwrap(),
+            format!("ERR {}", text::language_upgrade())
+        );
+        assert_eq!(
+            send(&socket, "LANGUAGE de").unwrap(),
+            "ERR failed to save configuration"
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn parse_simple_commands() {
         assert_eq!(parse("status").unwrap(), IpcKind::Status);
         assert_eq!(parse("editing on").unwrap(), IpcKind::Editing(true));
         assert_eq!(parse("editing off").unwrap(), IpcKind::Editing(false));
+        assert_eq!(parse("sample empty").unwrap(), IpcKind::SampleEmpty);
+        assert!(parse("sample text").is_err());
         assert!(parse("editing").is_err());
         assert_eq!(parse("PAUSE").unwrap(), IpcKind::Pause);
         assert_eq!(parse("Resume").unwrap(), IpcKind::Resume);
         assert_eq!(parse("word").unwrap(), IpcKind::Word);
         assert_eq!(parse("case").unwrap(), IpcKind::Case);
-        assert_eq!(parse("casekey F12").unwrap(), IpcKind::CaseKey(Hotkey::F12));
+        assert_eq!(
+            parse("casekey F12").unwrap(),
+            IpcKind::Set(Setting::CaseKey(Hotkey::F12))
+        );
         assert!(parse("casekey DoubleShift").is_err());
         for key in ["DoubleRightOption", "double-right-option"] {
             assert!(parse(&format!("hotkey {key}")).is_err());
             let result = parse(&format!("casekey {key}"));
             #[cfg(target_os = "macos")]
-            assert_eq!(result.unwrap(), IpcKind::CaseKey(Hotkey::DoubleRightOption));
+            assert_eq!(
+                result.unwrap(),
+                IpcKind::Set(Setting::CaseKey(Hotkey::DoubleRightOption))
+            );
             #[cfg(not(target_os = "macos"))]
             assert!(result.is_err());
         }
@@ -441,30 +550,54 @@ mod tests {
         for invalid in ["review", "review 0", "accept a", "dismiss 42 text"] {
             assert!(parse(invalid).is_err());
         }
-        assert_eq!(parse("Auto ON").unwrap(), IpcKind::Auto(true));
-        assert_eq!(parse("auto off").unwrap(), IpcKind::Auto(false));
-        assert_eq!(parse("cycle on").unwrap(), IpcKind::Cycle(true));
-        assert_eq!(parse("CYCLE OFF").unwrap(), IpcKind::Cycle(false));
+        assert_eq!(parse("Auto ON").unwrap(), IpcKind::Set(Setting::Auto(true)));
+        assert_eq!(
+            parse("auto off").unwrap(),
+            IpcKind::Set(Setting::Auto(false))
+        );
+        assert_eq!(
+            parse("short-words on").unwrap(),
+            IpcKind::Set(Setting::ShortWords(true))
+        );
+        assert_eq!(
+            parse("SHORT-WORDS OFF").unwrap(),
+            IpcKind::Set(Setting::ShortWords(false))
+        );
+        assert_eq!(
+            parse("cycle on").unwrap(),
+            IpcKind::Set(Setting::Cycle(true))
+        );
+        assert_eq!(
+            parse("CYCLE OFF").unwrap(),
+            IpcKind::Set(Setting::Cycle(false))
+        );
         assert_eq!(
             parse("language en").unwrap(),
-            IpcKind::Language(Language::English)
+            IpcKind::Set(Setting::Language(Language::English))
         );
         assert_eq!(
             parse("LANGUAGE RU").unwrap(),
-            IpcKind::Language(Language::Russian)
+            IpcKind::Set(Setting::Language(Language::Russian))
         );
         assert_eq!(
             parse("LANGUAGE auto").unwrap(),
-            IpcKind::Language(Language::System)
+            IpcKind::Set(Setting::Language(Language::System))
         );
+        assert!(matches!(
+            parse("LANGUAGE DE").unwrap(),
+            IpcKind::Set(Setting::Language(Language::German))
+        ));
         assert!(parse("LANGUAGE xx").is_err());
         assert_eq!(parse("switch 2").unwrap(), IpcKind::Switch(LayoutId(2)));
         assert_eq!(
             parse("hotkey pause").unwrap(),
-            IpcKind::Hotkey(Hotkey::Pause)
+            IpcKind::Set(Setting::Hotkey(Hotkey::Pause))
         );
         #[cfg(target_os = "macos")]
-        assert_eq!(parse("hotkey F15").unwrap(), IpcKind::Hotkey(Hotkey::Pause));
+        assert_eq!(
+            parse("hotkey F15").unwrap(),
+            IpcKind::Set(Setting::Hotkey(Hotkey::Pause))
+        );
     }
 
     #[test]
@@ -477,6 +610,9 @@ mod tests {
             "switch 2 3",
             "quit now",
             "auto yes",
+            "short-words",
+            "short-words yes",
+            "short-words on off",
             "cycle",
             "cycle yes",
         ] {
@@ -497,7 +633,7 @@ mod tests {
         drop(active);
         let guard = IpcListener::bind(&path).unwrap();
         let (tx, rx) = crossbeam_channel::bounded(1);
-        guard.spawn(tx).unwrap();
+        guard.spawn(tx, |_| true).unwrap();
         fs::remove_file(&path).unwrap();
         let replacement = UnixListener::bind(&path).unwrap();
         drop(guard);
@@ -507,12 +643,74 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn incomplete_or_anonymous_credentials_never_identify_a_client() {
+        let len = size_of::<libc::ucred>() as libc::socklen_t;
+        let peer = libc::ucred {
+            pid: 73,
+            uid: uid(),
+            gid: 17,
+        };
+        assert_eq!(verified_pid(0, len, peer), Some(73));
+        assert_eq!(verified_pid(-1, len, peer), None);
+        assert_eq!(verified_pid(0, len - 1, peer), None);
+        assert_eq!(verified_pid(0, len + 1, peer), None);
+        assert_eq!(
+            verified_pid(
+                0,
+                len,
+                libc::ucred {
+                    uid: uid() ^ 1,
+                    ..peer
+                }
+            ),
+            None
+        );
+        for pid in [-1, 0] {
+            assert_eq!(verified_pid(0, len, libc::ucred { pid, ..peer }), None);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_rejected_login_cannot_read_status_or_queue_a_command() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        let listener = IpcListener::bind(&path).unwrap();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let allowed = Arc::new(AtomicBool::new(false));
+        let check = Arc::clone(&allowed);
+        listener
+            .spawn(tx, move |socket| {
+                assert_eq!(local_client_pid(socket), Some(std::process::id()));
+                check.load(Ordering::Acquire)
+            })
+            .unwrap();
+        for line in ["status", "review 1", "word", "quit"] {
+            assert_eq!(
+                send(&path, line).unwrap(),
+                format!("ERR {}", text::ipc_session())
+            );
+            assert!(rx.try_recv().unwrap_err().is_empty());
+        }
+        allowed.store(true, Ordering::Release);
+        let client = thread::spawn(move || send(&path, "status"));
+        let request = rx.recv_timeout(RESPONSE_TIMEOUT).unwrap();
+        assert_eq!(request.kind, IpcKind::Status);
+        request.respond(IpcResponse::Ok("ready".into()));
+        assert_eq!(client.join().unwrap().unwrap(), "OK ready");
+    }
+
+    #[test]
     fn quit_reply_survives_immediate_listener_shutdown() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("control.sock");
         let listener = IpcListener::bind(&path).unwrap();
         let (tx, rx) = crossbeam_channel::bounded(1);
-        listener.spawn(tx).unwrap();
+        listener.spawn(tx, |_| true).unwrap();
         let socket = path.clone();
         let client = thread::spawn(move || send(&socket, "quit"));
         let request = rx.recv_timeout(RESPONSE_TIMEOUT).unwrap();

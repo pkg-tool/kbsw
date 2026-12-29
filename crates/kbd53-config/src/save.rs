@@ -4,16 +4,19 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
+use kbd53_i18n::{io_error, text};
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use crate::{
     default_path, parse, parse_error, AppsConfig, Config, Hotkey, LayoutsConfig, Rule, RulesConfig,
 };
 
-const CHANGED: &str = "Settings changed on disk. Reload them before saving.";
-
 pub fn set_auto(explicit: Option<&Path>, enabled: bool) -> Result<(), String> {
     set_general(explicit, "auto", Some(enabled.into()))
+}
+
+pub fn set_short_words(explicit: Option<&Path>, enabled: bool) -> Result<(), String> {
+    set_general(explicit, "short_words", enabled.then(|| true.into()))
 }
 
 pub fn set_language(explicit: Option<&Path>, language: kbd53_i18n::Language) -> Result<(), String> {
@@ -42,6 +45,9 @@ pub fn set_case_hotkey(explicit: Option<&Path>, key: Hotkey) -> Result<(), Strin
 
 fn set_general(explicit: Option<&Path>, key: &str, value: Option<Value>) -> Result<(), String> {
     update(explicit, |doc, _| {
+        if value.is_none() && !doc.contains_key("general") {
+            return Ok(());
+        }
         set(section(doc, "general")?, key, value);
         Ok(())
     })
@@ -56,7 +62,7 @@ pub fn set_apps(
     value.validate()?;
     update(explicit, |doc, cfg| {
         if &cfg.apps != expected {
-            return Err(CHANGED.into());
+            return Err(text::config_changed().into());
         }
         for (key, old, new) in [
             ("blocklist", &expected.blocklist, &value.blocklist),
@@ -90,7 +96,7 @@ pub fn set_layouts(
     value.validate()?;
     update(explicit, |doc, cfg| {
         if &cfg.layouts != expected {
-            return Err(CHANGED.into());
+            return Err(text::config_changed().into());
         }
         if expected != value {
             let layouts = section(doc, "layouts")?;
@@ -120,7 +126,7 @@ pub fn set_rules(
     value.validate()?;
     update(explicit, |doc, cfg| {
         if &cfg.rules != expected {
-            return Err(CHANGED.into());
+            return Err(text::config_changed().into());
         }
         if expected != value {
             let rules = section(doc, "rules")?;
@@ -155,7 +161,7 @@ fn section<'a>(doc: &'a mut DocumentMut, key: &str) -> Result<&'a mut dyn TableL
     doc.entry(key)
         .or_insert_with(|| Item::Table(Table::new()))
         .as_table_like_mut()
-        .ok_or_else(|| format!("{key} must be a table"))
+        .ok_or_else(|| text::config_table(key))
 }
 
 fn set(table: &mut dyn TableLike, key: &str, value: Option<Value>) {
@@ -201,7 +207,9 @@ fn set_entries(rules: &mut dyn TableLike, old: &[Rule], entries: &[Rule]) -> Res
     if !rules.contains_key("entries") {
         rules.insert("entries", Item::ArrayOfTables(ArrayOfTables::new()));
     }
-    let list = rules.get_mut("entries").ok_or("Missing rules.entries")?;
+    let list = rules
+        .get_mut("entries")
+        .ok_or_else(text::config_missing_entries)?;
     if let Some(tables) = list.as_array_of_tables_mut() {
         // toml_edit uses document positions to order tables when rendering.
         let positions: Vec<_> = tables.iter().filter_map(Table::position).collect();
@@ -223,7 +231,7 @@ fn set_entries(rules: &mut dyn TableLike, old: &[Rule], entries: &[Rule]) -> Res
             array.push_formatted(Value::InlineTable(row));
         }
     } else {
-        return Err("Invalid rules.entries".into());
+        return Err(text::config_invalid_entries().into());
     }
     Ok(())
 }
@@ -261,7 +269,7 @@ fn read(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(source) => Ok(Some(source)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(text::config_read_before_save(crate::read_error(&e))),
     }
 }
 
@@ -272,9 +280,10 @@ fn update(
     let path = explicit
         .map(Path::to_owned)
         .or_else(default_path)
-        .ok_or("Cannot determine settings path")?;
+        .ok_or_else(text::config_path_missing)?;
     let path = if path.is_symlink() {
-        path.canonicalize().map_err(|e| e.to_string())?
+        path.canonicalize()
+            .map_err(|e| text::config_read_before_save(io_error(&e)))?
     } else {
         path
     };
@@ -294,19 +303,20 @@ fn update(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| text::config_save(io_error(&e)))?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(dir).map_err(|e| text::config_save(io_error(&e)))?;
     file.write_all(content.as_bytes())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| text::config_save(io_error(&e)))?;
     if read(&path)? != source {
-        return Err(CHANGED.into());
+        return Err(text::config_changed().into());
     }
     if source.is_some() {
         file.persist(&path)
     } else {
         file.persist_noclobber(&path)
     }
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| text::config_save(io_error(&e.error)))?;
     Ok(())
 }
 
@@ -325,7 +335,7 @@ mod tests {
             std::fs::write(&path, external).unwrap();
             Ok(())
         });
-        assert_eq!(result.unwrap_err(), CHANGED);
+        assert_eq!(result.unwrap_err(), text::config_changed());
         assert_eq!(std::fs::read_to_string(path).unwrap(), external);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }

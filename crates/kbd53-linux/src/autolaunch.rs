@@ -4,6 +4,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use kbd53_i18n::text;
 use kbd53_platform::{AutoLaunch, PlatformError};
 
 const HEADER: &str = "[Desktop Entry]\nType=Application\nName=kbd53\nExec=";
@@ -20,9 +21,7 @@ impl XdgAutoLaunch {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .ok_or_else(|| {
-                PlatformError::Unavailable("XDG_CONFIG_HOME / HOME is missing".into())
-            })?;
+            .ok_or_else(|| PlatformError::Unavailable(text::platform_autostart_home().into()))?;
         Ok(Self {
             path: config.join("autostart/kbd53.desktop"),
             config: None,
@@ -33,7 +32,7 @@ impl XdgAutoLaunch {
         self.config = config
             .map(std::path::absolute)
             .transpose()
-            .map_err(|e| PlatformError::io("resolve config", e))?;
+            .map_err(|e| PlatformError::io(text::platform_resolve_config(), e))?;
         Ok(self)
     }
 
@@ -47,11 +46,11 @@ impl XdgAutoLaunch {
         match fs::symlink_metadata(&self.path) {
             Ok(meta) if !meta.is_file() => return Ok(false),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(PlatformError::io("inspect autostart", e)),
+            Err(e) => return Err(PlatformError::io(text::platform_inspect_autostart(), e)),
             _ => {}
         }
-        let body =
-            fs::read_to_string(&self.path).map_err(|e| PlatformError::io("read autostart", e))?;
+        let body = fs::read_to_string(&self.path)
+            .map_err(|e| PlatformError::io(text::platform_read_autostart(), e))?;
         // Only migrate the exact default entry we generate. Keep custom
         // arguments, manually edited entries and disabled launchers intact.
         let Some(old) = body
@@ -84,19 +83,17 @@ impl XdgAutoLaunch {
             file.persist(&self.path)?;
             Ok(())
         };
-        save().map_err(|e| PlatformError::io("write autostart", e))
+        save().map_err(|e| PlatformError::io(text::platform_write_autostart(), e))
     }
 }
 
 fn daemon_path() -> Result<PathBuf, PlatformError> {
     let exe = std::env::current_exe()
-        .map_err(|e| PlatformError::io("resolve kbd53", e))?
+        .map_err(|e| PlatformError::io(text::platform_resolve_executable(), e))?
         .with_file_name("kbd53d");
     if !exe.is_file() {
-        return Err(PlatformError::Unavailable(kbd53_i18n::tr_format!(
-            "{} не найден",
-            "{} was not found",
-            exe.display()
+        return Err(PlatformError::Unavailable(text::autostart_missing(
+            exe.display(),
         )));
     }
     Ok(exe)
@@ -106,7 +103,7 @@ fn quote(path: &Path) -> Result<String, PlatformError> {
     let value = path
         .to_str()
         .filter(|s| !s.chars().any(char::is_control))
-        .ok_or_else(|| PlatformError::Malformed("invalid autostart path".into()))?;
+        .ok_or_else(|| PlatformError::Malformed(text::platform_autostart_path().into()))?;
     let mut quoted = String::from("\"");
     for ch in value.chars() {
         match ch {
@@ -128,7 +125,7 @@ impl AutoLaunch for XdgAutoLaunch {
                 .lines()
                 .any(|line| matches!(line, "Hidden=true" | "X-GNOME-Autostart-enabled=false"))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(PlatformError::io("read autostart", e)),
+            Err(e) => Err(PlatformError::io(text::platform_read_autostart(), e)),
         }
     }
 
@@ -145,7 +142,7 @@ impl AutoLaunch for XdgAutoLaunch {
         match fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(PlatformError::io("remove autostart", e)),
+            Err(e) => Err(PlatformError::io(text::platform_remove_autostart(), e)),
         }
     }
 }

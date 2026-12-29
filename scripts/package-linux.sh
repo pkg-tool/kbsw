@@ -35,11 +35,7 @@ export LC_ALL=C
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(stat -c %Y "$root/Cargo.toml")}
 [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || { echo "Invalid SOURCE_DATE_EPOCH" >&2; exit 2; }
 
-version=$(awk -F '"' '
-    /^\[/ { package = ($0 == "[workspace.package]") }
-    package && /^version[[:space:]]*=/ { print $2; exit }
-' "$root/Cargo.toml")
-: "${version:?missing workspace.package.version in Cargo.toml}"
+version=$(python3 "$root/scripts/workspace_version.py")
 name="kbd53-$version-linux-x86_64"
 package="kbd53_${version}_amd64.deb"
 sources="kbd53-$version-source.tar.gz"
@@ -55,15 +51,18 @@ install -Dm755 -t "$bundle/bin" \
     "$release/kbd53-ui" "$root/packaging/linux/kbd53-indicator"
 for binary in kbd53 kbd53d kbd53-ui; do
     file="$bundle/bin/$binary"
-    if [[ $("$file" --version) != "$binary $version" ]] || grep -aFq -- "$HOME/" "$file"; then
+    if [[ $(HOME="$stage" XDG_CONFIG_HOME="$stage" "$file" --version) != "$binary $version" ]] ||
+        grep -aFq -- "$HOME/" "$file"; then
         echo "$binary: wrong version or local path found. Rebuild with make release." >&2
         exit 1
     fi
 done
 install -Dm644 "$root/packaging/linux/kbd53.desktop" "$share/applications/kbd53.desktop"
 install -Dm644 "$root/packaging/kbd53.png" "$share/icons/hicolor/512x512/apps/kbd53.png"
-install -Dm644 -t "$share/doc/kbd53" "$root"/{README,TESTING,DESIGN,ROADMAP}.md \
+install -Dm644 -t "$share/doc/kbd53" "$root"/{README,TESTING,DESIGN,ROADMAP,UX-RESEARCH}.md \
     "$root/LICENSE" "$root/examples/config.toml" "$root/packaging/udev/99-kbd53-uinput.rules"
+install -Dm644 -t "$share/doc/kbd53/docs" "$root"/docs/settings-{light,dark}.png
+install -Dm644 -t "$share/doc/kbd53/releases" "$root"/releases/*.md
 python3 "$root/scripts/third-party-notices.py" > "$share/doc/kbd53/THIRD-PARTY-NOTICES"
 uuid=kbd53@kbd53.local
 install -Dm644 -t "$share/kbd53/gnome/$uuid" "$root/packaging/gnome/$uuid"/{metadata.json,extension.js}
@@ -90,7 +89,7 @@ fi
 "$root/scripts/fetch-dicts.sh" --dest "$share/kbd53/dicts" "${dict_args[@]}" en ru
 {
     cat "$root/LICENSE"
-    printf '\nRust dependency licenses and copyright notices: see THIRD-PARTY-NOTICES.\n'
+    printf '\nDependency and font licenses are in THIRD-PARTY-NOTICES.\n'
     for dict in "$share/kbd53/dicts"/dictionary-*; do
         printf '\nHunspell data: %s\n\n' "${dict##*/}"
         cat "$dict/license"
@@ -109,9 +108,12 @@ archive -C "$stage" "$name" > "$stage/$name.tar.gz"
     cd "$root"
     shopt -s globstar nullglob
     files=(.cargo/mutants.toml .github/workflows/release.yml .gitignore
-           Cargo.toml Cargo.lock Makefile {README,TESTING,DESIGN,ROADMAP}.md LICENSE releases/*.md
+           Cargo.toml Cargo.lock Makefile {README,TESTING,DESIGN,ROADMAP,UX-RESEARCH}.md LICENSE releases/*.md
+           docs/settings-{light,dark}.png
+           bin/kbd53-ui/assets/inter/{Inter-Regular.ttf,Inter-SemiBold.ttf,LICENSE.txt}
            bin/*/Cargo.toml bin/*/build.rs bin/*/{src,tests}/**/*.{rs,m}
            crates/*/Cargo.toml crates/*/build.rs crates/*/{src,tests,examples}/**/*.{rs,m}
+           crates/kbd53-i18n/locales/*.toml
            dicts/{en,ru,de}.txt examples/config.toml packaging/udev/*.rules
            packaging/kbd53.{svg,png} packaging/linux/{kbd53-indicator,kbd53.desktop}
            packaging/gnome/"$uuid"/{metadata.json,extension.js}

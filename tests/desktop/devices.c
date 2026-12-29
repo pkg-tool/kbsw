@@ -1,6 +1,7 @@
 /* Local-only device fixture. Bubblewrap supplies ordinary FIFOs in an isolated
    /dev. Only the two test FIFOs support requests, all other fds use the kernel. */
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <linux/input.h>
 #include <linux/uinput.h>
 #include <stdarg.h>
@@ -67,6 +68,13 @@ int ioctl(int fd, unsigned long req, ...) {
             return n;
         }
         if (req == EVIOCGKEY(n)) {
+            /* An evdev open starts a new event queue. A FIFO keeps unconsumed
+               bytes even if the driver was the only endpoint while locked. */
+            int flags = fcntl(fd, F_GETFL);
+            if (flags != -1 && (flags & O_NONBLOCK)) {
+                struct input_event events[64];
+                while (read(fd, events, sizeof(events)) > 0) {}
+            }
             memset(p, 0, n);
             return n;
         }

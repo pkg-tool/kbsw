@@ -176,18 +176,20 @@ impl OrchState {
         let Some((_, name)) = self.memory.recent.iter().find(|(id, _)| *id == app) else {
             return;
         };
-        let mut matches = self.layouts.iter().filter(|l| l.display_name == *name);
-        let Some(target) = matches.next() else { return };
+        let Ok(target) = crate::sources::target_layout(&self.layouts, name) else {
+            return;
+        };
         let (target, name) = (target.id, name.clone());
-        if matches.next().is_some() || self.check_layouts().is_err() {
+        if self.check_layouts().is_err() {
             return;
         }
         let Ok((focus, Some(expected))) = self.window.context() else {
             return;
         };
-        if self.focus != focus
+        if self.blocked()
+            || self.focus != focus
             || name == expected
-            || !self.layouts.iter().any(|l| l.display_name == expected)
+            || crate::sources::target_layout(&self.layouts, &expected).is_err()
             || when.elapsed() >= DEADLINE
             || self.latest.load(Ordering::Acquire) != serial
         {

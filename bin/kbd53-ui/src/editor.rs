@@ -6,9 +6,9 @@ use crate::system::ExtensionReason;
 use kbd53_app::{dictionary, ipc, sources};
 use kbd53_config::{AppsConfig, Config, LayoutsConfig, Rule, RulesConfig};
 use kbd53_core::{rules::Dictionaries, Layout, LayoutId};
-use kbd53_i18n::tr;
+use kbd53_i18n::{text, Language};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Layouts,
     Rules,
@@ -16,10 +16,19 @@ pub enum Page {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destination {
+    Correction,
+    Editor(Page),
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Discard {
-    Back,
+    Navigate(Destination),
     Reload,
     Close,
+    #[cfg(target_os = "macos")]
+    Quit,
 }
 
 pub enum Save {
@@ -35,12 +44,23 @@ pub enum Event {
     Saved,
 }
 
+enum Note {
+    Unavailable(Language, String),
+    LayoutsChanged,
+    #[cfg(target_os = "linux")]
+    Ibus,
+    #[cfg(target_os = "linux")]
+    Extension(ExtensionReason, bool),
+    #[cfg(target_os = "macos")]
+    Setup,
+}
+
 #[derive(Default)]
 pub struct Registry {
     pub method: &'static str,
     pub layouts: Vec<Layout>,
     pub current: Option<LayoutId>,
-    pub note: Option<String>,
+    note: Option<Note>,
     #[cfg(target_os = "linux")]
     extension_reason: Option<ExtensionReason>,
 }
@@ -62,7 +82,7 @@ impl Registry {
     fn unavailable(method: &'static str, message: String) -> Self {
         Self {
             method,
-            note: Some(message),
+            note: Some(Note::Unavailable(kbd53_i18n::current(), message)),
             ..Self::default()
         }
     }
@@ -74,13 +94,7 @@ impl Registry {
             Ok(desktop) => {
                 let mut snapshot = Self::new(desktop.method, &*desktop.layout);
                 if desktop.method == "GNOME shortcut + IBus" {
-                    snapshot.note = Some(
-                        tr(
-                            "Без расширения GNOME доступны только две системные раскладки XKB. Выбор пары здесь этот предел не меняет.",
-                            "Without the GNOME extension, only two system XKB layouts are available. Choosing a pair here does not change that limit.",
-                        )
-                        .into(),
-                    );
+                    snapshot.note = Some(Note::Ibus);
                 }
                 snapshot
             }
@@ -111,9 +125,32 @@ impl Registry {
                 method: NAME,
                 layouts: info.layouts,
                 current: info.current,
-                note: info.setup_hint.map(str::to_owned),
+                note: info.setup_hint.map(|_| Note::Setup),
             },
             Err(error) => Self::unavailable(NAME, error.to_string()),
+        }
+    }
+
+    // A snapshot can outlive a language change. Keep the desktop data and
+    // rebuild only the message, without repeating OS calls in the UI thread.
+    pub fn note(&self) -> Option<String> {
+        match self.note.as_ref()? {
+            // A platform error is a snapshot and can include OS text. When
+            // the language changes, show a fresh route to the diagnostics.
+            Note::Unavailable(language, message) if *language == kbd53_i18n::current() => {
+                Some(message.clone())
+            }
+            Note::Unavailable(..) => Some(text::layouts_read_failed().into()),
+            Note::LayoutsChanged => Some(text::layouts_restart().into()),
+            #[cfg(target_os = "linux")]
+            Note::Ibus => Some(text::layouts_extension_limit().into()),
+            #[cfg(target_os = "linux")]
+            Note::Extension(reason, running) => {
+                let button = text::extension_start_instructions();
+                Some(format!("{} {button}", reason.instructions(*running)))
+            }
+            #[cfg(target_os = "macos")]
+            Note::Setup => kbd53_macos::desktop::setup_hint(&self.layouts).map(str::to_owned),
         }
     }
 
@@ -142,6 +179,32 @@ impl Registry {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum SampleOrigin {
+    Suggested,
+    Rule,
+    Typed,
+}
+
+// Layouts belong to the editor snapshot. A draft can change every frame
+// without affecting warnings on the saved rows.
+#[derive(Default)]
+pub(crate) struct RuleWarnings {
+    language: Language,
+    rows: Vec<Option<&'static str>>,
+}
+
+impl RuleWarnings {
+    pub fn rows(&mut self, cfg: &Config, layouts: &[Layout]) -> &[Option<&'static str>] {
+        let language = kbd53_i18n::current();
+        if self.language != language || self.rows.len() != cfg.rules.entries.len() {
+            self.rows = sources::preview::rule_warnings(cfg, layouts);
+            self.language = language;
+        }
+        &self.rows
+    }
+}
+
 pub struct Editor {
     pub page: Page,
     pub cfg: Config,
@@ -153,10 +216,12 @@ pub struct Editor {
     pub sources: Vec<sources::Source>,
     dictionaries: Dictionaries,
     pub sample: String,
+    sample_origin: SampleOrigin,
     pub source: LayoutId,
-    preview: Option<String>,
+    preview: Option<(Language, String)>,
     pub advanced: bool,
     pub rule: Rule,
+    pub(crate) rule_warnings: RuleWarnings,
     pub editing: Option<usize>,
     pub review: Option<(u64, String)>,
     pub discard: Option<Discard>,
@@ -173,23 +238,13 @@ impl Editor {
         // the order. A restart prompt would hide the required setup step.
         #[cfg(target_os = "linux")]
         if let Some(reason) = registry.extension_reason {
-            let button = tr(
-                "Кнопка «Включить…» на главном экране.",
-                "Use Enable… on the main screen.",
-            );
-            registry.note = Some(format!("{} {button}", reason.instructions(running)));
+            registry.note = Some(Note::Extension(reason, running));
             return Self::from_registry(page, cfg, registry);
         }
         if running && page != Page::Apps {
             let order = ipc::send(&ipc::socket_path(&cfg), "LAYOUTS");
             if !order.is_ok_and(|reply| registry.apply_order(&reply)) {
-                registry.note = Some(
-                    tr(
-                        "Список клавиатур изменился или недоступен. Перезапустите службу перед исправлением.",
-                        "The keyboard list changed or is unavailable. Restart the service before fixing text.",
-                    )
-                    .into(),
-                );
+                registry.note = Some(Note::LayoutsChanged);
             }
         }
         Self::from_registry(page, cfg, registry)
@@ -205,16 +260,10 @@ impl Editor {
         );
         let source = layouts
             .iter()
-            .find(|l| l.code == "us")
-            .or_else(|| layouts.iter().find(|l| Some(l.id) == registry.current))
+            .find(|l| Some(l.id) == registry.current)
             .or_else(|| layouts.first());
-        let sample = if source.is_some_and(|l| l.language == "ru") {
-            "руддщ"
-        } else {
-            "ghbdtn"
-        };
         let source = source.map_or(LayoutId(0), |l| l.id);
-        Self {
+        let mut editor = Self {
             page,
             original_layouts: cfg.layouts.clone(),
             original_rules: cfg.rules.clone(),
@@ -224,15 +273,19 @@ impl Editor {
             registry,
             sources,
             dictionaries,
-            sample: sample.into(),
+            sample: String::new(),
+            sample_origin: SampleOrigin::Suggested,
             source,
             preview: None,
             advanced: false,
             rule: Rule::keep(String::new()),
+            rule_warnings: RuleWarnings::default(),
             editing: None,
             review: None,
             discard: None,
-        }
+        };
+        editor.suggest_sample(true);
+        editor
     }
 
     pub fn changed(&self) -> bool {
@@ -245,10 +298,10 @@ impl Editor {
         self.changed() || self.has_rule_draft()
     }
 
-    // Intercept window close while edits or a rule draft are unsaved.
-    pub fn confirm_close(&mut self) -> bool {
+    // Keep the intended destination until the user saves or discards edits.
+    pub fn confirm_leave(&mut self, next: Discard) -> bool {
         if self.dirty() {
-            self.discard = Some(Discard::Close);
+            self.discard = Some(next);
             false
         } else {
             true
@@ -270,10 +323,57 @@ impl Editor {
     pub fn invalidate(&mut self) {
         self.preview = None;
         self.discard = None;
+        if self.page == Page::Layouts {
+            self.suggest_sample(true);
+        }
+    }
+
+    pub(crate) fn rule_entries_mut(&mut self) -> &mut Vec<Rule> {
+        self.rule_warnings.rows.clear();
+        self.invalidate();
+        &mut self.cfg.rules.entries
+    }
+
+    fn suggest_sample(&mut self, try_other_sources: bool) {
+        if self.sample_origin != SampleOrigin::Suggested || self.sources.is_empty() {
+            return;
+        }
+        let (source, input) = sources::preview::suggested_example(
+            &self.cfg,
+            &self.registry.layouts,
+            &self.dictionaries,
+            self.source,
+            try_other_sources,
+        )
+        .unwrap_or((self.source, ""));
+        self.source = source;
+        self.sample = input.to_owned();
+    }
+
+    pub(crate) fn sample_changed(&mut self, typed: bool) {
+        self.preview = None;
+        if typed {
+            // Clearing the example is an edit too, even if a later input matches a default.
+            self.sample_origin = SampleOrigin::Typed;
+        } else {
+            self.suggest_sample(false);
+        }
+    }
+
+    pub(crate) fn preview_rule_pattern(&mut self) {
+        if self.sample_origin != SampleOrigin::Typed {
+            self.sample.clone_from(&self.rule.pattern);
+            self.sample_origin = SampleOrigin::Rule;
+        }
     }
 
     pub fn preview(&mut self) -> &str {
-        if self.preview.is_none() {
+        let language = kbd53_i18n::current();
+        if self
+            .preview
+            .as_ref()
+            .is_none_or(|(lang, _)| *lang != language)
+        {
             let draft;
             let cfg = match self.rules_with_draft() {
                 Some(rules) => {
@@ -285,52 +385,116 @@ impl Editor {
                 }
                 None => &self.cfg,
             };
-            self.preview = Some(sources::preview::describe(
+            let text = sources::preview::describe(
                 cfg,
                 &self.registry.layouts,
                 &self.dictionaries,
                 self.source,
                 &self.sample,
-            ));
+            );
+            self.preview = Some((language, text));
         }
-        self.preview.as_deref().unwrap_or_default()
+        self.preview.as_ref().map_or("", |(_, text)| text.as_str())
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kbd53_core::LayoutMap;
 
-    fn sample_layouts() -> Vec<Layout> {
-        [(0, "us", "en", "ghbdtn"), (1, "ru", "ru", "привет")]
-            .into_iter()
-            .map(|(id, code, language, letters)| {
-                let mut map = LayoutMap::new();
-                for (i, ch) in letters.chars().enumerate() {
-                    map.insert(i as u32, ch, ch.to_uppercase().next().unwrap());
-                }
-                map.insert(57, ' ', ' ');
-                Layout {
-                    id: LayoutId(id),
-                    code: code.into(),
-                    language: language.into(),
-                    display_name: code.into(),
-                    map,
-                }
-            })
-            .collect()
+    fn sample_layouts() -> [Layout; 3] {
+        [
+            (0, "us", "en", "qwertyuiopasdfghjklzxcvbnm"),
+            (1, "ru", "ru", "йцукенгшщзфывапролдячсмить"),
+            (2, "de", "de", "qwertzuiopasdfghjklyxcvbnm"),
+        ]
+        .map(|(id, code, language, letters)| {
+            let mut map = LayoutMap::new();
+            for (i, ch) in letters.chars().enumerate() {
+                map.insert(i as u32, ch, ch.to_uppercase().next().unwrap());
+            }
+            map.insert(57, ' ', ' ');
+            Layout {
+                id: LayoutId(id),
+                code: code.into(),
+                language: language.into(),
+                display_name: code.into(),
+                map,
+            }
+        })
     }
 
-    fn test_editor(mut cfg: Config) -> Editor {
+    pub(crate) fn test_editor(mut cfg: Config) -> Editor {
         // The native registry needs the AppKit main loop. Unit tests run
         // on worker threads and should never inspect the user's desktop.
         cfg.rules.dictionaries.clear();
+        let [us, ru, _] = sample_layouts();
         let registry = Registry {
-            layouts: sample_layouts(),
+            layouts: vec![us, ru],
             ..Registry::default()
         };
         Editor::from_registry(Page::Rules, cfg, registry)
+    }
+
+    #[test]
+    fn preview_examples_follow_the_keyboard_then_the_selected_pairs() {
+        let mut cfg = Config::default();
+        cfg.rules.dictionaries.clear();
+        cfg.layouts.manual = vec!["us".into(), "ru".into()];
+        let registry = Registry {
+            layouts: sample_layouts().into(),
+            current: Some(LayoutId(1)),
+            ..Registry::default()
+        };
+        let mut editor = Editor::from_registry(Page::Layouts, cfg, registry);
+        assert_eq!(editor.source, LayoutId(1));
+        assert_eq!(editor.sample, "руддщ");
+        assert!(editor.preview().contains("hello"));
+
+        editor
+            .dictionaries
+            .insert(LayoutId(2), ["zeit".into()].into());
+        editor
+            .dictionaries
+            .insert(LayoutId(0), ["keyboard".into()].into());
+        editor.cfg.layouts.pairs = vec![["us".into(), "de".into()]];
+        editor.cfg.layouts.manual = vec!["us".into(), "de".into()];
+        editor.invalidate();
+        assert_eq!(editor.source, LayoutId(0));
+        assert_eq!(editor.sample, "yeit");
+        assert!(editor.preview().contains("zeit"));
+
+        editor.source = LayoutId(2);
+        editor.sample_changed(false);
+        assert_eq!(editor.sample, "kezboard");
+        assert!(editor.preview().contains("keyboard"));
+        editor.source = LayoutId(1);
+        editor.sample_changed(false);
+        assert_eq!(editor.source, LayoutId(1));
+        assert!(editor.sample.is_empty());
+    }
+
+    #[test]
+    fn preview_examples_never_overwrite_an_edit_clear_or_explicit_rule() {
+        for value in ["", "custom", "ghbdtn"] {
+            let mut editor = test_editor(Config::default());
+            editor.sample = value.into();
+            editor.sample_changed(true);
+            editor.rule = Rule::keep("other".into());
+            editor.preview_rule_pattern();
+            editor.page = Page::Layouts;
+            editor.source = LayoutId(1);
+            editor.sample_changed(false);
+            editor.invalidate();
+            assert_eq!(editor.sample, value);
+        }
+        let mut editor = test_editor(Config::default());
+        editor.rule = Rule::keep("ghbdtn".into());
+        editor.preview_rule_pattern();
+        editor.source = LayoutId(1);
+        editor.sample_changed(false);
+        assert_eq!(editor.sample, "ghbdtn");
     }
 
     #[test]
@@ -344,7 +508,7 @@ mod tests {
 
         editor.editing = Some(0);
         editor.rule = Rule::keep("ghbdtn".into());
-        assert!(editor.preview().ends_with("Правило — оставить как есть"));
+        assert!(editor.preview().ends_with("Rule — keep as typed"));
         let Save::Rules(old, candidate) = *editor.save() else {
             panic!("expected Rules save payload");
         };
@@ -362,8 +526,8 @@ mod tests {
             ..Rule::keep("g".into())
         };
         editor.invalidate();
-        assert!(editor.preview().contains("привет (ru)"));
-        assert!(!editor.preview().contains("Правило —"));
+        assert!(editor.preview().contains("привет · Russian"));
+        assert!(!editor.preview().contains("Rule —"));
     }
 
     #[test]
@@ -376,7 +540,7 @@ mod tests {
         editor.sample = "ghbdtn".into();
         editor.rule = Rule::keep("ghbdtn".into());
 
-        assert!(editor.preview().ends_with("Правило — оставить как есть"));
+        assert!(editor.preview().ends_with("Rule — keep as typed"));
         let Save::Rules(old, candidate) = *editor.save() else {
             panic!("expected Rules save payload");
         };
@@ -387,13 +551,59 @@ mod tests {
     }
 
     #[test]
+    fn language_refresh_keeps_a_pending_discard() {
+        crate::control::isolated_language_test(
+            "editor::tests::language_refresh_keeps_a_pending_discard",
+            || {
+                let mut cfg = Config::default();
+                cfg.rules.entries.push(Rule::keep("old".into()));
+                let mut editor = test_editor(cfg);
+                editor.registry.note = Some(Note::LayoutsChanged);
+                editor.editing = Some(0);
+                editor.rule = Rule::keep("ghbdtn".into());
+                editor.sample = "ghbdtn ".into();
+                editor.advanced = true;
+                assert!(!editor.confirm_leave(Discard::Close));
+
+                Language::English.apply();
+                let failed = Registry::unavailable("test", "Cannot access layouts".into());
+                assert_eq!(failed.method, "test");
+                assert_eq!(failed.note().as_deref(), Some("Cannot access layouts"));
+                let original = editor.preview().to_owned();
+                assert!(original.ends_with("Rule — keep as typed"));
+                assert!(editor
+                    .registry
+                    .note()
+                    .unwrap()
+                    .contains("Restart the service"));
+                Language::Russian.apply();
+                assert!(failed.note().unwrap().contains("диагностику"));
+                assert!(editor.preview().ends_with("Правило — оставить как есть"));
+                assert!(editor
+                    .registry
+                    .note()
+                    .unwrap()
+                    .contains("Перезапустите службу"));
+                Language::English.apply();
+                assert_eq!(editor.preview(), original);
+                assert_eq!(editor.sample, "ghbdtn ");
+                assert_eq!(editor.rule, Rule::keep("ghbdtn".into()));
+                assert_eq!(editor.cfg.rules.entries, [Rule::keep("old".into())]);
+                assert_eq!(editor.editing, Some(0));
+                assert_eq!(editor.discard, Some(Discard::Close));
+                assert!(editor.advanced && editor.dirty());
+            },
+        );
+    }
+
+    #[test]
     fn close_requests_confirmation_only_when_dirty() {
         let mut editor = test_editor(Config::default());
-        assert!(editor.confirm_close());
+        assert!(editor.confirm_leave(Discard::Close));
         assert_eq!(editor.discard, None);
 
         editor.rule = Rule::keep("ghbdtn".into());
-        assert!(!editor.confirm_close());
+        assert!(!editor.confirm_leave(Discard::Close));
         assert_eq!(editor.discard, Some(Discard::Close));
         assert_eq!(editor.rule.pattern, "ghbdtn");
 
@@ -402,10 +612,10 @@ mod tests {
         assert_eq!(editor.rule.pattern, "ghbdtn");
 
         editor.rule = Rule::keep(String::new());
-        assert!(editor.confirm_close());
+        assert!(editor.confirm_leave(Discard::Close));
 
         editor.cfg.rules.suggest_exceptions = !editor.cfg.rules.suggest_exceptions;
-        assert!(!editor.confirm_close());
+        assert!(!editor.confirm_leave(Discard::Close));
         assert_eq!(editor.discard, Some(Discard::Close));
     }
 }

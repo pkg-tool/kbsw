@@ -1,7 +1,7 @@
 //! GNOME prefers a per-user UUID over its system counterpart. Only migrate
 //! files installed by kbd53, never arbitrary content at a matching path.
 
-use kbd53_i18n::{tr, tr_format};
+use kbd53_i18n::{io_error, text};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -27,10 +27,7 @@ pub(super) fn user_path() -> Result<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or(tr(
-            "Не удалось определить путь к каталогу расширений GNOME.",
-            "Could not find the GNOME extensions directory.",
-        ))?;
+        .ok_or(text::extension_directory_missing())?;
     Ok(data.join("gnome-shell/extensions").join(UUID))
 }
 
@@ -41,19 +38,9 @@ fn checksums(dir: &Path) -> Result<Vec<u8>> {
         .args(FILES)
         .current_dir(dir)
         .output()
-        .map_err(|e| {
-            tr_format!(
-                "Не удалось запустить sha256sum из coreutils — {e}",
-                "Could not run sha256sum from coreutils. {e}"
-            )
-        })?;
+        .map_err(|e| text::extension_checksum_tool(io_error(&e)))?;
     if !output.status.success() {
-        return Err(tr_format!(
-            "Не удалось проверить файлы в {}",
-            "Could not verify files in {}",
-            dir.display()
-        )
-        .into());
+        return Err(text::extension_checksum_failed(dir.display()).into());
     }
     Ok(output.stdout)
 }
@@ -69,13 +56,7 @@ fn current(dir: &Path) -> Result<bool> {
 /// A missing directory is fine. Any ambiguous, linked or altered installation
 /// is an error for both updating and removing a local copy.
 fn owned(dir: &Path) -> Result<bool> {
-    let refuse = || {
-        tr_format!("Не могу подтвердить принадлежность {} программе kbd53. \
-             Сохраните каталог вне gnome-shell/extensions и повторите команду. \
-             Файлы оставлены без изменений.", "Cannot verify that kbd53 owns {}. Move this folder outside gnome-shell/extensions and try again. No files were changed.",
-            dir.display()
-        )
-    };
+    let refuse = || text::extension_not_owned(dir.display());
     if !valid_path(dir) || dir.starts_with("/usr/share/gnome-shell/extensions") {
         return Err(refuse().into());
     }
@@ -147,10 +128,9 @@ pub(super) fn remove(dir: &Path) -> Result<bool> {
 
 pub(super) fn install() -> Result<bool> {
     let executable = std::env::current_exe()?;
-    let bin = executable.parent().ok_or(tr(
-        "Не найден каталог программы",
-        "Could not find the application directory.",
-    ))?;
+    let bin = executable
+        .parent()
+        .ok_or(text::application_directory_missing())?;
     let system = Path::new("/usr/share/gnome-shell/extensions").join(UUID);
     prepare(&user_path()?, &system, bin)
 }
@@ -158,20 +138,11 @@ pub(super) fn install() -> Result<bool> {
 fn prepare(user: &Path, system: &Path, bin: &Path) -> Result<bool> {
     if bin == Path::new("/usr/bin") {
         if !matches!(current(system), Ok(true)) {
-            return Err(tr_format!("Системное расширение в {} отсутствует или отличается от поставки kbd53. Переустановите пакет.", "The system extension at {} is missing or differs from the one shipped with kbd53. Reinstall the package.",
-                system.display()
-            ).into());
+            return Err(text::extension_reinstall(system.display()).into());
         }
         // Future apt upgrades will only update the system copy.
         if remove(user)? {
-            println!(
-                "{}",
-                tr_format!(
-                    "Пользовательская копия заменена системным расширением из {}",
-                    "Replaced the user copy with the system extension from {}",
-                    system.display()
-                )
-            );
+            println!("{}", text::extension_migrated(system.display()));
             return Ok(true);
         }
         return Ok(false);
@@ -179,19 +150,13 @@ fn prepare(user: &Path, system: &Path, bin: &Path) -> Result<bool> {
     let bin = bin
         .to_str()
         .filter(|s| valid_path(bin) && !s.chars().any(char::is_control) && *s == s.trim())
-        .ok_or(tr(
-            "Для запуска kbd53 нужен абсолютный путь в UTF-8 без управляющих символов.",
-            "kbd53 needs an absolute UTF-8 path without control characters.",
-        ))?;
+        .ok_or(text::absolute_path_required())?;
     if owned(user)? && current(user)? && fs::read_to_string(user.join("bin-dir"))? == bin {
         return Ok(false);
     }
 
     // Prepare a complete copy before touching the previous installation.
-    let parent = user.parent().ok_or(tr(
-        "Не найден каталог расширений GNOME.",
-        "Could not find the GNOME extensions directory.",
-    ))?;
+    let parent = user.parent().ok_or(text::extension_directory_missing())?;
     fs::create_dir_all(parent)?;
     let stage = parent.join(format!(".kbd53-{}.tmp", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&stage)?;

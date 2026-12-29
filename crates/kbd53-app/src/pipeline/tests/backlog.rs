@@ -16,6 +16,74 @@ fn buffered(h: &mut TestHarness, keys: &[u32], when: Instant, read: Instant) {
 }
 
 #[test]
+fn a_prior_login_cannot_queue_keys_or_leave_a_modifier_stuck() {
+    let mut h = typing();
+    h.state.cfg.general.hotkey = Hotkey::F12;
+    h.state.reset_session();
+    let now = h.state.last_session_change.unwrap();
+    // Both sides of the boundary are fresh enough for the normal queue.
+    let previous = now - Duration::from_nanos(1);
+    buffered(&mut h, &GHBDTN, previous, now);
+    feed(&mut h, 42, EventKind::Press, previous, now);
+    h.type_keys(&[F12]);
+    assert!(take_calls(&h).is_empty());
+    buffered(&mut h, &GHBDTN, now, now);
+    h.type_keys(&[F12]);
+    assert_eq!(take_calls(&h), [Backspace(6), Text("привет".into())]);
+}
+
+#[test]
+fn ipc_waiting_across_a_session_change_cannot_act_on_fresh_input() {
+    use super::commands::queue;
+
+    let mut h = typing();
+    let (wake, transitions) = bounded(1);
+    h.state.session_changes = transitions;
+    let status = queue("STATUS");
+    let commands = [
+        "WORD",
+        "CONVERT",
+        "UNDO",
+        "CASE",
+        "SWITCH 1",
+        "SAMPLE EMPTY",
+        "REVIEW 1",
+        "ACCEPT 1",
+        "DISMISS 1",
+    ]
+    .map(queue);
+    h.type_keys(&GHBDTN);
+    wake.send(()).unwrap();
+    // The status request wins the select. It must already see a reset,
+    // even if the foreground window, keyboard and session look identical.
+    assert!(status.run(&mut h).contains("can_word=false"));
+    h.type_keys(&GHBDTN);
+    for request in commands {
+        assert_eq!(
+            request.run(&mut h),
+            format!("ERR {}", text::input_context_changed())
+        );
+    }
+    assert!(take_calls(&h).is_empty());
+    assert!(h.switches.lock().unwrap().is_empty());
+    assert!(h.command("WORD").starts_with("OK"));
+    assert_eq!(take_calls(&h), [Backspace(6), Text("привет".into())]);
+}
+
+#[test]
+fn resuming_does_not_process_keys_typed_while_paused() {
+    let mut h = typing();
+    // The socket and the physical keyboard are independent queues. Resume
+    // can reach the service before keys typed while it was paused.
+    assert!(h.command("PAUSE").starts_with("OK"));
+    let paused = Instant::now();
+    assert!(h.command("RESUME").starts_with("OK"));
+    buffered(&mut h, &GHBDTN, paused, Instant::now());
+    assert!(!h.state.has_history());
+    assert!(take_calls(&h).is_empty());
+}
+
+#[test]
 fn input_before_startup_or_reload_cannot_turn_a_suffix_into_a_word() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
@@ -130,4 +198,29 @@ fn stale_releases_cannot_finish_an_edit_and_mouse_scroll_cannot_wedge_the_keyboa
         .receive_key(RawKeyEvent::reset(press), late)
         .unwrap();
     assert!(h.state.held.is_empty() && !h.state.has_history());
+}
+
+#[test]
+fn a_repeated_letter_or_modified_deletion_discards_the_suffix_until_space() {
+    for (code, kind, modifiers) in [
+        (30, EventKind::Repeat, ModState::NONE),
+        (BACKSPACE, EventKind::Press, ModState::SHIFT),
+    ] {
+        let mut h = typing();
+        h.type_keys(&[30]);
+        h.key(code, kind, modifiers);
+        h.key(code, EventKind::Release, ModState::NONE);
+        assert!(h.state.buffer.is_discarding());
+        assert!(!h.state.has_history());
+
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[57]);
+        h.state.finish_pending().unwrap();
+        assert!(take_calls(&h).is_empty());
+
+        h.type_keys(&GHBDTN);
+        h.type_keys(&[57]);
+        h.state.finish_pending().unwrap();
+        assert_eq!(take_calls(&h), [Backspace(7), Text("привет ".into())]);
+    }
 }

@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use kbd53_config::Config;
 use kbd53_core::Layout;
-use kbd53_i18n::{tr, tr_format};
+use kbd53_i18n::{io_error, text};
 use kbd53_linux::{layout, EvdevReader};
 use kbd53_platform::PlatformError;
 
@@ -17,15 +17,8 @@ use crate::{dictionary, sources};
 const RULE_PATH: &str = "/etc/udev/rules.d/99-kbd53-uinput.rules";
 const RULE: &[u8] = include_bytes!("../../../packaging/udev/99-kbd53-uinput.rules");
 
-fn say(ru: &str, en: &str) {
-    println!("{}", tr(ru, en));
-}
-
 fn ibus_limits() {
-    say(
-        "  Без расширения GNOME нужны ровно две раскладки XKB и никаких других источников. Определить приложение нельзя.",
-        "  Without the extension, GNOME requires exactly two XKB layouts and no other input sources. App IDs are unavailable.",
-    );
+    println!("{}", text::gnome_without_extension());
 }
 
 fn keyboards() -> io::Result<usize> {
@@ -43,75 +36,44 @@ fn uinput() -> io::Result<()> {
 
 fn desktop_layouts(cfg: &Config) -> Result<Vec<Layout>, PlatformError> {
     let mut desktop = layout::create()?;
-    println!(
-        "{} — {}",
-        tr("Управление раскладкой", "Layout control"),
-        desktop.method
-    );
+    println!("{} — {}", text::layout_control(), desktop.method);
     if desktop.method == "GNOME shortcut + IBus" {
         ibus_limits();
-        say(
-            "  Для определения приложения и прямого переключения раскладок выполните `kbd53 extension` и перезапустите kbd53.",
-            "  To identify apps and switch layouts directly, run `kbd53 extension` and restart kbd53.",
-        );
+        println!("{}", text::gnome_identify_apps());
     } else if desktop.method == "X11 XKB" {
-        say(
-            "  В X11 протокол XKB поддерживает до четырёх групп раскладок.",
-            "  XKB supports up to four layout groups on X11.",
-        );
+        println!("{}", text::x11_group_limit());
     }
     let x11 =
         desktop.method == "X11 XKB" || std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("x11");
     if x11 && cfg.apps.remember_layout {
-        say(
-            "  В X11 kbd53 не запоминает раскладки приложений. Переключение может произойти уже после первой буквы. Проверьте настройки рабочего стола.",
-            "  kbd53 leaves layout memory off on X11. A late switch could change the layout after you start typing. Check your desktop settings.",
-        );
+        println!("{}", text::x11_memory());
     }
     if !desktop.window.has_panel() || x11 {
-        say(
-            "  Проверка полей паролей недоступна. Перед вводом пароля включите паузу.",
-            "  Password field detection is unavailable. Pause kbd53 before typing a password.",
-        );
+        println!("{}", text::password_unavailable());
     }
     let layouts = desktop.layout.list()?;
     let current = desktop.layout.current()?;
-    let active = layouts.iter().find(|l| l.id == current).ok_or_else(|| {
-        PlatformError::Unavailable(
-            tr(
-                "текущая раскладка не найдена в списке",
-                "current layout missing from the list",
-            )
-            .into(),
-        )
-    })?;
+    let active = layouts
+        .iter()
+        .find(|l| l.id == current)
+        .ok_or_else(|| PlatformError::Unavailable(text::layout_not_in_list().into()))?;
     let names = layouts
         .iter()
         .map(|l| l.display_name.as_str())
         .collect::<Vec<_>>();
     println!(
         "{}",
-        tr_format!(
-            "Раскладки — {}. Текущая — {}.",
-            "Layouts — {}. Current layout — {}.",
-            names.join(", "),
-            active.display_name
-        )
+        text::layout_current(&active.display_name, names.join(", "))
     );
     let described = sources::describe(&layouts, Some(current), cfg);
     for line in sources::summary(&described, cfg).lines() {
         println!("  {line}");
     }
     if layouts.len() < 2 {
-        return Err(PlatformError::Unavailable(
-            tr("добавьте вторую раскладку XKB", "add a second XKB layout").into(),
-        ));
+        return Err(PlatformError::Unavailable(text::second_layout().into()));
     }
     if desktop.window.focus()?.restricted {
-        say(
-            "  Сейчас ввод защищён или сеанс неактивен. Исправления временно отключены.",
-            "  Input is protected or the session is inactive. Corrections are temporarily disabled.",
-        );
+        println!("{}", text::protected_input());
     }
     Ok(layouts)
 }
@@ -129,12 +91,10 @@ fn gnome_fallback_diagnostics(cfg: &Config) {
     match layout::gnome::source_info() {
         Ok(info) => {
             if info.total > info.layouts.len() {
-                println!("{}", tr_format!(
-                    "  В GNOME найдено источников — {}, пригодных раскладок XKB — {}. Другие источники пропускаются.",
-                    "  GNOME input sources — {}. Usable XKB layouts — {}. Other sources are skipped.",
-                    info.total,
-                    info.layouts.len()
-                ));
+                println!(
+                    "{}",
+                    text::gnome_source_count(info.total, info.layouts.len())
+                );
             }
             if !info.layouts.is_empty() {
                 let described = sources::describe(&info.layouts, None, cfg);
@@ -144,37 +104,19 @@ fn gnome_fallback_diagnostics(cfg: &Config) {
             }
             if wayland && !info.extension_active {
                 if info.needs_extension() && info.total == 2 {
-                    say(
-                        "  Для проверки активной раскладки в этой версии GNOME нужно расширение.",
-                        "  This version of GNOME needs the extension to confirm the active layout.",
-                    );
+                    println!("{}", text::gnome_confirm_active());
                 } else {
                     ibus_limits();
                 }
-                say(
-                    "  Выполните `kbd53 extension`. При первой установке выйдите из сеанса и войдите снова. Затем перезапустите kbd53d.",
-                    "  Run `kbd53 extension`. On first installation, log out and back in. Then restart kbd53d.",
-                );
+                println!("{}", text::gnome_extension_command());
             } else if info.layouts.len() < 2 {
-                say(
-                    "  Добавьте минимум две раскладки XKB в Настройках GNOME → Клавиатура.",
-                    "  Add at least two XKB layouts in GNOME Settings → Keyboard.",
-                );
+                println!("{}", text::gnome_two_layouts());
             } else if info.extension_active {
-                say(
-                    "  Расширение отвечает. Выполните `kbd53 extension --status` и перезапустите kbd53d.",
-                    "  The extension is responding. Run `kbd53 extension --status` and restart kbd53d.",
-                );
+                println!("{}", text::gnome_extension_status());
             }
         }
         Err(error) => {
-            println!(
-                "  {} — {error}.",
-                tr(
-                    "Не удалось прочитать источники GNOME",
-                    "Could not read GNOME input sources"
-                )
-            );
+            println!("  {} — {error}.", text::gnome_read_failed());
         }
     }
 }
@@ -185,62 +127,32 @@ pub fn doctor(cfg: &Config) -> bool {
     let mut ready = true;
     match keyboards() {
         Ok(0) => {
-            say(
-                "Клавиатура не найдена. Подключите клавиатуру и повторите диагностику.",
-                "No keyboard found. Connect a keyboard and run `kbd53 doctor` again.",
-            );
+            println!("{}", text::no_keyboard_doctor());
             ready = false;
         }
-        Ok(n) => println!("{} — {n}.", tr("Доступно клавиатур", "Available keyboards")),
+        Ok(n) => println!("{} — {n}.", text::keyboards_available()),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => {
-            say(
-                "Нет доступа к клавиатуре. Выполните `kbd53 configure`.",
-                "Keyboard access denied. Run `kbd53 configure`.",
-            );
+            println!("{}", text::keyboard_access_denied());
             ready = false;
         }
         Err(e) => {
-            println!(
-                "{} — {e}.",
-                tr(
-                    "Не удалось прочитать список устройств /dev/input",
-                    "Could not list devices in /dev/input"
-                )
-            );
+            println!("{} — {}.", text::list_devices_failed(), io_error(&e));
             ready = false;
         }
     }
     match uinput() {
-        Ok(()) => say(
-            "/dev/uinput доступен для записи.",
-            "/dev/uinput is writable.",
-        ),
+        Ok(()) => println!("{}", text::uinput_writable()),
         Err(e) => {
-            println!(
-                "{}",
-                tr_format!(
-                    "Не удалось открыть /dev/uinput для записи — {e}. Выполните `kbd53 configure`.",
-                    "Could not open /dev/uinput for writing — {e}. Run `kbd53 configure`."
-                )
-            );
+            println!("{}", text::uinput_write_failed(io_error(&e)));
             ready = false;
         }
     }
     let layouts = match desktop_layouts(cfg) {
         Ok(layouts) => layouts,
         Err(e) => {
-            println!(
-                "{} — {e}.",
-                tr(
-                    "Не удалось получить раскладки",
-                    "Could not read keyboard layouts"
-                )
-            );
+            println!("{} — {e}.", text::read_layouts_failed());
             gnome_fallback_diagnostics(cfg);
-            say(
-                "  Нужны минимум две раскладки XKB в сеансе X11 или GNOME на Wayland. В GNOME включите расширение командой `kbd53 extension`.",
-                "  Add at least two XKB layouts in X11 or GNOME on Wayland. On GNOME, run `kbd53 extension` to enable the extension.",
-            );
+            println!("{}", text::setup_add_layouts());
             ready = false;
             Vec::new()
         }
@@ -250,28 +162,15 @@ pub fn doctor(cfg: &Config) -> bool {
     let mut matched = false;
     for lang in &cfg.rules.dictionaries {
         match dictionary::source_summary(lang, &dirs) {
-            Some(mut source) => {
-                // Translate the leading label only. Paths may contain the same words.
-                if source.starts_with("built-in") {
-                    source.replace_range(.."built-in".len(), tr("встроенный", "built-in"));
-                }
-                println!("{} {lang} — {source}.", tr("Словарь", "Dictionary"));
+            Some(source) => {
+                println!("{} {lang} — {source}.", text::dictionary());
                 matched |= layouts.iter().any(|l| &l.language == lang);
             }
-            None => println!(
-                "{}",
-                tr_format!(
-                    "Словарь {lang} не найден. Автоисправление по словарю недоступно.",
-                    "No dictionary found for {lang}. Dictionary-based correction is unavailable."
-                )
-            ),
+            None => println!("{}", text::dictionary_missing(lang)),
         }
     }
     if !layouts.is_empty() && !matched {
-        say(
-            "Нет словарей для установленных раскладок. Проверьте список rules.dictionaries.",
-            "No dictionaries match the installed layouts. Check rules.dictionaries.",
-        );
+        println!("{}", text::dictionaries_mismatch());
         ready = false;
     }
     ready
@@ -281,23 +180,15 @@ fn id(args: &[&str]) -> Result<String, String> {
     let result = Command::new("id")
         .args(args)
         .output()
-        .map_err(|e| tr_format!("Не удалось запустить id — {e}", "Could not run id — {e}"))?;
+        .map_err(|e| text::identify_user_failed(io_error(&e)))?;
     if !result.status.success() {
-        return Err(tr_format!(
-            "Не удалось определить учётную запись — {}",
-            "Could not identify the user account — {}",
-            String::from_utf8_lossy(&result.stderr).trim()
+        return Err(text::account_unknown(
+            String::from_utf8_lossy(&result.stderr).trim(),
         ));
     }
     String::from_utf8(result.stdout)
         .map(|s| s.trim_end().to_owned())
-        .map_err(|_| {
-            tr(
-                "Не удалось прочитать ответ id в UTF-8",
-                "Could not read the output of id as UTF-8",
-            )
-            .into()
-        })
+        .map_err(|_| text::account_invalid().into())
 }
 
 fn sudo(args: &[&str], input: Option<&[u8]>) -> Result<(), String> {
@@ -306,51 +197,29 @@ fn sudo(args: &[&str], input: Option<&[u8]>) -> Result<(), String> {
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut child = cmd.spawn().map_err(|e| {
-        tr_format!(
-            "Не удалось запустить sudo — {e}",
-            "Could not run sudo — {e}"
-        )
-    })?;
+    let mut child = cmd.spawn().map_err(|e| text::sudo_failed(io_error(&e)))?;
     let written = match (input, child.stdin.take()) {
         (Some(data), Some(mut stdin)) => stdin.write_all(data),
-        (Some(_), None) => Err(io::Error::other(tr(
-            "канал ввода недоступен",
-            "standard input unavailable",
-        ))),
+        (Some(_), None) => Err(io::Error::other(text::stdin_unavailable())),
         _ => Ok(()),
     };
-    let status = child.wait().map_err(|e| {
-        tr_format!(
-            "Не удалось дождаться sudo — {e}",
-            "Could not wait for sudo to finish — {e}"
-        )
-    })?;
+    let status = child
+        .wait()
+        .map_err(|e| text::sudo_wait_failed(io_error(&e)))?;
     if !status.success() {
-        return Err(tr_format!(
-            "Команда sudo {} завершилась с ошибкой ({status})",
-            "sudo {} failed ({status})",
-            args[0]
-        ));
+        return Err(text::sudo_status(args[0], status));
     }
-    written.map_err(|e| {
-        tr_format!(
-            "Не удалось передать правило udev — {e}",
-            "Could not send the udev rule — {e}"
-        )
-    })
+    written.map_err(|e| text::udev_send_failed(io_error(&e)))
 }
 
 fn configure_uinput() -> Result<(), String> {
     match fs::symlink_metadata(RULE_PATH) {
         Ok(meta) => {
             if !meta.is_file()
-                || fs::read(RULE_PATH).map_err(|e| format!("{RULE_PATH} — {e}"))? != RULE
+                || fs::read(RULE_PATH).map_err(|e| format!("{RULE_PATH} — {}", io_error(&e)))?
+                    != RULE
             {
-                return Err(tr_format!(
-                    "В {RULE_PATH} уже есть другое правило. Файл оставлен без изменений.",
-                    "A different rule already exists at {RULE_PATH}. The file was left unchanged."
-                ));
+                return Err(text::udev_existing(RULE_PATH));
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -364,18 +233,10 @@ test -s "$tmp"
 chmod 0644 "$tmp"
 ln -T -- "$tmp" "$1"
 "#;
-            println!(
-                "{} {RULE_PATH}.",
-                tr("Устанавливаю правило", "Installing udev rule")
-            );
+            println!("{} {RULE_PATH}.", text::udev_install());
             sudo(&["sh", "-c", INSTALL, "kbd53", RULE_PATH], Some(RULE))?;
         }
-        Err(e) => {
-            return Err(tr_format!(
-                "Не удалось прочитать {RULE_PATH} — {e}",
-                "Could not read {RULE_PATH} — {e}"
-            ))
-        }
+        Err(e) => return Err(text::udev_read_failed(io_error(&e), RULE_PATH)),
     }
     sudo(&["udevadm", "control", "--reload"], None)?;
     sudo(
@@ -430,37 +291,19 @@ fn failure_hint(
     membership: impl FnOnce() -> InputGroup,
 ) -> &'static str {
     if matches!(keyboards, Ok(0)) {
-        return tr(
-            "Клавиатура не найдена. Подключите её и нажмите «Запустить».",
-            "No keyboard found. Connect a keyboard and click Start.",
-        );
+        return text::start_no_keyboard();
     }
     if matches!(&output, Err(e) if e.kind() == ErrorKind::NotFound) {
-        return tr(
-            "Нет /dev/uinput. Нажмите «Настроить» для загрузки модуля.",
-            "Missing /dev/uinput. Click Set up to load the module.",
-        );
+        return text::start_no_uinput();
     }
     if matches!(keyboards.and(output), Err(e) if e.kind() == ErrorKind::PermissionDenied) {
         return match membership() {
-            InputGroup::PendingRelogin => tr(
-                "Группа input ещё не активна. Полностью выйдите из сеанса и войдите снова.",
-                "The input group is pending. Sign out completely and sign back in.",
-            ),
-            InputGroup::Active => tr(
-                "Группа input активна, но доступа нет. Проверьте правила udev в «Диагностике».",
-                "Access denied with the input group active. Check udev rules and run Diagnostics.",
-            ),
-            InputGroup::Missing => tr(
-                "Нет доступа к устройствам ввода. Нажмите «Настроить» или выполните kbd53 configure.",
-                "Device access denied. Click Set up or run kbd53 configure.",
-            ),
+            InputGroup::PendingRelogin => text::start_relogin(),
+            InputGroup::Active => text::start_check_udev(),
+            InputGroup::Missing => text::start_no_access(),
         };
     }
-    tr(
-        "Не удалось запустить службу. Проверьте раскладки и откройте «Диагностику».",
-        "Could not start service. Check your keyboard layouts and open Diagnostics.",
-    )
+    text::start_failed()
 }
 
 /// Called only on an explicit request to configure device permissions.
@@ -468,32 +311,20 @@ fn failure_hint(
 pub fn configure_permissions() -> Result<bool, String> {
     let user = id(&["-un"])?;
     if user.is_empty() || user.starts_with('-') || user == "root" {
-        return Err(tr(
-            "Запустите `kbd53 configure` от обычного пользователя без sudo.",
-            "Run `kbd53 configure` as a regular user without sudo.",
-        )
-        .into());
+        return Err(text::setup_regular_user().into());
     }
     let need_keyboard = match keyboards() {
         Ok(0) => {
-            say(
-                "Клавиатура не найдена. После подключения выполните `kbd53 doctor`.",
-                "No keyboard found. Connect one and run `kbd53 doctor`.",
-            );
+            println!("{}", text::setup_no_keyboard());
             false
         }
         Ok(_) => false,
         Err(e) if e.kind() == ErrorKind::PermissionDenied => true,
-        Err(e) => {
-            return Err(tr_format!(
-                "Не удалось проверить /dev/input — {e}",
-                "Could not check /dev/input — {e}"
-            ))
-        }
+        Err(e) => return Err(text::setup_devices_failed(io_error(&e))),
     };
     let mut access = uinput();
     if matches!(&access, Err(e) if e.kind() == ErrorKind::NotFound) {
-        say("Загружаю модуль uinput.", "Loading the uinput module.");
+        println!("{}", text::setup_module());
         sudo(&["modprobe", "uinput"], None)?;
         // Let existing udev rules apply before deciding whether a new one
         // is necessary. A system without udev may still provide direct access.
@@ -508,39 +339,24 @@ pub fn configure_permissions() -> Result<bool, String> {
     }
     match access {
         Ok(()) if !need_keyboard => {
-            say(
-                "Дополнительные права на устройства не требуются.",
-                "No additional device permissions are needed.",
-            );
+            println!("{}", text::setup_ready());
             return Ok(false);
         }
         Err(e) if e.kind() != ErrorKind::PermissionDenied => {
-            return Err(tr_format!(
-                "Не удалось открыть /dev/uinput — {e}",
-                "Could not open /dev/uinput — {e}"
-            ));
+            return Err(text::setup_uinput_failed(io_error(&e)));
         }
         _ => {}
     }
 
     let group = input_group(&user, id)?;
     if group == InputGroup::Active {
-        return Err(tr(
-            "Группа input уже активна, но доступ к устройствам закрыт. Проверьте правила udev и выполните `kbd53 doctor`.",
-            "Device access is still denied with the input group active. Check the udev rules and run `kbd53 doctor`.",
-        ).into());
+        return Err(text::setup_denied().into());
     }
     if group == InputGroup::Missing {
-        println!("{}", tr_format!(
-            "Добавляю {user} в группу input. Она даёт доступ к событиям всех клавиатур, включая ввод паролей.",
-            "Adding {user} to the input group. This grants access to keystrokes from all keyboards, including passwords."
-        ));
+        println!("{}", text::setup_group(&user));
         sudo(&["usermod", "-aG", "input", &user], None)?;
     }
-    say(
-        "Полностью выйдите из сеанса и войдите снова, чтобы применить группу input. Затем выполните `kbd53 doctor`.",
-        "Log out completely and log back in to activate the input group. Then run `kbd53 doctor`.",
-    );
+    println!("{}", text::setup_login());
     Ok(true)
 }
 
@@ -570,10 +386,7 @@ mod tests {
         for (group, marker) in [
             (InputGroup::Missing, "kbd53 configure"),
             (InputGroup::Active, "udev"),
-            (
-                InputGroup::PendingRelogin,
-                tr("войдите снова", "sign back in"),
-            ),
+            (InputGroup::PendingRelogin, "sign back in"),
         ] {
             let denied = || io::Error::new(ErrorKind::PermissionDenied, "private");
             for hint in [
@@ -590,10 +403,10 @@ mod tests {
     fn other_startup_failures_skip_group_lookups() {
         let unused = || panic!("unexpected group check");
         let unplugged = failure_hint(Ok(0), Ok(()), unused);
-        assert!(unplugged.contains(tr("Клавиатура", "keyboard")));
+        assert!(unplugged.contains("keyboard"));
         let missing = failure_hint(Ok(1), Err(ErrorKind::NotFound.into()), unused);
         assert!(missing.contains("/dev/uinput"));
         let unknown = failure_hint(Ok(1), Ok(()), unused);
-        assert!(unknown.contains(tr("Диагностик", "Diagnostics")));
+        assert!(unknown.contains("Diagnostics"));
     }
 }

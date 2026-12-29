@@ -14,4 +14,5 @@ style = "warn"
 
 [dependencies]
 kbd53-core = { workspace = true }
+kbd53-i18n.workspace = true
 thiserror = { workspace = true }

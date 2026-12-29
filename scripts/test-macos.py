@@ -199,21 +199,23 @@ def check_info_plist(data, expected_version):
     if not isinstance(plist, dict):
         fail(f"{INFO_PLIST}: root element must be a dictionary")
 
+    locales = {p.stem for p in (ROOT / "crates/kbd53-i18n/locales").glob("*.toml")}
+    if not {"de", "en", "ru"} <= locales:
+        fail("Missing a required interface catalog")
     expected = {
         "CFBundleIdentifier": BUNDLE_ID,
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleLocalizations": sorted(locales),
         "LSMinimumSystemVersion": "12.0",
         "CFBundleExecutable": "kbd53-ui",
         "LSUIElement": True,
         "CFBundleShortVersionString": expected_version,
+        "CFBundleVersion": expected_version,
     }
     for key, value in expected.items():
         actual = plist.get(key)
         if type(actual) is not type(value) or actual != value:
             fail(f"{INFO_PLIST}: expected {key}={value!r}, got {actual!r}")
-
-    bundle_version = plist.get("CFBundleVersion")
-    if not isinstance(bundle_version, str) or not bundle_version.strip():
-        fail(f"{INFO_PLIST}: CFBundleVersion must be a non-empty string")
 
     if "CFBundlePackageType" in plist and plist["CFBundlePackageType"] != "APPL":
         fail(f"{INFO_PLIST}: expected CFBundlePackageType='APPL', got {plist['CFBundlePackageType']!r}")
@@ -244,6 +246,8 @@ def check_resources(zf, expected_version):
         fail(f"{NOTICES_FILE}: invalid UTF-8: {error}")
     if not notices_text.strip():
         fail(f"{NOTICES_FILE}: file is empty")
+    if "The Inter Project Authors" not in notices_text:
+        fail(f"{NOTICES_FILE}: missing Inter font notice")
 
 
 def read_cstring(buf, start, end):
@@ -725,7 +729,7 @@ def verify_archive(zip_path):
         print(f"PASS ZIP safety, CRC integrity and {BUNDLE} layout ({len(entries)} entries)")
 
         check_resources(zf, version)
-        print(f"PASS Info.plist ({version}), icon, license, notices and dictionaries")
+        print(f"PASS Info.plist ({version}), interface languages, icon, license, notices and dictionaries")
 
         info_plist_bytes = zf.read(INFO_PLIST)
         code_resources_bytes = zf.read(CODE_RESOURCES)

@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use kbd53_i18n::{tr, tr_format};
+use kbd53_i18n::text;
 use kbd53_platform::{AutoLaunch, PlatformError};
 
 const LABEL: &str = "io.github.kbd53.ui";
@@ -24,13 +24,9 @@ impl LoginItem {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
-            .ok_or_else(|| {
-                PlatformError::Unavailable(
-                    tr("Не задан абсолютный путь HOME", "Missing absolute HOME").into(),
-                )
-            })?;
+            .ok_or_else(|| PlatformError::Unavailable(text::mac_home_absolute().into()))?;
         let ui = std::env::current_exe()
-            .map_err(|e| PlatformError::io("resolve kbd53-ui", e))?
+            .map_err(|e| PlatformError::io(text::mac_resolve_ui(), e))?
             .with_file_name(UI);
         Ok(Self {
             home,
@@ -41,8 +37,8 @@ impl LoginItem {
 
     pub fn with_config(mut self, config: Option<&Path>) -> Result<Self, PlatformError> {
         if let Some(path) = config {
-            let path =
-                std::path::absolute(path).map_err(|e| PlatformError::io("resolve config", e))?;
+            let path = std::path::absolute(path)
+                .map_err(|e| PlatformError::io(text::platform_resolve_config(), e))?;
             xml_path(&path)?;
             self.config = Some(path);
         } else {
@@ -59,7 +55,7 @@ impl LoginItem {
                 Ok(meta) if !meta.is_dir() || !owned(&meta) => return Err(unmanaged()),
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(PlatformError::io("inspect LaunchAgents", e)),
+                Err(e) => return Err(PlatformError::io(text::platform_inspect_autostart(), e)),
             }
         }
         Ok(path.join(format!("{LABEL}.plist")))
@@ -72,13 +68,7 @@ fn owned(meta: &fs::Metadata) -> bool {
 }
 
 fn unmanaged() -> PlatformError {
-    PlatformError::PermissionDenied(
-        tr(
-            "Файл или каталог автозапуска macOS не принадлежит пользователю либо был изменён вручную",
-            "The macOS login item file or folder is not owned by this user or was modified manually",
-        )
-        .into(),
-    )
+    PlatformError::PermissionDenied(text::mac_login_modified().into())
 }
 
 fn xml_path(path: &Path) -> Result<String, PlatformError> {
@@ -90,11 +80,7 @@ fn xml_path(path: &Path) -> Result<String, PlatformError> {
                     .chars()
                     .any(|c| c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))
         })
-        .ok_or_else(|| {
-            PlatformError::Malformed(
-                tr("Недопустимый путь LaunchAgent", "Invalid LaunchAgent path").into(),
-            )
-        })?;
+        .ok_or_else(|| PlatformError::Malformed(text::mac_agent_path().into()))?;
     // These are element contents, never shell commands or XML attributes.
     Ok(text
         .replace('&', "&amp;")
@@ -130,13 +116,7 @@ fn plist(ui: &Path, config: Option<&Path>) -> Result<String, PlatformError> {
 "#
     );
     if body.len() as u64 > MAX_PLIST {
-        return Err(PlatformError::Malformed(
-            tr(
-                "Путь LaunchAgent слишком длинный",
-                "LaunchAgent path is too long",
-            )
-            .into(),
-        ));
+        return Err(PlatformError::Malformed(text::mac_agent_length().into()));
     }
     Ok(body)
 }
@@ -187,7 +167,7 @@ impl AutoLaunch for LoginItem {
     fn is_enabled(&self) -> Result<bool, PlatformError> {
         existing(&self.path()?)
             .map(|body| body.is_some())
-            .map_err(|e| PlatformError::io("inspect LaunchAgent", e))
+            .map_err(|e| PlatformError::io(text::platform_inspect_autostart(), e))
     }
 
     fn enable(&self) -> Result<(), PlatformError> {
@@ -196,21 +176,12 @@ impl AutoLaunch for LoginItem {
             .components()
             .any(|part| part.as_os_str() == "AppTranslocation")
         {
-            return Err(PlatformError::Unavailable(
-                tr(
-                    "Перенесите kbd53.app в «Программы» и откройте оттуда перед включением автозапуска.",
-                    "Move kbd53.app to Applications and open it from there before enabling launch at login.",
-                )
-                .into(),
-            ));
+            return Err(PlatformError::Unavailable(text::mac_move_app().into()));
         }
         let body = plist(&self.ui, self.config.as_deref())?;
         if !fs::metadata(&self.ui).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0) {
             let ui = self.ui.display();
-            return Err(PlatformError::Unavailable(tr_format!(
-                "{ui} не найден или не исполняемый",
-                "{ui} was not found or is not executable"
-            )));
+            return Err(PlatformError::Unavailable(text::mac_not_executable(&ui)));
         }
         let path = self.path()?;
         let save = || -> io::Result<()> {
@@ -229,16 +200,17 @@ impl AutoLaunch for LoginItem {
             }
             Ok(())
         };
-        save().map_err(|e| PlatformError::io("write LaunchAgent", e))
+        save().map_err(|e| PlatformError::io(text::platform_write_autostart(), e))
     }
 
     fn disable(&self) -> Result<(), PlatformError> {
         let path = self.path()?;
         if existing(&path)
-            .map_err(|e| PlatformError::io("inspect LaunchAgent", e))?
+            .map_err(|e| PlatformError::io(text::platform_inspect_autostart(), e))?
             .is_some()
         {
-            fs::remove_file(path).map_err(|e| PlatformError::io("remove LaunchAgent", e))?;
+            fs::remove_file(path)
+                .map_err(|e| PlatformError::io(text::platform_remove_autostart(), e))?;
         }
         Ok(())
     }
@@ -266,7 +238,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let item = fixture(&dir.path().join("AppTranslocation/UUID/d"));
         let err = item.enable().unwrap_err().to_string();
-        assert!(err.contains("Программы"));
+        assert!(err.contains("Applications"));
         assert!(!item.is_enabled().unwrap());
     }
 

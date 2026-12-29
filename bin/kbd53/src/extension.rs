@@ -3,7 +3,7 @@
 
 mod files;
 
-use kbd53_i18n::{tr, tr_format};
+use kbd53_i18n::{io_error, text};
 use std::io::{self, IsTerminal};
 use std::path::Path;
 use std::process::Command;
@@ -31,14 +31,7 @@ pub fn status() {
             .output()
         {
             if let Some(path) = active_path(&info.stdout) {
-                eprintln!(
-                    "{}",
-                    tr_format!(
-                        "GNOME загрузил расширение из {}",
-                        "GNOME loaded the extension from {}",
-                        path.display()
-                    )
-                );
+                eprintln!("{}", text::extension_loaded(path.display()));
             }
         }
     }
@@ -57,11 +50,7 @@ fn active_path(info: &[u8]) -> Option<&Path> {
 /// Returns `Ok(true)` when signing out and back in is required for Shell to load it.
 pub fn enable() -> Result<bool> {
     if !is_gnome() {
-        return Err(tr(
-            "Для включения расширения войдите в сеанс GNOME.",
-            "Sign in to a GNOME session to enable the extension.",
-        )
-        .into());
+        return Err(text::extension_login().into());
     }
     let changed = files::install()?;
     let live = set_enabled(true, !changed)?;
@@ -69,15 +58,9 @@ pub fn enable() -> Result<bool> {
     if relogin {
         // GNOME Shell can keep the previously loaded code even after a
         // successful enable call when switching between user and system paths.
-        println!("{}",tr("Выйдите из сеанса и войдите снова, чтобы GNOME загрузил актуальную версию расширения kbd53. Если значок не появился, проверьте, разрешены ли расширения GNOME.", "Sign out and back in to load the updated kbd53 extension. If its icon is missing, make sure GNOME extensions are allowed."));
+        println!("{}", text::extension_relogin());
     } else {
-        println!(
-            "{}",
-            tr(
-                "Расширение kbd53 включено. Если служба уже работала, перезапустите её.",
-                "The kbd53 extension is enabled. Restart the service if it was already running."
-            )
-        );
+        println!("{}", text::extension_enabled());
     }
     Ok(relogin)
 }
@@ -85,40 +68,18 @@ pub fn enable() -> Result<bool> {
 pub fn disable() -> Result<()> {
     if is_gnome() {
         if set_enabled(false, true)? {
-            println!(
-                "{}",
-                tr("Расширение kbd53 отключено.", "The kbd53 extension is off.")
-            );
+            println!("{}", text::extension_disabled());
         } else {
-            println!(
-                "{}",
-                tr(
-                    "После повторного входа в GNOME расширение kbd53 будет отключено.",
-                    "The kbd53 extension will turn off next time you sign in to GNOME."
-                )
-            );
+            println!("{}", text::extension_disable_pending());
         }
     } else {
-        println!("{}",tr("Сеанс GNOME не найден. Чтобы отключить расширение в настройках GNOME, повторите `kbd53 extension --disable` в этом сеансе.", "No GNOME session found. Run `kbd53 extension --disable` in GNOME to disable the extension there."));
+        println!("{}", text::extension_disable_no_session());
     }
     let user = files::user_path()?;
     if files::remove(&user)? {
-        println!(
-            "{}",
-            tr_format!(
-                "Пользовательская копия удалена из {}",
-                "Removed the user copy from {}",
-                user.display()
-            )
-        );
+        println!("{}", text::extension_removed(user.display()));
     } else {
-        println!(
-            "{}",
-            tr(
-                "Пользовательской копии расширения нет.",
-                "There is no user copy of the extension."
-            )
-        );
+        println!("{}", text::extension_no_copy());
     }
     Ok(())
 }
@@ -167,18 +128,9 @@ Gio.Settings.sync()
             action,
         ])
         .output()
-        .map_err(|e| {
-            tr_format!(
-                "Не удалось запустить Python для настройки GNOME — {e}",
-                "Could not run Python to configure GNOME. {e}"
-            )
-        })?;
+        .map_err(|e| text::extension_python(io_error(&e)))?;
     if !result.status.success() {
-        return Err(tr(
-            "Не удалось изменить настройки GNOME. Проверьте kbd53 в приложении «Расширения».",
-            "Could not update GNOME settings. Check kbd53 in the Extensions app.",
-        )
-        .into());
+        return Err(text::extension_settings_failed().into());
     }
     // sync() waits for the settings store, not Shell's change handler.
     // Give the running session time to start or unexport its D-Bus service

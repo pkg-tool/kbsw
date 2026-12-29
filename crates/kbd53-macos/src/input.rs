@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use kbd53_core::{EventKind, Layout, LayoutId, LayoutMap, RawKeyEvent};
-use kbd53_i18n::tr;
+use kbd53_i18n::text;
 use kbd53_platform::{InputInjector, InputSource, PlatformError};
 use objc2_core_foundation::{
     kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop, CFRunLoopRunResult,
@@ -19,9 +19,9 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventTapLocation,
     CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
-    CGPreflightListenEventAccess, CGPreflightPostEventAccess,
 };
 
+use crate::delivery::post_batches;
 use crate::keys::{load_shortcuts, typing_key, Keyboard};
 
 #[cfg(feature = "native-check")]
@@ -37,15 +37,29 @@ fn unavailable(reason: &str) -> PlatformError {
 }
 
 fn check_access() -> Result<(), PlatformError> {
-    if !CGPreflightListenEventAccess() || !CGPreflightPostEventAccess() {
+    unsafe extern "C" {
+        fn kbd53_access_granted() -> bool;
+    }
+    // SAFETY: this preflight has no arguments or retained state. It uses
+    // only non-prompting TCC queries, including Accessibility trust.
+    if !unsafe { kbd53_access_granted() } {
         return Err(PlatformError::PermissionDenied(
-            tr(
-                "Нужны разрешения macOS «Мониторинг ввода» и «Универсальный доступ»",
-                "macOS Input Monitoring and Accessibility permissions are required",
-            )
-            .into(),
+            text::mac_permissions_needed().into(),
         ));
     }
+    Ok(())
+}
+
+fn recover_tap(
+    reason: CGEventType,
+    preflight: impl FnOnce() -> Result<(), PlatformError>,
+    enable: impl FnOnce(),
+) -> Result<(), PlatformError> {
+    if reason != CGEventType::TapDisabledByTimeout {
+        return Err(unavailable(text::mac_tap_disabled()));
+    }
+    preflight()?;
+    enable();
     Ok(())
 }
 
@@ -139,9 +153,8 @@ impl Tap {
         ]
         .into_iter()
         .fold(0_u64, |mask, ty| mask | (1 << ty.0));
-        let run_loop = CFRunLoop::current().ok_or_else(|| {
-            unavailable(tr("Цикл событий Quartz недоступен", "No Quartz run loop"))
-        })?;
+        let run_loop =
+            CFRunLoop::current().ok_or_else(|| unavailable(text::mac_no_quartz_loop()))?;
         // SAFETY: this tap's only source runs on this thread. The borrow of
         // self outlives source removal and Mach port invalidation below.
         let port = unsafe {
@@ -154,18 +167,9 @@ impl Tap {
                 ptr::from_ref(self).cast_mut().cast(),
             )
         }
-        .ok_or_else(|| {
-            unavailable(tr(
-                "Не удалось создать перехватчик событий Quartz",
-                "Cannot create Quartz event tap",
-            ))
-        })?;
-        let source = CFMachPort::new_run_loop_source(None, Some(&port), 0).ok_or_else(|| {
-            unavailable(tr(
-                "Не удалось подключить перехватчик событий Quartz",
-                "Cannot schedule Quartz event tap",
-            ))
-        })?;
+        .ok_or_else(|| unavailable(text::mac_tap_create()))?;
+        let source = CFMachPort::new_run_loop_source(None, Some(&port), 0)
+            .ok_or_else(|| unavailable(text::mac_tap_schedule()))?;
         // SAFETY: CoreFoundation provides this immutable process-lifetime constant.
         let mode = unsafe { kCFRunLoopDefaultMode };
         run_loop.add_source(Some(&source), mode);
@@ -179,17 +183,12 @@ impl Tap {
                 // Bound shutdown latency even when the keyboard is idle.
                 let status = CFRunLoop::run_in_mode(mode, 0.1, true);
                 match self.disabled.take() {
-                    Some(CGEventType::TapDisabledByTimeout) => {
-                        if let Err(error) = check_access() {
+                    Some(reason) => {
+                        if let Err(error) = recover_tap(reason, check_access, || {
+                            CGEvent::tap_enable(&port, true);
+                        }) {
                             break Err(error);
                         }
-                        CGEvent::tap_enable(&port, true);
-                    }
-                    Some(_) => {
-                        break Err(unavailable(tr(
-                            "Перехватчик событий Quartz отключён системой или пользователем",
-                            "Quartz event tap disabled by user",
-                        )));
                     }
                     None if status == CFRunLoopRunResult::HandledSource => continue,
                     None => {}
@@ -199,17 +198,11 @@ impl Tap {
                     CFRunLoopRunResult::Finished | CFRunLoopRunResult::Stopped
                 ) || !CGEvent::tap_is_enabled(&port)
                 {
-                    break Err(unavailable(tr(
-                        "Перехватчик событий Quartz остановлен",
-                        "Quartz event tap stopped",
-                    )));
+                    break Err(unavailable(text::mac_tap_stopped()));
                 }
             }
         } else {
-            Err(unavailable(tr(
-                "Не удалось включить перехватчик событий Quartz",
-                "Cannot enable Quartz event tap",
-            )))
+            Err(unavailable(text::mac_tap_enable()))
         };
         run_loop.remove_source(Some(&source), mode);
         port.invalidate();
@@ -230,8 +223,14 @@ unsafe extern "C-unwind" fn callback(
         ty,
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
-        tap.disabled.set(Some(ty));
+        // A timeout must not erase a user's request to disable the tap.
+        if tap.disabled.get() != Some(CGEventType::TapDisabledByUserInput) {
+            tap.disabled.set(Some(ty));
+        }
         tap.reset();
+        return event.as_ptr();
+    }
+    if tap.disabled.get().is_some() {
         return event.as_ptr();
     }
     // SAFETY: Quartz lends the event for this callback. We never retain it.
@@ -258,15 +257,7 @@ impl MacInput {
         let worker = thread::Builder::new()
             .name("kbd53-quartz".into())
             .spawn(move || tap.run(&stopping, ready))
-            .map_err(|e| {
-                PlatformError::io(
-                    tr(
-                        "запуск перехватчика событий Quartz",
-                        "start Quartz event tap",
-                    ),
-                    e,
-                )
-            })?;
+            .map_err(|e| PlatformError::io(text::mac_tap_start(), e))?;
         let mut input = Self {
             events,
             stop,
@@ -284,10 +275,7 @@ impl MacInput {
                 return error;
             }
         }
-        unavailable(tr(
-            "Поток событий Quartz завершился",
-            "Quartz event thread exited",
-        ))
+        unavailable(text::mac_thread_exit())
     }
 }
 
@@ -310,14 +298,20 @@ impl Drop for MacInput {
     }
 }
 
-pub struct MacInjector {
+pub(crate) struct MacInjector {
     map: Option<LayoutMap>,
+    can_write: Box<dyn Fn() -> bool + Send>,
 }
 
 impl MacInjector {
-    pub fn open() -> Result<Self, PlatformError> {
+    pub(crate) fn open(
+        can_write: impl Fn() -> bool + Send + 'static,
+    ) -> Result<Self, PlatformError> {
         check_access()?;
-        Ok(Self { map: None })
+        Ok(Self {
+            map: None,
+            can_write: Box::new(can_write),
+        })
     }
 }
 
@@ -336,12 +330,8 @@ fn key_pair(
     let mut buffer = [0; 2];
     let units = ch.encode_utf16(&mut buffer);
     for down in [true, false] {
-        let event = CGEvent::new_keyboard_event(Some(source), code, down).ok_or_else(|| {
-            unavailable(tr(
-                "Не удалось создать событие клавиатуры Quartz",
-                "Cannot allocate Quartz keyboard event",
-            ))
-        })?;
+        let event = CGEvent::new_keyboard_event(Some(source), code, down)
+            .ok_or_else(|| unavailable(text::mac_event_failed()))?;
         CGEvent::set_flags(Some(&event), flags);
         CGEvent::set_integer_value_field(
             Some(&event),
@@ -366,7 +356,7 @@ fn replacement_events(
     text: &str,
 ) -> Result<Vec<CFRetained<CGEvent>>, PlatformError> {
     if text.is_empty() {
-        return Err(unavailable(tr("Пустое исправление", "Empty correction")));
+        return Err(unavailable(text::empty_correction()));
     }
     let mut events = Vec::new();
     for _ in 0..count {
@@ -375,12 +365,8 @@ fn replacement_events(
         key_pair(&mut events, source, 0x33, false, '\x7f')?;
     }
     for ch in text.chars() {
-        let (code, shift) = typing_key(map, ch).ok_or_else(|| {
-            unavailable(tr(
-                "Раскладка клавиатуры изменилась",
-                "Keyboard layout changed",
-            ))
-        })?;
+        let (code, shift) =
+            typing_key(map, ch).ok_or_else(|| unavailable(text::input_layout_changed()))?;
         key_pair(&mut events, source, code, shift, ch)?;
     }
     Ok(events)
@@ -396,13 +382,7 @@ impl InputInjector for MacInjector {
 
     fn validate_text(&self, layout: &Layout, text: &str) -> Result<(), PlatformError> {
         if text.is_empty() || !text.chars().all(|ch| typing_key(&layout.map, ch).is_some()) {
-            return Err(PlatformError::Unsupported(
-                tr(
-                    "Символы отсутствуют в раскладке клавиатуры",
-                    "Text outside keyboard layout",
-                )
-                .into(),
-            ));
+            return Err(PlatformError::Unsupported(text::input_unsupported().into()));
         }
         Ok(())
     }
@@ -412,47 +392,37 @@ impl InputInjector for MacInjector {
         count: u32,
         text: &str,
         check_input: &dyn Fn() -> Result<(), PlatformError>,
+        _check_field: &mut dyn FnMut() -> Result<(), PlatformError>,
     ) -> Result<(), PlatformError> {
-        let map = self.map.as_ref().ok_or_else(|| {
-            unavailable(tr(
-                "Раскладка клавиатуры не определена",
-                "No keyboard layout",
-            ))
-        })?;
-        let source = CGEventSource::new(CGEventSourceStateID::Private).ok_or_else(|| {
-            unavailable(tr(
-                "Не удалось создать источник событий Quartz",
-                "Cannot create Quartz keyboard source",
-            ))
-        })?;
+        let map = self
+            .map
+            .as_ref()
+            .ok_or_else(|| unavailable(text::input_no_layout()))?;
+        let source = CGEventSource::new(CGEventSourceStateID::Private)
+            .ok_or_else(|| unavailable(text::mac_source_create()))?;
         CGEventSource::set_local_events_suppression_interval(Some(&source), 0.0);
         let events = replacement_events(&source, map, count, text)?;
-        check_access()?;
-        let held = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
-        if held.intersects(
-            CGEventFlags::MaskShift
-                | CGEventFlags::MaskAlphaShift
-                | CGEventFlags::MaskControl
-                | CGEventFlags::MaskAlternate
-                | CGEventFlags::MaskCommand,
-        ) {
-            return Err(unavailable(tr(
-                "Во время исправления удерживалась клавиша-модификатор",
-                "Modifier held during correction",
-            )));
-        }
-        // Give the receiving app time to drain long replacements. Never split
-        // a key pair or delay short corrections on the normal typing path.
-        for (index, batch) in events.chunks(32).enumerate() {
-            if index != 0 {
-                thread::sleep(Duration::from_micros(500));
+        // This native probe validates the field, generation, secure input
+        // and keyboard source together, including before the first batch.
+        let ready = || {
+            if !(self.can_write)() {
+                return Err(unavailable(text::input_context_changed()));
             }
-            check_input()?;
-            for event in batch {
-                CGEvent::post(SESSION, Some(event));
+            let held = CGEventSource::flags_state(CGEventSourceStateID::HIDSystemState);
+            if held.intersects(
+                CGEventFlags::MaskShift
+                    | CGEventFlags::MaskAlphaShift
+                    | CGEventFlags::MaskControl
+                    | CGEventFlags::MaskAlternate
+                    | CGEventFlags::MaskCommand,
+            ) {
+                return Err(unavailable(text::input_modifier()));
             }
-        }
-        Ok(())
+            Ok(())
+        };
+        post_batches(&events, ready, check_input, |event| {
+            CGEvent::post(SESSION, Some(event));
+        })
     }
 }
 

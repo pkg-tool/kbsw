@@ -6,16 +6,23 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::thread::{self, JoinHandle};
 
-pub(super) struct Watch {
+pub(crate) struct Watch {
     listener: Option<(UnixStream, JoinHandle<()>)>,
 }
 
 impl Watch {
     /// The drain callback owns the connection, consumes any queued
     /// messages and returns false on disconnect.
-    pub(super) fn start(
+    pub(super) fn start(fd: RawFd, drain: impl FnMut() -> bool + Send + 'static) -> Option<Self> {
+        Self::start_with_disconnect(fd, drain, || {})
+    }
+
+    /// Also report a broken connection, including a hangup without data.
+    /// Dropping the watch intentionally does not trigger the callback.
+    pub(crate) fn start_with_disconnect(
         fd: RawFd,
         mut drain: impl FnMut() -> bool + Send + 'static,
+        disconnected: impl FnOnce() + Send + 'static,
     ) -> Option<Self> {
         let (stop, wake) = UnixStream::pair().ok()?;
         let worker = thread::Builder::new()
@@ -34,13 +41,14 @@ impl Watch {
                     {
                         continue;
                     }
-                    if result < 0
-                        || sockets[1].revents != 0
-                        || sockets[0].revents & libc::POLLIN == 0
-                    {
+                    if sockets[1].revents != 0 {
+                        return;
+                    }
+                    if result < 0 || sockets[0].revents & libc::POLLIN == 0 {
                         break;
                     }
                 }
+                disconnected();
             })
             .ok()?;
         Some(Self {
@@ -54,6 +62,38 @@ impl Drop for Watch {
         if let Some((stop, worker)) = self.listener.take() {
             drop(stop);
             let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn a_lost_connection_notifies_once_and_normal_shutdown_stays_quiet() {
+        for lost in [false, true] {
+            let (mut client, peer) = UnixStream::pair().unwrap();
+            client.set_nonblocking(true).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let watch = Watch::start_with_disconnect(
+                client.as_raw_fd(),
+                move || match client.read(&mut [0]) {
+                    Ok(n) => n != 0,
+                    Err(e) => e.kind() == io::ErrorKind::WouldBlock,
+                },
+                move || tx.send(()).unwrap(),
+            )
+            .unwrap();
+            if lost {
+                drop(peer);
+                rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
+            drop(watch);
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         }
     }
 }

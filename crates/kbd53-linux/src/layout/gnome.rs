@@ -14,7 +14,7 @@ use dbus::blocking::stdintf::org_freedesktop_dbus::{Properties, RequestNameReply
 use dbus::blocking::{Connection, SyncConnection};
 use dbus::channel::{BusType, Channel, Sender};
 use kbd53_core::{Layout, LayoutId};
-use kbd53_i18n::{tr, tr_format};
+use kbd53_i18n::text;
 use kbd53_platform::layout::LayoutMemory;
 use kbd53_platform::window::{Focus, Selection, SelectionGesture, Shortcuts};
 use kbd53_platform::{ActiveAppObserver, AppId, InputInjector, LayoutController, PlatformError};
@@ -35,7 +35,6 @@ const TIMEOUT: Duration = Duration::from_millis(150);
 // A menu opening can stall the Shell main loop. Only the background
 // focus poll and click identification can afford to wait through it.
 const PANEL_TIMEOUT: Duration = Duration::from_millis(400);
-const BRIDGE_HELP: &str = "enable the kbd53 GNOME extension and restart kbd53d";
 
 type LayoutSettings = (Vec<(String, String)>, Vec<String>);
 
@@ -111,10 +110,8 @@ fn event_times<const N: usize>(events: [Instant; N]) -> Result<[u64; N], Platfor
     };
     // SAFETY: ts is an initialized, writable clock_gettime output.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
-        return Err(PlatformError::io(
-            "monotonic clock",
-            std::io::Error::last_os_error(),
-        ));
+        let error = std::io::Error::last_os_error();
+        return Err(PlatformError::io(text::input_monotonic_clock(), error));
     }
     let micros = ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000;
     Ok(events.map(|t| micros.saturating_sub(now.saturating_duration_since(t).as_micros() as u64)))
@@ -161,7 +158,7 @@ impl Shell {
             .map_err(unavailable)?;
         if !accepted {
             return Err(PlatformError::Unavailable(
-                "GNOME declined the switch, check focus and input sources".into(),
+                text::input_gnome_declined().into(),
             ));
         }
         Ok(())
@@ -181,9 +178,7 @@ impl Shell {
                 "Selection",
                 (expected, start, end, gesture.key.is_none()),
             )
-            .map_err(|_| {
-                PlatformError::Unavailable("GNOME could not verify the selection".into())
-            })?;
+            .map_err(|_| PlatformError::Unavailable(text::input_gnome_verify().into()))?;
         if x11 {
             // Xwayland clients bypass Shell's Wayland input method.
             if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
@@ -208,14 +203,16 @@ impl Shell {
             return Ok(None);
         }
         if !text.is_empty() && !super::primary::valid_text(&text) {
-            return Err(PlatformError::Unavailable("invalid GNOME selection".into()));
+            return Err(PlatformError::Unavailable(
+                text::input_gnome_invalid().into(),
+            ));
         }
         super::atspi::verify(Selection { text, token }, true)
     }
 }
 
 fn unavailable(e: dbus::Error) -> PlatformError {
-    PlatformError::Unavailable(format!("desktop D-Bus: {e}"))
+    PlatformError::Unavailable(text::platform_dbus(e))
 }
 
 struct Window {
@@ -267,8 +264,11 @@ fn listen(bus: Connection, received: impl Fn(dbus::Message) + Send + 'static) ->
 }
 
 impl Window {
-    fn read_context(&self, timeout: Duration) -> Result<(Focus, Option<String>), PlatformError> {
-        if let Some(session) = &self.session {
+    fn read_context(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(Focus, Option<String>), PlatformError> {
+        if let Some(session) = &mut self.session {
             if !session.active()? {
                 return Ok((anonymous_focus(0), None));
             }
@@ -327,6 +327,12 @@ impl ActiveAppObserver for Window {
             Control::Shortcut { ibus, .. } => ibus.watch(notify),
         };
         self.focus_watch.is_some()
+    }
+
+    fn watch_session(&mut self, notify: Box<dyn Fn() + Send + Sync>) -> bool {
+        self.session
+            .as_mut()
+            .is_some_and(|session| session.watch(notify))
     }
 
     fn has_panel(&self) -> bool {
@@ -422,6 +428,34 @@ impl ActiveAppObserver for Window {
             self.connect_primary();
         }
         self.context().map(|(focus, _)| focus)
+    }
+
+    fn typing_matches(
+        &mut self,
+        focus: &Focus,
+        length: usize,
+        minimum: usize,
+        from_start: bool,
+        last_press: Instant,
+    ) -> Result<Option<bool>, PlatformError> {
+        let Control::Shell(shell) = &self.control else {
+            return Ok(None);
+        };
+        let [when] = event_times([last_press])?;
+        let reply: Result<(bool, bool), _> =
+            shell.session.with_proxy(SHELL, PATH, TIMEOUT).method_call(
+                BRIDGE,
+                "TypingMatches",
+                (focus.token, length as u32, minimum as u32, from_start, when),
+            );
+        match reply {
+            Ok((available, matched)) => Ok(available.then_some(matched)),
+            // Older extensions offer only focus and layout information.
+            Err(e) if e.name() == Some("org.freedesktop.DBus.Error.UnknownMethod") => Ok(None),
+            Err(_) => Err(PlatformError::Unavailable(
+                text::input_gnome_verify().into(),
+            )),
+        }
     }
 
     fn selection(
@@ -524,33 +558,34 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
     let layouts = build_layouts(&sources);
     validate_sources(sources.len(), layouts.len(), shell.is_some())?;
     let toggle_keys = toggle_keycodes_from_options(&options);
-    let session = Session::open();
+    let session = Session::open()?;
     let legacy_ibus = !ibus_follows_xkb();
     let (control, method) = if let Some(bridge) = shell {
         (Control::Shell(bridge), "GNOME Shell")
     } else {
         if legacy_ibus {
-            return Err(PlatformError::Unavailable(tr(
-                "Не удалось подтвердить, что эта версия GNOME передаёт активную раскладку в IBus. Включите расширение командой kbd53 extension и перезапустите службу.",
-                "Cannot verify that this version of GNOME reports the active keyboard to IBus. Run kbd53 extension and restart the service.",
-            ).into()));
+            return Err(PlatformError::Unavailable(
+                text::gnome_unknown_version().into(),
+            ));
         }
         if session.is_none() {
-            return Err(PlatformError::Unavailable(format!(
-                "cannot verify active session; {BRIDGE_HELP}"
+            return Err(PlatformError::Unavailable(text::platform_gnome_session(
+                text::gnome_restart_command(),
             )));
         }
         let bindings = gsettings_get("org.gnome.desktop.wm.keybindings", "switch-input-source")?;
         let keys = shortcut(&toggle_keys, &bindings).ok_or_else(|| {
-            PlatformError::Unavailable(format!(
-                "no supported GNOME switching shortcut; {BRIDGE_HELP}"
-            ))
+            PlatformError::Unavailable(text::platform_gnome_shortcut(text::gnome_restart_command()))
         })?;
         let ibus = Arc::new(field::InputContext::connect()?);
         (Control::Shortcut { ibus, keys }, "GNOME shortcut + IBus")
     };
     monitor.check()?;
     Ok(Desktop {
+        session: session
+            .as_ref()
+            .map(Session::access)
+            .unwrap_or_else(crate::SessionAccess::unmanaged),
         window: Box::new(Window {
             control: control.clone(),
             legacy_ibus,
@@ -572,24 +607,17 @@ fn build(shell: Option<Shell>) -> Result<Desktop, PlatformError> {
 fn validate_sources(total: usize, usable: usize, extension: bool) -> Result<(), PlatformError> {
     if !extension && (total != 2 || usable != 2) {
         let help = if usable >= 2 {
-            tr(
-                "Включите расширение командой kbd53 extension и перезапустите kbd53d.",
-                "Run kbd53 extension and restart kbd53d.",
-            )
+            text::gnome_restart_command()
         } else {
-            tr(
-                "Настройте две поддерживаемые раскладки XKB в параметрах клавиатуры GNOME.",
-                "Add two supported XKB layouts in GNOME Settings → Keyboard.",
-            )
+            text::gnome_add_supported()
         };
-        return Err(PlatformError::Unavailable(tr_format!(
-            "GNOME без расширения требует ровно две раскладки XKB. Всего источников — {total}, доступно XKB — {usable}. IBus не подтверждает переключение на произвольную раскладку. {help}",
-            "GNOME without the extension requires exactly two XKB layouts. Found {usable} usable XKB layouts among {total} input sources. IBus alone cannot confirm the selected layout. {help}"
-        )));
+        return Err(PlatformError::Unavailable(
+            text::gnome_extension_requirement(help, total, usable),
+        ));
     }
     if usable < 2 {
         return Err(PlatformError::Unavailable(
-            "add at least two usable XKB input sources in GNOME Settings → Keyboard".into(),
+            text::gnome_two_layouts().trim().into(),
         ));
     }
     Ok(())
@@ -661,11 +689,7 @@ impl LayoutController for GnomeLayoutController {
             .iter()
             .find(|l| l.display_name == code)
             .map(|l| l.id)
-            .ok_or_else(|| {
-                PlatformError::Unavailable(
-                    "input source is changing or is not a configured XKB layout".into(),
-                )
-            })
+            .ok_or_else(|| PlatformError::Unavailable(text::platform_gnome_source().into()))
     }
 
     fn switch_to(
@@ -674,20 +698,23 @@ impl LayoutController for GnomeLayoutController {
         window: u64,
         keyboard: &mut dyn InputInjector,
     ) -> Result<(), PlatformError> {
-        let target =
-            self.layouts.iter().find(|l| l.id == id).ok_or_else(|| {
-                PlatformError::Malformed(format!("unknown input source {}", id.0))
-            })?;
+        let target = self
+            .layouts
+            .iter()
+            .find(|l| l.id == id)
+            .ok_or_else(|| PlatformError::Malformed(text::input_unknown_source(id.0)))?;
         match &self.control {
             Control::Shell(shell) => shell.activate(&target.display_name, window),
             Control::Shortcut { keys, ibus } => {
                 if window == 0 || ibus.token() != window {
-                    return Err(PlatformError::Unavailable("input context changed".into()));
+                    return Err(PlatformError::Unavailable(
+                        text::input_context_changed().into(),
+                    ));
                 }
                 if self.current()? == id {
                     // A stale pre-toggle reading must never justify a blind flip.
                     return Err(PlatformError::Unavailable(
-                        "IBus and the tracked input source disagree".into(),
+                        text::input_ibus_mismatch().into(),
                     ));
                 }
                 keyboard.shortcut(keys)
@@ -711,11 +738,11 @@ fn ibus_address() -> Result<String, PlatformError> {
     let address = Command::new("ibus")
         .arg("address")
         .output()
-        .map_err(|e| PlatformError::io("run ibus address", e))?;
+        .map_err(|e| PlatformError::io(text::platform_run_ibus(), e))?;
     let addr = String::from_utf8_lossy(&address.stdout);
     if !address.status.success() || !addr.trim().starts_with("unix:") || addr.contains(';') {
-        return Err(PlatformError::Unavailable(format!(
-            "no local IBus connection; {BRIDGE_HELP}"
+        return Err(PlatformError::Unavailable(text::platform_ibus_connection(
+            text::gnome_restart_command(),
         )));
     }
     Ok(addr.trim().to_owned())
@@ -747,7 +774,7 @@ fn ibus_source(bus: &SyncConnection) -> Result<String, PlatformError> {
         .and_then(RefArg::as_str)
         .and_then(xkb_code_from_engine)
         .ok_or_else(|| {
-            PlatformError::Unavailable(format!("no active IBus XKB engine; {BRIDGE_HELP}"))
+            PlatformError::Unavailable(text::platform_ibus_engine(text::gnome_restart_command()))
         })
 }
 
@@ -797,16 +824,17 @@ fn gsettings_get(schema: &str, key: &str) -> Result<String, PlatformError> {
     let out = Command::new(exe)
         .args(["get", schema, key])
         .output()
-        .map_err(|e| PlatformError::io("spawn gsettings get", e))?;
+        .map_err(|e| PlatformError::io(text::platform_run_gsettings(), e))?;
     if !out.status.success() {
-        return Err(PlatformError::Unavailable(format!(
-            "gsettings get {schema} {key} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+        return Err(PlatformError::Unavailable(text::platform_gsettings_failed(
+            String::from_utf8_lossy(&out.stderr),
+            key,
+            schema,
         )));
     }
     String::from_utf8(out.stdout)
         .map(|s| s.trim().to_string())
-        .map_err(|e| PlatformError::Malformed(format!("gsettings stdout not utf-8: {e}")))
+        .map_err(|e| PlatformError::Malformed(text::platform_gsettings_utf8(e)))
 }
 
 /// Parse the result of `gsettings get ... sources`.
@@ -819,7 +847,7 @@ fn parse_sources(raw: &str) -> Result<Vec<(String, String)>, PlatformError> {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .ok_or_else(|| {
-            PlatformError::Malformed(format!("input-sources sources: not a list: {raw:?}"))
+            PlatformError::Malformed(text::platform_sources_list(format_args!("{raw:?}")))
         })?;
 
     let mut out = Vec::new();
@@ -853,11 +881,13 @@ fn parse_tuple(s: &str) -> Result<(String, String), PlatformError> {
     let inner = s
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
-        .ok_or_else(|| PlatformError::Malformed(format!("not a tuple: {s:?}")))?;
+        .ok_or_else(|| {
+            PlatformError::Malformed(text::platform_sources_tuple(format_args!("{s:?}")))
+        })?;
     let parts: Vec<&str> = inner.splitn(2, ',').collect();
     if parts.len() != 2 {
-        return Err(PlatformError::Malformed(format!(
-            "tuple needs 2 parts: {s:?}"
+        return Err(PlatformError::Malformed(text::platform_sources_pair(
+            format_args!("{s:?}"),
         )));
     }
     let ty = unquote(parts[0].trim())?;
@@ -873,8 +903,8 @@ fn unquote(s: &str) -> Result<String, PlatformError> {
     if let Some(stripped) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         return Ok(stripped.to_string());
     }
-    Err(PlatformError::Malformed(format!(
-        "not a quoted string: {s:?}"
+    Err(PlatformError::Malformed(text::platform_sources_quotes(
+        format_args!("{s:?}"),
     )))
 }
 

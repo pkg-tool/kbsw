@@ -1,35 +1,41 @@
 //! Common error type for the platform layer.
 
+use kbd53_i18n::{io_error, text};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
     /// Physical input arrived during preflight, before any text was sent.
     /// An interrupted write must never return this retryable error.
-    #[error("input queued before correction")]
+    #[error("{}", text::input_queued())]
     InputQueued,
+
+    /// A temporary error before a switch or write. The original edit was
+    /// revalidated and remains available for an explicit retry.
+    #[error(transparent)]
+    BeforeWrite(Box<PlatformError>),
 
     /// The desktop no longer matches the ordered maps captured at startup.
     #[error("{0}")]
     LayoutsChanged(String),
 
-    #[error("permission denied: {0}")]
+    #[error("{}", text::platform_permission_denied(.0))]
     PermissionDenied(String),
 
-    #[error("not supported on this platform: {0}")]
+    #[error("{}", text::platform_unsupported(.0))]
     Unsupported(String),
 
-    #[error("backend unavailable: {0}")]
+    #[error("{}", text::platform_unavailable(.0))]
     Unavailable(String),
 
-    #[error("i/o error during {context}: {source}")]
+    #[error("{}", text::platform_io(.context, io_error(.source)))]
     Io {
         context: String,
         #[source]
         source: std::io::Error,
     },
 
-    #[error("malformed input from system: {0}")]
+    #[error("{}", text::platform_malformed(.0))]
     Malformed(String),
 
     #[error("{0}")]
