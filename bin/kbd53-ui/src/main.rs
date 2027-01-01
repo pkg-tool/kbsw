@@ -119,6 +119,7 @@ fn main() -> eframe::Result {
                 busy: false,
                 focused: false,
                 editing: false,
+                layouts_open: false,
                 sample: String::new(),
                 editor: None,
                 system_page: false,
@@ -149,6 +150,7 @@ struct Settings {
     busy: bool,
     focused: bool,
     editing: bool,
+    layouts_open: bool,
     sample: String,
     editor: Option<Box<editor::Editor>>,
     system_page: bool,
@@ -227,6 +229,16 @@ impl Settings {
                     self.system_page = false;
                     self.editor = Some(editor);
                 }
+                Some(editor::Event::Layouts(snapshot)) => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.apply_layouts(*snapshot);
+                    }
+                }
+                Some(editor::Event::ActiveLayout(current)) => {
+                    if let Some(editor) = &mut self.editor {
+                        editor.set_active(current);
+                    }
+                }
                 Some(editor::Event::Saved) => {
                     after_save = self.editor.take().and_then(|e| e.discard);
                 }
@@ -251,6 +263,7 @@ impl Settings {
                 if editor.review.as_ref().map(|(id, _)| *id) != offer {
                     editor.review = None;
                 }
+                editor.sync_active_layout(self.state.status.as_ref());
             }
             if update.completed {
                 self.busy = false;
@@ -312,5 +325,13 @@ impl eframe::App for Settings {
             self.editing = editing;
             self.send(Action::Editing(editing));
         }
+        let layouts_open = self
+            .editor
+            .as_ref()
+            .is_some_and(|e| e.page == editor::Page::Layouts);
+        if self.layouts_open && !layouts_open {
+            self.send(Action::LayoutsClosed);
+        }
+        self.layouts_open = layouts_open;
     }
 }

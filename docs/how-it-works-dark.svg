@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="240" viewBox="0 0 840 240" role="img" aria-labelledby="title desc">
+  <title id="title">How kbd53 fixes text typed in the wrong keyboard layout</title>
+  <desc id="desc">Type ghbdtn on the US keyboard. Space corrects the word to привет and switches to Russian. Undo restores ghbdtn and the US keyboard. A dot marks the space.</desc>
+  <defs>
+    <linearGradient id="kbd53-logo-d" x1="0" y1="0" x2="0.4" y2="1">
+      <stop stop-color="#3784ff"/>
+      <stop offset="1" stop-color="#2451cc"/>
+    </linearGradient>
+    <linearGradient id="kbd53-bg-d" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#151923"/>
+      <stop offset="1" stop-color="#10131b"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="836" height="236" rx="16" fill="url(#kbd53-bg-d)" stroke="#293142" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(24,18)">
+    <rect x="0" y="1" width="28" height="27" rx="7" fill="#163a9e"/>
+    <rect x="0" y="0" width="28" height="26" rx="7" fill="url(#kbd53-logo-d)"/>
+    <g fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7 9.5H21L17.5 6M21 9.5L17.5 13" stroke="#ffffff"/>
+      <path d="M21 16.5H7L10.5 13M7 16.5L10.5 20" stroke="#92f0e2"/>
+    </g>
+  </g>
+  <text x="62" y="37" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="600">One word, two layouts</text>
+  <rect x="596" y="19" width="220" height="26" rx="13" fill="#1d2332" stroke="#303a4f"/>
+  <text x="706" y="36" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="500">A dot marks the space</text>
+  <line x1="24" y1="60" x2="816" y2="60" stroke="#252d3e"/>
+
+  <!-- Step 1: Typed on wrong layout -->
+  <rect x="24" y="78" width="234" height="142" rx="12" fill="#191e29" stroke="#2c3548"/>
+  <circle cx="46" cy="100" r="10" fill="#252c3c"/>
+  <text x="46" y="104" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">1</text>
+  <text x="64" y="104" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600">You type</text>
+  <rect x="40" y="120" width="202" height="46" rx="9" fill="#12161f" stroke="#39445c" stroke-width="1.25"/>
+  <text x="54" y="150" fill="#f1f5f9" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="24" font-weight="600">ghbdtn</text>
+  <line x1="145" y1="131" x2="145" y2="155" stroke="#5b9aff" stroke-width="2" stroke-linecap="round"/>
+  <rect x="40" y="181" width="38" height="24" rx="6" fill="#252d3e" stroke="#3b475f"/>
+  <text x="59" y="197" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">US</text>
+  <text x="86" y="197" fill="#a6b2c6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">English active</text>
+
+  <!-- Transition: Space -->
+  <rect x="266" y="114" width="56" height="28" rx="6" fill="#0c0f15"/>
+  <rect x="266" y="111" width="56" height="27" rx="6" fill="#242b3a" stroke="#475569" stroke-width="1.25"/>
+  <text x="294" y="129" text-anchor="middle" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">Space</text>
+  <path d="M272 155H316M310 149L316 155L310 161" fill="none" stroke="#5b9aff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 2: Corrected + layout switched -->
+  <rect x="330" y="78" width="248" height="142" rx="12" fill="#182135" stroke="#4c8bf5" stroke-width="1.75"/>
+  <circle cx="352" cy="100" r="10" fill="#2b63e6"/>
+  <text x="352" y="104" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">2</text>
+  <text x="370" y="104" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600">Auto-correct</text>
+  <rect x="346" y="120" width="216" height="46" rx="9" fill="#121a2b" stroke="#4c8bf5" stroke-width="1.25"/>
+  <rect x="354" y="126" width="101" height="34" rx="6" fill="#22355c"/>
+  <text x="360" y="150" fill="#f8fafc" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="24" font-weight="600">привет</text>
+  <circle cx="459" cy="143" r="2.2" fill="#94a3b8"/>
+  <line x1="468" y1="131" x2="468" y2="155" stroke="#6aa4ff" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="538" cy="143" r="10" fill="#0d9488"/>
+  <path d="M533.5 143L536.8 146.5L543 139.8" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="346" y="181" width="36" height="24" rx="6" fill="#252d3e" stroke="#3b475f"/>
+  <text x="364" y="197" text-anchor="middle" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">US</text>
+  <path d="M388 193H399M395 189L399 193L395 197" fill="none" stroke="#94a3b8" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="405" y="181" width="38" height="24" rx="6" fill="#2b63e6"/>
+  <text x="424" y="197" text-anchor="middle" fill="#ffffff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">RU</text>
+  <text x="451" y="197" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">Russian active</text>
+
+  <!-- Transition: Undo -->
+  <rect x="582" y="114" width="50" height="28" rx="6" fill="#0c0f15"/>
+  <rect x="582" y="111" width="50" height="27" rx="6" fill="#242b3a" stroke="#475569" stroke-width="1.25"/>
+  <text x="607" y="129" text-anchor="middle" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600">Undo</text>
+  <path d="M587 155H627M621 149L627 155L621 161" fill="none" stroke="#94a3b8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Step 3: Restored -->
+  <rect x="636" y="78" width="180" height="142" rx="12" fill="#191e29" stroke="#2c3548"/>
+  <circle cx="658" cy="100" r="10" fill="#252c3c"/>
+  <text x="658" y="104" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700">3</text>
+  <text x="676" y="104" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600">After undo</text>
+  <rect x="652" y="120" width="148" height="46" rx="9" fill="#12161f" stroke="#39445c" stroke-width="1.25"/>
+  <text x="665" y="150" fill="#f1f5f9" font-family="'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="24" font-weight="600">ghbdtn</text>
+  <circle cx="764" cy="143" r="2.2" fill="#94a3b8"/>
+  <line x1="773" y1="131" x2="773" y2="155" stroke="#94a3b8" stroke-width="2" stroke-linecap="round"/>
+  <rect x="652" y="181" width="38" height="24" rx="6" fill="#252d3e" stroke="#3b475f"/>
+  <text x="671" y="197" text-anchor="middle" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">US</text>
+  <text x="698" y="197" fill="#a6b2c6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">English active</text>
+</svg>

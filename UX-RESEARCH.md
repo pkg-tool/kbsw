@@ -7,7 +7,7 @@ mistake. Someone returning to change a rule needs a predictable route
 back to the same place. These two tasks guided the redesign.
 
 [Light appearance](docs/settings-light.png) · [Dark appearance](docs/settings-dark.png)
-· [Try a correction](README.md#try-a-correction)
+· [Try a correction](GUIDE.md#try-a-correction)
 
 ## Method and limits
 

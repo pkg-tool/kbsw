@@ -33,7 +33,7 @@ def release_notes(version):
 | Mac with Apple Silicon (M series) | [Apple Silicon DMG]({archive}-macos-arm64.dmg) | [Apple Silicon ZIP]({archive}-macos-arm64.zip) |
 | Mac with Intel or Apple Silicon | [Universal DMG]({archive}-macos-universal.dmg) | [Universal ZIP]({archive}-macos-universal.zip) |
 
-[Installation guide]({repo}/blob/v{version}/README.md) · [Source archive]({archive}-source.tar.gz) · [SHA-256 checksums]({download}/SHA256SUMS)
+[Installation guide]({repo}/blob/v{version}/GUIDE.md) · [Source archive]({archive}-source.tar.gz) · [SHA-256 checksums]({download}/SHA256SUMS)
 
 **Ubuntu** — Install with `sudo apt install ./kbd53_{version}_amd64.deb`. For first-time setup, run `kbd53 configure` as your regular user to set up keyboard access and enable the extension on GNOME. Then open kbd53 from the application menu.
 

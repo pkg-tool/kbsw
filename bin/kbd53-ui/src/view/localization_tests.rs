@@ -14,6 +14,7 @@ fn settings(ctx: &Context) -> Settings {
         busy: false,
         focused: false,
         editing: false,
+        layouts_open: false,
         sample: String::new(),
         editor: None,
         system_page: false,
@@ -1134,6 +1135,128 @@ fn save_shortcut_obeys_validation_and_dialogs() {
     assert_eq!(draft.entries.len(), 1);
     assert_eq!(draft.entries[0].pattern, "ghbdtn");
     assert!(requests.try_recv().is_err());
+}
+
+#[test]
+fn open_layouts_page_updates_active_badge_and_list_without_clicks() {
+    let ctx = Context::default();
+    configure(&ctx);
+    let (actions, _requests) = std::sync::mpsc::channel();
+    let (reports, updates) = std::sync::mpsc::channel();
+    let mut app = ready_settings(&ctx);
+    app.client = crate::Client { actions, updates };
+
+    let mut editor = crate::editor::tests::test_editor(Default::default());
+    editor.page = Page::Layouts;
+    let us = editor.registry.layouts[0].clone();
+    let de = kbd53_core::Layout {
+        id: kbd53_core::LayoutId(2),
+        code: "de".into(),
+        language: "de".into(),
+        display_name: "de".into(),
+        map: us.map.clone(),
+    };
+    editor.set_active(Some(us.id));
+    editor.sample = "custom".into();
+    editor.sample_changed(true);
+    editor.cfg.layouts.manual = vec!["us".into(), "ru".into()];
+    assert!(!editor.confirm_leave(crate::editor::Discard::Close));
+
+    let base_state = app.state.clone();
+    let send = |layout: &str, event| {
+        let mut state = base_state.clone();
+        state.status = Status::parse(&format!(
+            "OK paused=false layout={layout} app=None events=1 auto=true corrections=0 hotkey=DoubleShift panel=true"
+        ));
+        reports
+            .send(crate::control::Update {
+                state,
+                message: None,
+                completed: false,
+                event,
+            })
+            .unwrap();
+    };
+    let text_rect = |out: &FullOutput, needle: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text {needle:?}"))
+    };
+    let render = |app: &mut Settings| {
+        app.receive_updates(&ctx);
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 640.))),
+                ..Default::default()
+            },
+            |ctx| app.page(ctx),
+        )
+    };
+    let snapshot = |registry: crate::editor::Registry| {
+        let sources =
+            kbd53_app::sources::describe(&registry.layouts, registry.current, &Default::default());
+        crate::editor::Event::Layouts(Box::new(crate::editor::LayoutSnapshot {
+            registry,
+            sources,
+            dictionaries: None,
+        }))
+    };
+
+    send(
+        r#"Some("us")"#,
+        Some(crate::editor::Event::Open(Box::new(editor))),
+    );
+    let out = render(&mut app);
+    assert!(
+        (text_rect(&out, text::layout_active()).center().y
+            - text_rect(&out, text::layout_english()).center().y)
+            .abs()
+            < 12.
+    );
+
+    // Switching OS keyboard updates the badge with no clicks or focus.
+    send(r#"Some("ru")"#, None);
+    let out = render(&mut app);
+    assert!(
+        (text_rect(&out, text::layout_active()).center().y
+            - text_rect(&out, text::layout_russian()).center().y)
+            .abs()
+            < 12.
+    );
+
+    // Enabled-list change preserves draft, typed sample and discard modal.
+    send(
+        r#"Some("us")"#,
+        Some(snapshot(crate::editor::Registry::for_test(
+            vec![us.clone(), de],
+            Some(us.id),
+        ))),
+    );
+    let out = render(&mut app);
+    text_rect(&out, text::layout_german());
+    text_rect(&out, &text::pair_missing("ru"));
+    assert_eq!(app.editor.as_ref().unwrap().sample, "custom");
+    assert_eq!(
+        app.editor.as_ref().unwrap().discard,
+        Some(crate::editor::Discard::Close)
+    );
+
+    // Unknown/IME clears the badge; OS read error renders verbatim.
+    send("None", None);
+    let out = render(&mut app);
+    text_rect(&out, text::source_unavailable());
+    send(
+        "None",
+        Some(snapshot(crate::editor::Registry::unavailable(
+            "test",
+            "TIS denied".into(),
+        ))),
+    );
+    text_rect(&render(&mut app), "TIS denied");
 }
 
 #[test]

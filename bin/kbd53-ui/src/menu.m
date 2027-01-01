@@ -56,6 +56,7 @@ static NSString *const ShowSettings = @"io.github.kbd53.ui.showSettings";
     if (self.dispatch(3)) [self show:nil];
 }
 - (void)sourcesChanged:(NSNotification *)notification { self.dispatch(4); }
+- (void)selectedSourceChanged:(NSNotification *)notification { self.dispatch(6); }
 // A distributed notification can be missed while suspended. Opening the
 // menu requests the same asynchronous check even if the window stays hidden.
 - (void)menuWillOpen:(NSMenu *)sender { self.dispatch(4); }
@@ -120,6 +121,8 @@ void kbd53_menu_install(void *nsView, Action dispatch, const MenuLabels *labels)
         name:ShowSettings object:nil];
     [NSDistributedNotificationCenter.defaultCenter addObserver:menu selector:@selector(sourcesChanged:)
         name:(__bridge NSString *)kTISNotifyEnabledKeyboardInputSourcesChanged object:nil];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:menu selector:@selector(selectedSourceChanged:)
+        name:(__bridge NSString *)kTISNotifySelectedKeyboardInputSourceChanged object:nil];
     [NSAppleEventManager.sharedAppleEventManager setEventHandler:menu
         andSelector:@selector(reopen:withReplyEvent:) forEventClass:kCoreEventClass
         andEventID:kAEReopenApplication];
@@ -207,6 +210,9 @@ bool kbd53_check_menu(const MenuLabels *labels, bool running, bool canPower, boo
         return false;
     if (![NSApp sendAction:menu.quitItem.action to:menu.quitItem.target from:menu.quitItem])
         return false;
+    if (![menu respondsToSelector:@selector(selectedSourceChanged:)])
+        return false;
+    [menu selectedSourceChanged:nil];
     if (!canRestart) return true;
     if (menu.restart.target != menu || menu.restart.action != @selector(restartAction:))
         return false;

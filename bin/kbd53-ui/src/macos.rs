@@ -112,6 +112,7 @@ extern "C" fn dispatch(number: i32) -> bool {
         3 => Action::Quit,
         4 => Action::Refresh,
         5 => Action::Restart,
+        6 => Action::LayoutChanged,
         _ => return false,
     };
     if let Some(tx) = ACTIONS.get() {
@@ -207,9 +208,10 @@ pub fn check_menu(cc: &eframe::CreationContext<'_>) -> Result<(), String> {
                     "AppKit menu mismatch ({language:?}, running={running}, changed={changed}, paused={paused}, ready={ready}, offer={offer})"
                 ));
             }
-            // The real selector must reach the worker without an egui
+            // The real selectors must reach the worker in order without an egui
             // frame, just as when the clean window is ordered out at login.
             assert!(matches!(requests.try_recv(), Ok(Action::Quit)));
+            assert!(matches!(requests.try_recv(), Ok(Action::LayoutChanged)));
             if restart {
                 assert!(matches!(requests.try_recv(), Ok(Action::Refresh)));
                 assert!(matches!(requests.try_recv(), Ok(Action::Restart)));

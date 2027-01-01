@@ -407,6 +407,7 @@ mod tests {
                 busy: false,
                 focused: false,
                 editing: false,
+                layouts_open: false,
                 sample: String::new(),
                 editor: None,
                 system_page: false,

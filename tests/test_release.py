@@ -143,7 +143,7 @@ class ReleaseTest(unittest.TestCase):
         body = self.release["body"]
         self.assertTrue(body.startswith(highlights + "\n\n## Downloads"))
         self.assertNotIn("Earlier release", body)
-        self.assertIn("https://github.com/pkg-tool/kbsw/blob/v1.2.3/README.md", body)
+        self.assertIn("https://github.com/pkg-tool/kbsw/blob/v1.2.3/GUIDE.md", body)
         for name in self.names | {"SHA256SUMS"}:
             self.assertIn(f"](https://github.com/pkg-tool/kbsw/releases/download/v1.2.3/{name})", body)
         self.assertFalse(self.release["draft"])

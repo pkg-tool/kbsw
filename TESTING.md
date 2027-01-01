@@ -1,4 +1,4 @@
-# Testing kbd53 9.7.4
+# Testing kbd53 9.7.5
 
 Run commands from the repository root. Start with [build and package checks](#build-and-package-checks).
 For input handling, use the [isolated Linux desktops](#isolated-linux-desktops)
@@ -43,7 +43,7 @@ Developer ID or Apple notarization.
 
 ## Build and package checks
 
-The application and regular tests require Rust 1.85+ and the [build dependencies](README.md).
+The application and regular tests require Rust 1.85+ and the [build dependencies](GUIDE.md#build-from-source).
 Install Clippy and rustfmt for a full check. If cargo-mutants is missing,
 `make install-mutants` builds version 27.1.0 in `target/tools` with Rust 1.88+.
 
@@ -70,7 +70,7 @@ dpkg database. Set
 `KBD_TEST_PREVIOUS_DEB` to a trusted older package to test an upgrade.
 The host's groups, device permissions and desktop settings stay unchanged.
 
-To check reproducibility, extract `dist/kbd53-9.7.4-source.tar.gz` into an empty
+To check reproducibility, extract `dist/kbd53-9.7.5-source.tar.gz` into an empty
 directory. Repeat `make package` with the same `PLATFORM`, `LINUX_GLIBC` and
 `MACOS_ARCH` and compare `dist/SHA256SUMS` with the original. Match the compiler,
 system libraries and packaging tools. Set the same `SOURCE_DATE_EPOCH` when
@@ -165,7 +165,7 @@ login. Do not overwrite locally modified extensions.
 
 ## Short words and phrase boundaries
 
-Use the [examples](README.md#short-words) with one ordinary space after
+Use the [examples](GUIDE.md#short-words) with one ordinary space after
 the last word. Test with the shipped dictionaries and the package's own
 extension. Use a disposable profile for the desktop tests.
 
@@ -223,6 +223,16 @@ Set `CARGO_MUTANTS_JOBS=3` to use three workers. The script uses a temporary
 home directory and clears desktop environment variables. Find `missed.txt`,
 `caught.txt`, `unviable.txt`, `timeout.txt` and `outcomes.json` in
 `target/verification/mutants.out/` after a run.
+
+### Live layout status in 9.7.5
+
+Run `cargo test --locked -p kbd53-ui` to cover active-badge syncing from
+`STATUS`, clearing on unavailable or ambiguous layouts, stopped-service
+active-layout polling on Linux, preserving drafts and confirmation modals
+across enabled-list refreshes, and ensuring idle polls do not re-read the OS
+registry. On macOS, `--check-ui` exercises `selectedSourceChanged:` through
+the menu callback and verifies the queued action order (`Quit`,
+`LayoutChanged`, then `Refresh` and `Restart` when restarting).
 
 ### Local service replies in 9.7.4
 
@@ -549,7 +559,7 @@ typing sensitive data.
 ## macOS checks
 
 For cross-building on Linux, prepare the local SDK and tools in the
-[build instructions](README.md). With Cargo and dictionary caches ready,
+[build instructions](GUIDE.md#build-from-source). With Cargo and dictionary caches ready,
 build and check both platforms in one pass.
 
 ```sh
@@ -638,6 +648,11 @@ These are manual acceptance steps. Use a separate account and an empty
 TextEdit document. Test on Apple Silicon and repeat the Universal build on
 Intel when available. Record each result separately from CI and simulation.
 
+For 9.7.5, also leave **Settings → Layouts** open with no clicks and switch
+between enabled OS keyboards (both with the service running and stopped),
+add or remove a source, and check that unsaved edits and typed preview
+samples survive.
+
 For 9.7.4, repeat the [session and undo tests](#session-and-undo-regressions)
 in TextEdit. Try user switching, sleep, a simple screen lock without sleep
 and a permission change separately. Test the same document after return
@@ -714,7 +729,7 @@ Never use a real password for these checks.
 
 ```sh
 work=$(mktemp -d)
-dpkg-deb -x dist/kbd53_9.7.4_amd64.deb "$work"
+dpkg-deb -x dist/kbd53_9.7.5_amd64.deb "$work"
 KBD53_TEST_DICTS="$work/usr/share/kbd53/dicts" \
   cargo test --locked -p kbd53-app --test real_words -- --nocapture
 ```
@@ -765,7 +780,7 @@ scripts/test-desktop.sh wayland-four
 scripts/test-desktop.sh wayland-settings
 scripts/test-desktop.sh wayland-memory
 scripts/test-desktop.sh x11
-KBD_TEST_PACKAGE="$PWD/dist/kbd53-9.7.4-linux-x86_64.tar.gz" \
+KBD_TEST_PACKAGE="$PWD/dist/kbd53-9.7.5-linux-x86_64.tar.gz" \
   scripts/test-desktop.sh wayland
 ```
 

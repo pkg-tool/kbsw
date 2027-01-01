@@ -39,12 +39,21 @@ pub enum Save {
 
 pub enum Event {
     Open(Box<Editor>),
+    Layouts(Box<LayoutSnapshot>),
+    ActiveLayout(Option<LayoutId>),
     Reviewed(u64, String),
     Picked(String),
     Saved,
 }
 
-enum Note {
+pub struct LayoutSnapshot {
+    pub registry: Registry,
+    pub sources: Vec<sources::Source>,
+    pub dictionaries: Option<Dictionaries>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Note {
     Unavailable(Language, String),
     LayoutsChanged,
     #[cfg(target_os = "linux")]
@@ -53,6 +62,26 @@ enum Note {
     Extension(ExtensionReason, bool),
     #[cfg(target_os = "macos")]
     Setup,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct LayoutEntry {
+    pub(crate) id: LayoutId,
+    pub(crate) display_name: String,
+    code: String,
+    language: String,
+}
+
+pub(crate) fn layout_entries(layouts: &[Layout]) -> Vec<LayoutEntry> {
+    layouts
+        .iter()
+        .map(|l| LayoutEntry {
+            id: l.id,
+            display_name: l.display_name.clone(),
+            code: l.code.clone(),
+            language: l.language.clone(),
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -79,7 +108,7 @@ impl Registry {
         }
     }
 
-    fn unavailable(method: &'static str, message: String) -> Self {
+    pub(crate) fn unavailable(method: &'static str, message: String) -> Self {
         Self {
             method,
             note: Some(Note::Unavailable(kbd53_i18n::current(), message)),
@@ -87,8 +116,18 @@ impl Registry {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(layouts: Vec<Layout>, current: Option<LayoutId>) -> Self {
+        Self {
+            method: "test",
+            layouts,
+            current,
+            ..Self::default()
+        }
+    }
+
     #[cfg(target_os = "linux")]
-    fn read() -> Self {
+    fn read_with_controller() -> (Self, Option<Box<dyn kbd53_platform::LayoutController>>) {
         use kbd53_linux::layout;
         match layout::create() {
             Ok(desktop) => {
@@ -96,7 +135,7 @@ impl Registry {
                 if desktop.method == "GNOME shortcut + IBus" {
                     snapshot.note = Some(Note::Ibus);
                 }
-                snapshot
+                (snapshot, Some(desktop.layout))
             }
             Err(error) => {
                 let mut snapshot = Self::unavailable("Linux", error.to_string());
@@ -112,7 +151,7 @@ impl Registry {
                         snapshot.layouts = info.layouts;
                     }
                 }
-                snapshot
+                (snapshot, None)
             }
         }
     }
@@ -129,6 +168,43 @@ impl Registry {
             },
             Err(error) => Self::unavailable(NAME, error.to_string()),
         }
+    }
+
+    fn finish_snapshot(&mut self, socket: Option<&std::path::Path>) {
+        // A service using the previous two sources can no longer supply
+        // the order. A restart prompt would hide the required setup step.
+        #[cfg(target_os = "linux")]
+        if let Some(reason) = self.extension_reason {
+            self.note = Some(Note::Extension(reason, socket.is_some()));
+            return;
+        }
+        if let Some(socket) = socket.filter(|_| !matches!(self.note, Some(Note::Unavailable(..)))) {
+            let order = ipc::send(socket, "LAYOUTS");
+            if !order.is_ok_and(|reply| self.apply_order(&reply)) {
+                self.note = Some(Note::LayoutsChanged);
+            }
+        }
+    }
+
+    pub(crate) fn snapshot_with_controller(
+        socket: Option<&std::path::Path>,
+        keep_controller: bool,
+    ) -> (Self, Option<Box<dyn kbd53_platform::LayoutController>>) {
+        #[cfg(target_os = "linux")]
+        let (mut registry, controller) = Self::read_with_controller();
+        #[cfg(target_os = "macos")]
+        let (mut registry, controller) = {
+            let _ = keep_controller;
+            (Self::read(), None)
+        };
+        registry.finish_snapshot(socket);
+        #[cfg(target_os = "linux")]
+        let controller = keep_controller.then_some(controller).flatten();
+        (registry, controller)
+    }
+
+    pub(crate) fn note_key(&self) -> Option<Note> {
+        self.note.clone()
     }
 
     // A snapshot can outlive a language change. Keep the desktop data and
@@ -229,28 +305,16 @@ pub struct Editor {
 
 impl Editor {
     pub fn open(page: Page, cfg: Config, running: bool) -> Self {
-        let mut registry = if page == Page::Apps {
+        let registry = if page == Page::Apps {
             Registry::default()
         } else {
-            Registry::read()
+            let socket = running.then(|| ipc::socket_path(&cfg));
+            Registry::snapshot_with_controller(socket.as_deref(), false).0
         };
-        // A service using the previous two sources can no longer supply
-        // the order. A restart prompt would hide the required setup step.
-        #[cfg(target_os = "linux")]
-        if let Some(reason) = registry.extension_reason {
-            registry.note = Some(Note::Extension(reason, running));
-            return Self::from_registry(page, cfg, registry);
-        }
-        if running && page != Page::Apps {
-            let order = ipc::send(&ipc::socket_path(&cfg), "LAYOUTS");
-            if !order.is_ok_and(|reply| registry.apply_order(&reply)) {
-                registry.note = Some(Note::LayoutsChanged);
-            }
-        }
         Self::from_registry(page, cfg, registry)
     }
 
-    fn from_registry(page: Page, cfg: Config, registry: Registry) -> Self {
+    pub(crate) fn from_registry(page: Page, cfg: Config, registry: Registry) -> Self {
         let layouts = &registry.layouts;
         let sources = sources::describe(layouts, registry.current, &cfg);
         let dictionaries = dictionary::build(
@@ -318,6 +382,80 @@ impl Editor {
             ),
             Page::Apps => Save::Apps(self.original_apps.clone(), self.cfg.apps.clone()),
         })
+    }
+
+    pub fn set_active(&mut self, current: Option<LayoutId>) {
+        if self.page != Page::Layouts {
+            return;
+        }
+        // describe() preserves registry order. OS IDs can distinguish rows
+        // even when two keyboards have the same display name.
+        self.registry.current = current;
+        for (source, layout) in self.sources.iter_mut().zip(&self.registry.layouts) {
+            source.current = Some(layout.id) == current;
+        }
+    }
+
+    pub fn sync_active_layout(&mut self, status: Option<&crate::control::Status>) {
+        if self.page != Page::Layouts {
+            return;
+        }
+        // Keep the fresh OS snapshot while the service reports stale layouts.
+        let Some(status) = status.filter(|s| !s.layouts_changed) else {
+            return;
+        };
+        let current = sources::target_layout(&self.registry.layouts, &status.code)
+            .ok()
+            .filter(|_| !status.code.is_empty())
+            .map(|l| l.id);
+        self.set_active(current);
+    }
+
+    pub fn apply_layouts(&mut self, snapshot: LayoutSnapshot) {
+        if self.page != Page::Layouts {
+            return;
+        }
+        fn identity(l: &Layout) -> (LayoutId, &str, &str, &str) {
+            (l.id, &l.display_name, &l.code, &l.language)
+        }
+        let same = self.registry.layouts.iter().map(identity).eq(snapshot
+            .registry
+            .layouts
+            .iter()
+            .map(identity));
+        let previous = self
+            .registry
+            .layouts
+            .iter()
+            .find(|l| l.id == self.source)
+            .map(|l| l.display_name.clone());
+        self.registry = snapshot.registry;
+        self.sources = snapshot.sources;
+        if let Some(dictionaries) = snapshot.dictionaries {
+            self.dictionaries = dictionaries;
+        }
+        if same {
+            return;
+        }
+        self.preview = None;
+        self.rule_warnings.rows.clear();
+        if let Some(layout) = previous.as_deref().and_then(|name| {
+            self.registry
+                .layouts
+                .iter()
+                .find(|l| l.display_name == name)
+        }) {
+            self.source = layout.id;
+            return;
+        }
+        self.source = self
+            .registry
+            .layouts
+            .iter()
+            .find(|l| Some(l.id) == self.registry.current)
+            .or_else(|| self.registry.layouts.first())
+            .map_or(LayoutId(0), |l| l.id);
+        self.suggest_sample(true);
     }
 
     pub fn invalidate(&mut self) {
@@ -594,6 +732,78 @@ pub(crate) mod tests {
                 assert!(editor.advanced && editor.dirty());
             },
         );
+    }
+
+    #[test]
+    fn active_layout_sync_follows_service_without_masking_stale_or_ambiguous_states() {
+        let [us, ru, de] = sample_layouts();
+        let mut cfg = Config::default();
+        cfg.rules.dictionaries.clear();
+        let registry = Registry {
+            layouts: vec![us.clone(), ru.clone()],
+            current: Some(us.id),
+            ..Registry::default()
+        };
+        let mut editor = Editor::from_registry(Page::Layouts, cfg, registry);
+        editor.sample = "custom".into();
+        editor.sample_changed(true);
+        editor.cfg.layouts.manual = vec!["us".into(), "ru".into()];
+        assert!(!editor.confirm_leave(Discard::Close));
+
+        let parse = |layout: &str, flags: &str| {
+            crate::control::Status::parse(&format!(
+                "OK paused=false layout={layout} app=None events=1 auto=true corrections=0 hotkey=F12 {flags}"
+            ))
+            .unwrap()
+        };
+        editor.sync_active_layout(Some(&parse(r#"Some("ru")"#, "")));
+        assert_eq!(editor.registry.current, Some(ru.id));
+        assert_eq!(
+            editor
+                .sources
+                .iter()
+                .map(|s| (s.id.as_str(), s.current))
+                .collect::<Vec<_>>(),
+            [("us", false), ("ru", true)]
+        );
+        // Draft, typed sample, preview choice and discard modal stay intact.
+        assert_eq!(editor.sample, "custom");
+        assert_eq!(editor.source, us.id);
+        assert_eq!(editor.cfg.layouts.manual, ["us", "ru"]);
+        assert_eq!(editor.discard, Some(Discard::Close));
+
+        // Unknown / IME layout clears the active badge.
+        editor.sync_active_layout(Some(&parse("None", "")));
+        assert_eq!(editor.registry.current, None);
+        assert!(editor.sources.iter().all(|s| !s.current));
+
+        // Restore via a fresh OS snapshot with a third layout active while
+        // the service reports layouts-changed and cannot identify it.
+        let fresh = Registry::for_test(vec![de.clone(), ru.clone(), us.clone()], Some(de.id));
+        let sources = sources::describe(&fresh.layouts, fresh.current, &editor.cfg);
+        editor.apply_layouts(LayoutSnapshot {
+            registry: fresh,
+            sources,
+            dictionaries: None,
+        });
+        editor.sync_active_layout(Some(&parse("None", "hint=layouts-changed")));
+        assert_eq!(editor.registry.current, Some(de.id));
+        assert!(editor.sources[0].current);
+        assert_eq!(editor.source, us.id);
+        assert_eq!(editor.sample, "custom");
+        assert_eq!(editor.discard, Some(Discard::Close));
+
+        // Ambiguous duplicate display names never highlight a guessed row.
+        let mut duplicate = us.clone();
+        duplicate.id = LayoutId(8);
+        editor.registry.layouts = vec![us, duplicate];
+        editor.sources =
+            sources::describe(&editor.registry.layouts, Some(LayoutId(0)), &editor.cfg);
+        editor.set_active(Some(LayoutId(8)));
+        assert!(!editor.sources[0].current && editor.sources[1].current);
+        editor.sync_active_layout(Some(&parse(r#"Some("us")"#, "")));
+        assert_eq!(editor.registry.current, None);
+        assert!(editor.sources.iter().all(|s| !s.current));
     }
 
     #[test]

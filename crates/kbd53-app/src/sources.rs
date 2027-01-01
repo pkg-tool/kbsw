@@ -62,10 +62,7 @@ pub fn word_rules(config: &RulesConfig, layouts: &[Layout]) -> WordRules {
 }
 
 /// A desktop name identifies a keyboard only if exactly one layout owns it.
-pub(crate) fn target_layout<'a>(
-    layouts: &'a [Layout],
-    id: &str,
-) -> Result<&'a Layout, TargetError> {
+pub fn target_layout<'a>(layouts: &'a [Layout], id: &str) -> Result<&'a Layout, TargetError> {
     let mut matches = layouts.iter().filter(|layout| layout.display_name == id);
     let first = matches.next().ok_or(TargetError::Missing)?;
     if matches.next().is_some() {

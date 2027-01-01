@@ -59,9 +59,15 @@ for binary in kbd53 kbd53d kbd53-ui; do
 done
 install -Dm644 "$root/packaging/linux/kbd53.desktop" "$share/applications/kbd53.desktop"
 install -Dm644 "$root/packaging/kbd53.png" "$share/icons/hicolor/512x512/apps/kbd53.png"
-install -Dm644 -t "$share/doc/kbd53" "$root"/{README,TESTING,DESIGN,ROADMAP,UX-RESEARCH}.md \
+install -Dm644 -t "$share/doc/kbd53" "$root"/{README,GUIDE,TESTING,DESIGN,ROADMAP,UX-RESEARCH}.md \
     "$root/LICENSE" "$root/examples/config.toml" "$root/packaging/udev/99-kbd53-uinput.rules"
-install -Dm644 -t "$share/doc/kbd53/docs" "$root"/docs/settings-{light,dark}.png
+install -Dm644 -t "$share/doc/kbd53/docs" \
+    "$root/docs/settings-light.png" \
+    "$root/docs/settings-dark.png" \
+    "$root/docs/layouts-light.png" \
+    "$root/docs/layouts-dark.png" \
+    "$root/docs/how-it-works-light.svg" \
+    "$root/docs/how-it-works-dark.svg"
 install -Dm644 -t "$share/doc/kbd53/releases" "$root"/releases/*.md
 python3 "$root/scripts/third-party-notices.py" > "$share/doc/kbd53/THIRD-PARTY-NOTICES"
 uuid=kbd53@kbd53.local
@@ -108,8 +114,10 @@ archive -C "$stage" "$name" > "$stage/$name.tar.gz"
     cd "$root"
     shopt -s globstar nullglob
     files=(.cargo/mutants.toml .github/workflows/release.yml .gitignore
-           Cargo.toml Cargo.lock Makefile {README,TESTING,DESIGN,ROADMAP,UX-RESEARCH}.md LICENSE releases/*.md
-           docs/settings-{light,dark}.png
+           Cargo.toml Cargo.lock Makefile {README,GUIDE,TESTING,DESIGN,ROADMAP,UX-RESEARCH}.md LICENSE releases/*.md
+           docs/settings-light.png docs/settings-dark.png
+           docs/layouts-light.png docs/layouts-dark.png
+           docs/how-it-works-light.svg docs/how-it-works-dark.svg
            bin/kbd53-ui/assets/inter/{Inter-Regular.ttf,Inter-SemiBold.ttf,LICENSE.txt}
            bin/*/Cargo.toml bin/*/build.rs bin/*/{src,tests}/**/*.{rs,m}
            crates/*/Cargo.toml crates/*/build.rs crates/*/{src,tests,examples}/**/*.{rs,m}

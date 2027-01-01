@@ -57,9 +57,25 @@ for file in "$src"/scripts/* "$prefix/bin"/kbd53*; do
 done
 doc="$prefix/share/doc/kbd53"
 test -s "releases/$version.md"
-for path in UX-RESEARCH.md docs/settings-{light,dark}.png releases/*.md; do
+doc_assets=(
+    docs/settings-light.png
+    docs/settings-dark.png
+    docs/layouts-light.png
+    docs/layouts-dark.png
+    docs/how-it-works-light.svg
+    docs/how-it-works-dark.svg
+)
+for path in README.md GUIDE.md UX-RESEARCH.md "${doc_assets[@]}" releases/*.md; do
     cmp "$path" "$src/$path"
     cmp "$path" "$doc/$path"
+done
+expected_docs=$(printf '%s\n' "${doc_assets[@]#docs/}" | sort)
+for dir in "$src/docs" "$doc/docs"; do
+    actual_docs=$(ls -1A "$dir" | sort)
+    if [[ "$actual_docs" != "$expected_docs" ]]; then
+        echo "Unexpected files in $dir: $actual_docs" >&2
+        exit 1
+    fi
 done
 cmp LICENSE "$src/LICENSE"
 cmp LICENSE "$doc/LICENSE"

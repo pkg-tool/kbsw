@@ -1,5 +1,13 @@
 # kbsw roadmap
 
+## 9.7.5 · Live active layout in Settings
+
+[Release notes](releases/9.7.5.md) · [Verification](TESTING.md#live-layout-status-in-975)
+
+- [x] Update the **Active** badge on the open **Layouts** page on macOS and
+  Linux. Preserve drafts and preview text when the keyboard changes, even
+  with the service stopped.
+
 ## 9.7.4 · Service replies on macOS
 
 [Release notes](releases/9.7.4.md) · [Verification](TESTING.md#local-service-replies-in-974)
@@ -116,9 +124,9 @@ correction and undo in the test editor. These small, constructed sets
 identify regressions to test. They cannot estimate everyday accuracy.
 
 9.7.0 already has [per-app modes, exact and prefix rules, pair filters and
-manual cycling](README.md#choose-layouts-rules-and-applications), reversible
+manual cycling](GUIDE.md#choose-layouts-rules-and-applications), reversible
 selection edits, an optional exception after two undos and EN/DE/RU menus.
-Keep those controls and leave [short words](README.md#short-words)
+Keep those controls and leave [short words](GUIDE.md#short-words)
 opt-in. The same `b ghbdtn` can mean a literal label
 followed by a Russian word or a phrase beginning with `и`.
 
@@ -267,7 +275,7 @@ The sections below record earlier work and remaining checks. The numbered
 
 ## 9.7.0 · Short words and phrase boundaries
 
-[User guide](README.md#short-words) · [Design](DESIGN.md#short-words-at-a-space) ·
+[User guide](GUIDE.md#short-words) · [Design](DESIGN.md#short-words-at-a-space) ·
 [Verification](TESTING.md#short-words-and-phrase-boundaries)
 
 - [x] Preserve word endings after navigation. Distinguish an empty history
@@ -286,7 +294,7 @@ The sections below record earlier work and remaining checks. The numbered
 
 ## 9.6.0 · Settings and the first correction
 
-[Design study](UX-RESEARCH.md) · [User guide](README.md#try-a-correction) ·
+[Design study](UX-RESEARCH.md) · [User guide](GUIDE.md#try-a-correction) ·
 [Verification](TESTING.md#settings-window)
 
 - [x] Put a real input test, the active mode and the matching undo gesture
@@ -311,7 +319,7 @@ Someone using a German desktop with US and Russian keyboards should see
 German instructions, type `ghbdtn` and a space and get `привет`. Switching the interface
 to English must leave the keyboards, dictionaries, rules and shortcuts alone.
 
-See [how to choose a language](README.md#interface-language),
+See [how to choose a language](GUIDE.md#interface-language),
 [how to contribute one](DESIGN.md#adding-a-translation) and
 [how to verify it](TESTING.md#interface-languages).
 
@@ -414,7 +422,7 @@ Enable each language once its translations and rendering pass review.
 A US, German and Russian setup can correct English
 and Russian directly, leave German available to the system and preserve a
 two-layout setup without new configuration. A check mark records implemented
-behaviour. See [the user guide](README.md), [design notes](DESIGN.md) and
+behaviour. See [the user guide](GUIDE.md), [design notes](DESIGN.md) and
 [verification details](TESTING.md) for platform limits and evidence.
 
 ### Verification and decisions

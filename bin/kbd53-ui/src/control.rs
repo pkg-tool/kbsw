@@ -1,5 +1,7 @@
 //! Keep all service calls off the window thread. On macOS the service
 //! synchronously visits the AppKit main queue to query the focused window.
+mod layouts;
+
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -54,6 +56,9 @@ fn parse_key(name: &str, choices: &[Hotkey]) -> Option<Hotkey> {
 pub enum Action {
     Refresh,
     Status,
+    #[cfg(target_os = "macos")]
+    LayoutChanged,
+    LayoutsClosed,
     Power,
     Stop,
     Restart,
@@ -394,8 +399,11 @@ impl Client {
                         break;
                     }
                     let state = &worker.state;
-                    if previous.as_ref() != Some(state) || completed || message.is_some() {
-                        system::update_menu(state, message.is_some() && !picking);
+                    let state_changed = previous.as_ref() != Some(state);
+                    if state_changed || completed || message.is_some() || worker.event.is_some() {
+                        if state_changed || completed || message.is_some() {
+                            system::update_menu(state, message.is_some() && !picking);
+                        }
                         previous = Some(state.clone());
                         let update = Update {
                             state: state.clone(),
@@ -432,6 +440,7 @@ struct Worker {
     event: Option<Event>,
     pick_until: Option<Instant>,
     editing: bool,
+    layouts_page: Option<layouts::Watch>,
 }
 
 impl Worker {
@@ -444,6 +453,7 @@ impl Worker {
             event: None,
             pick_until: None,
             editing: false,
+            layouts_page: None,
         }
     }
 
@@ -501,8 +511,17 @@ impl Worker {
     fn open(&mut self, page: Page) -> Result<(), String> {
         self.pick_until = None;
         let cfg = self.load()?;
-        let running = self.state.status.is_some();
-        self.event = Some(Event::Open(Box::new(Editor::open(page, cfg, running))));
+        let status = self.state.status.as_ref();
+        let editor = if page == Page::Layouts {
+            let socket = status.and(self.socket.as_deref());
+            let (watch, registry) = layouts::Watch::open(&cfg, socket, status);
+            self.layouts_page = Some(watch);
+            Editor::from_registry(page, cfg, registry)
+        } else {
+            self.layouts_page = None;
+            Editor::open(page, cfg, status.is_some())
+        };
+        self.event = Some(Event::Open(Box::new(editor)));
         Ok(())
     }
 
@@ -515,6 +534,7 @@ impl Worker {
             Save::Apps(old, new) => kbd53_config::set_apps(path, &old, &new),
         }
         .map_err(|error| text::save_failed(&error))?;
+        self.layouts_page = None;
         self.event = Some(Event::Saved);
         if let Some(status) = &self.state.status {
             if !status.supports_rules {
@@ -555,6 +575,9 @@ impl Worker {
         let status = self.state.status.as_ref();
         match action {
             Action::Status => {}
+            #[cfg(target_os = "macos")]
+            Action::LayoutChanged => {}
+            Action::LayoutsClosed => self.layouts_page = None,
             Action::Open(page) => self.open(page)?,
             Action::Editing(enabled) => {
                 self.editing = enabled;
@@ -696,6 +719,13 @@ impl Worker {
         if matches!(action, Some(Action::Quit)) {
             return self.action(Action::Quit);
         }
+        let opened_layouts = matches!(action, Some(Action::Open(Page::Layouts)));
+        let trigger = match &action {
+            Some(Action::Refresh) => layouts::Trigger::Refresh,
+            #[cfg(target_os = "macos")]
+            Some(Action::LayoutChanged) => layouts::Trigger::Active,
+            _ => layouts::Trigger::Idle,
+        };
         let refresh = matches!(
             action,
             Some(Action::Refresh | Action::Doctor | Action::Restart)
@@ -721,6 +751,17 @@ impl Worker {
             Status::parse_with_probe(&ipc::send(socket, "STATUS").ok()?, failed)
         });
         self.state.set_status(status);
+        if let Some(watch) = &mut self.layouts_page {
+            let status = self.state.status.as_ref();
+            if !opened_layouts || watch.service_changed(status) {
+                watch.poll(
+                    trigger,
+                    status.and(self.socket.as_deref()),
+                    status,
+                    &mut self.event,
+                );
+            }
+        }
         if let Some(exit) = self.service.finished() {
             self.state.starting = false;
             exit?;
@@ -744,10 +785,17 @@ impl Worker {
 
 impl Action {
     pub fn changes_state(&self) -> bool {
-        !matches!(
-            self,
-            Self::Refresh | Self::Status | Self::Pick(false) | Self::Editing(_) | Self::SampleEmpty
-        )
+        match self {
+            Self::Refresh
+            | Self::Status
+            | Self::LayoutsClosed
+            | Self::Pick(false)
+            | Self::Editing(_)
+            | Self::SampleEmpty => false,
+            #[cfg(target_os = "macos")]
+            Self::LayoutChanged => false,
+            _ => true,
+        }
     }
 }
 
