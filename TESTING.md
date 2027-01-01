@@ -234,6 +234,18 @@ registry. On macOS, `--check-ui` exercises `selectedSourceChanged:` through
 the menu callback and verifies the queued action order (`Quit`,
 `LayoutChanged`, then `Refresh` and `Restart` when restarting).
 
+The focused mutation check exposed three gaps in the original tests. The
+regressions cover a removed preview keyboard and repeated registry reads
+for an unavailable or newly added input source. All 41 compilable mutations
+were caught on the second run. Eight generated changes could not compile
+because `LayoutId` does not implement `Default`.
+
+```sh
+./scripts/test-mutants.sh -p kbd53-ui \
+  -f bin/kbd53-ui/src/editor.rs -f bin/kbd53-ui/src/control/layouts.rs \
+  -F '::(sync_active_layout|set_active|poll_with|apply_layouts)' -j 2
+```
+
 ### Local service replies in 9.7.4
 
 Run `cargo test --locked -p kbd53-app --lib ipc::`. A fast peer may close

@@ -405,6 +405,50 @@ mod tests {
     }
 
     #[test]
+    fn selection_notifications_work_without_a_running_service() {
+        let (us, ru) = (layout(0, "us"), layout(1, "ru"));
+        let mut f = Fixture::new(ServiceState::Stopped, &[&us, &ru], us.id);
+        let snapshot = || registry(&[&us, &ru], ru.id);
+        assert!(matches!(
+            f.poll(Trigger::Active, None, snapshot()),
+            Some(Event::ActiveLayout(Some(id))) if id == ru.id
+        ));
+        assert!(f.poll(Trigger::Active, None, snapshot()).is_none());
+        assert!(f.poll(Trigger::Idle, None, snapshot()).is_none());
+        assert_eq!((f.calls.get(), f.dicts.get()), (2, 0));
+    }
+
+    #[test]
+    fn missing_sources_do_not_trigger_repeated_registry_reads() {
+        let (us, ru, de) = (layout(0, "us"), layout(1, "ru"), layout(2, "de"));
+        let mut f = Fixture::new(ServiceState::Healthy, &[&us, &ru], us.id);
+        let unavailable = status("", "");
+        assert!(f
+            .poll(
+                Trigger::Idle,
+                Some(&unavailable),
+                registry(&[&us, &ru], us.id)
+            )
+            .is_none());
+        assert_eq!(f.calls.get(), 0);
+
+        // A newly enabled keyboard might still be missing from the first
+        // OS snapshot. Retry on refresh, not on every status update.
+        let pending = status("fr", "");
+        let snapshot = || registry(&[&us, &ru, &de], de.id);
+        assert!(matches!(
+            f.poll(Trigger::Idle, Some(&pending), snapshot()),
+            Some(Event::Layouts(_))
+        ));
+        assert!(f.poll(Trigger::Idle, Some(&pending), snapshot()).is_none());
+        assert_eq!(f.calls.get(), 1);
+        assert!(f
+            .poll(Trigger::Refresh, Some(&pending), snapshot())
+            .is_none());
+        assert_eq!(f.calls.get(), 2);
+    }
+
+    #[test]
     fn service_change_at_open_merges_into_pending_editor() {
         let (us, ru, de) = (layout(0, "us"), layout(1, "ru"), layout(2, "de"));
         let mut opened = crate::editor::tests::test_editor(Config::default());

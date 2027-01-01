@@ -807,6 +807,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn preview_tracks_a_renumbered_keyboard_then_uses_the_active_one_if_removed() {
+        let [mut us, mut ru, mut de] = sample_layouts();
+        let mut editor = test_editor(Config::default());
+        editor.page = Page::Layouts;
+        editor.source = us.id;
+        editor.sample = "custom".into();
+        editor.sample_changed(true);
+        let refresh = |editor: &mut Editor, layouts, active| {
+            let registry = Registry::for_test(layouts, Some(active));
+            editor.apply_layouts(LayoutSnapshot {
+                sources: sources::describe(&registry.layouts, registry.current, &editor.cfg),
+                registry,
+                dictionaries: Some(Default::default()),
+            });
+        };
+
+        // The system assigns IDs by position. Keep the chosen US preview.
+        std::mem::swap(&mut us.id, &mut ru.id);
+        refresh(&mut editor, vec![ru.clone(), us.clone()], ru.id);
+        assert_eq!(editor.source, us.id);
+        assert_eq!(editor.sample, "custom");
+
+        // The chosen keyboard disappears. The active keyboard is not the first.
+        de.id = us.id;
+        let active = de.id;
+        refresh(&mut editor, vec![ru, de], active);
+        assert_eq!(editor.source, active);
+        assert_eq!(editor.sample, "custom");
+    }
+
+    #[test]
     fn close_requests_confirmation_only_when_dirty() {
         let mut editor = test_editor(Config::default());
         assert!(editor.confirm_leave(Discard::Close));
